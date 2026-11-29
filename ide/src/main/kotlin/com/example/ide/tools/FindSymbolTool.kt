@@ -1,0 +1,65 @@
+package com.example.ide.tools
+
+import com.example.core.tool.ToolIcons
+import com.example.core.tool.ToolMeta
+import com.example.core.tool.ToolParam
+import com.example.core.tool.ToolParamType
+import com.example.core.tool.ToolParams
+import com.intellij.openapi.project.Project
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.stream.Stream
+
+@ToolMeta(
+    name = "find_symbol",
+    description = "按名称查找类、接口、对象、函数或属性声明。",
+    icon = ToolIcons.FIND_SYMBOL,
+    params = [
+        ToolParam(name = ToolParams.CWD, description = ToolParams.CWD_DESCRIPTION),
+        ToolParam(name = "symbol", description = "符号名称", required = true),
+        ToolParam(name = "kind", description = "class/function/property/any，默认 any"),
+        ToolParam(name = "path", description = "搜索目录，默认当前执行目录"),
+        ToolParam(name = "max_results", type = ToolParamType.INTEGER, description = "最多返回数量，默认 50"),
+    ],
+)
+class FindSymbolTool(private val project: Project) {
+    fun handle(args: Map<String, Any?>): String {
+        val cwd = args[ToolParams.CWD] as? String
+        val symbol = args["symbol"] as? String ?: return "缺少 symbol 参数"
+        if (symbol.isBlank()) return "symbol 不能为空"
+
+        val kind = (args["kind"] as? String ?: "any").lowercase()
+        val searchPath = args["path"] as? String ?: "."
+        val base = ToolPaths.resolveDirectory(project, cwd, searchPath)
+        val maxResults = (args["max_results"] as? Number)?.toInt()?.coerceIn(1, 200) ?: 50
+        val escaped = Regex.escape(symbol)
+
+        val declaration = when (kind) {
+            "class" -> """\b(class|interface|object)\s+$escaped\b"""
+            "function" -> """\bfun\s+$escaped\b"""
+            "property" -> """\b(val|var)\s+$escaped\b"""
+            "any" -> """\b(class|interface|object|fun|val|var)\s+$escaped\b"""
+            else -> return "不支持的 kind: $kind"
+        }
+        val regex = Regex(declaration)
+
+        val results = mutableListOf<String>()
+        Files.walk(base).use { stream: Stream<Path> ->
+            stream
+                .filter { Files.isRegularFile(it) }
+                .filter { !ToolFiles.isSkipped(it) }
+                .filter { it.fileName.toString().endsWith(".kt") || it.fileName.toString().endsWith(".java") }
+                .forEach { file ->
+                    if (results.size >= maxResults) return@forEach
+                    ToolText.readLines(file).forEachIndexed { index, line ->
+                        if (results.size >= maxResults) return@forEachIndexed
+                        if (regex.containsMatchIn(line)) {
+                            results += "${ToolPaths.relative(base, file)}:${index + 1}: ${line.trim()}"
+                        }
+                    }
+                }
+        }
+
+        return ToolText.truncate(results.joinToString("\n").ifEmpty { "(没有找到符号)" })
+    }
+}

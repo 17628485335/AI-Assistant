@@ -1,0 +1,10 @@
+package com.example.core.tools
+import com.example.core.tool.Tool
+import com.example.core.tool.ToolProvider
+import com.example.core.tool.ToolContext
+
+class CoreToolProvider : ToolProvider {
+    override fun provide(context: ToolContext): List<Tool> = listOf(
+        Tool.of<WebSearchTool> { WebSearchTool(context.tavilyApiKey).handle(it) },
+    )
+}

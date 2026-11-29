@@ -1,0 +1,5 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- Java 专用扩展（需要 Java PSI 的 Action、Inspection 等）放这里 -->
+    </extensions>
+</idea-plugin>

@@ -1,0 +1,65 @@
+<idea-plugin>
+    <id>com.example.codeassistant</id>
+    <name>Code Assistant</name>
+    <vendor>example</vendor>
+    <description>AI-powered code assistant for JetBrains IDEs.</description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <!-- Compose + Jewel 由 IDEA 平台的 content module 提供。这里必须用 <dependencies><module>
+         声明模块依赖（<depends> 只认插件/模块 id，写模块名会被判定为“缺少插件”），
+         否则插件的 classloader 看不到 androidx.compose.runtime。 -->
+    <dependencies>
+        <module name="intellij.platform.compose"/>
+        <module name="intellij.platform.jewel.markdown.core"/>
+        <module name="intellij.platform.jewel.markdown.ideLafBridgeStyling"/>
+        <!-- skiko 提供 Compose 的原生渲染库，必须显式依赖才能让 classloader 找到
+             lib/skiko-awt-runtime-all 下的 dylib，否则 FontMgr 初始化会抛 NPE。 -->
+        <module name="intellij.libraries.skiko"/>
+        <module name="intellij.libraries.compose.foundation.desktop"/>
+    </dependencies>
+    <depends optional="true" config-file="python.xml">com.intellij.modules.python</depends>
+    <depends optional="true" config-file="java.xml">com.intellij.java</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow
+            id="CodeBuddy"
+            anchor="right"
+            secondary="true"
+            factoryClass="com.example.ide.toolwindow.ChatToolWindowFactory"/>
+        <applicationConfigurable
+            instance="com.example.ide.settings.OverviewConfigurable"
+            id="codeAssistant"
+            displayName="CodeBuddy"/>
+        <applicationConfigurable
+            parentId="codeAssistant"
+            instance="com.example.ide.settings.LlmConfigurable"
+            id="codeAssistant.llm"
+            displayName="模型设置"/>
+        <applicationConfigurable
+            parentId="codeAssistant"
+            instance="com.example.ide.settings.PromptConfigurable"
+            id="codeAssistant.prompt"
+            displayName="提示词"/>
+        <applicationConfigurable
+            parentId="codeAssistant"
+            instance="com.example.ide.settings.SearchConfigurable"
+            id="codeAssistant.search"
+            displayName="联网搜索"/>
+        <applicationConfigurable
+            parentId="codeAssistant"
+            instance="com.example.ide.settings.ContextConfigurable"
+            id="codeAssistant.context"
+            displayName="上下文"/>
+        <notificationGroup id="Code Assistant" displayType="BALLOON"/>
+    </extensions>
+
+    <actions>
+        <action
+            id="com.example.ide.RunAgent"
+            class="com.example.ide.action.RunAgentAction"
+            text="CodeBuddy"
+            description="Open CodeBuddy">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>

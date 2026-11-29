@@ -23,9 +23,9 @@ import com.intellij.openapi.vfs.LocalFileSystem
 class ApplyEditTool(private val project: Project) {
     fun handle(args: Map<String, Any?>): String {
         val cwd = args[ToolParams.CWD] as? String
-        val path = args["path"] as? String ?: return "缺少 path 参数"
-        val oldText = args["old_text"] as? String ?: return "缺少 old_text 参数"
-        val newText = args["new_text"] as? String ?: return "缺少 new_text 参数"
+        val path = args["path"] as? String ?: throw IllegalArgumentException("缺少 path 参数")
+        val oldText = args["old_text"] as? String ?: throw IllegalArgumentException("缺少 old_text 参数")
+        val newText = args["new_text"] as? String ?: throw IllegalArgumentException("缺少 new_text 参数")
         val target = ToolPaths.resolveFile(project, cwd, path)
         val file = LocalFileSystem.getInstance().findFileByPath(target.toString())
             ?: return "文件不存在: $target"

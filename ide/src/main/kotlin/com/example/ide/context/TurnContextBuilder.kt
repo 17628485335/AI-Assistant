@@ -21,14 +21,13 @@ import java.util.concurrent.TimeUnit
  * - 空值整段省略，不输出空代码块或空列表；
  * - 输出按模板逐行拼接，字段顺序固定，便于模型稳定解析。
  *
- * 组装顺序：静态 SystemMessage → 历史消息 → 本轮 `<turn_context>` → 用户提问；
- * 即快照永远挂在最新一条 UserMessage 的头部（见 ChatComposePanel.send）。
+ * 采集拆成两步，便于"点击发送的瞬间"与"后台补数据"解耦：
+ * - [captureEditor] 必须在 EDT / 读锁中执行，采集当前文件、光标、选区、标签页与诊断；
+ * - [captureGit] 在后台线程执行 `git status`，拿到分支与未提交文件（EDT 上回退为只读 .git/HEAD）。
  *
- * 保留策略：只有最新一轮携带完整快照，历史轮次在写入对话历史时由
- * `stripTurnContext` 剥离，避免多轮对话里 Diagnostics / Selected Code 反复堆积。
- *
- * 路径约定：`cwd` 作为唯一基准，工程内文件一律输出相对路径；不在 cwd 下的
- * 本地文件（Scratch、外部模块）输出绝对路径，jar 内的库源码直接过滤。
+ * 保留策略：每轮快照随当轮用户消息永久保留（历史只追加、不重写，前缀缓存才能逐轮命中）；
+ * 体积超预算时由 ContextPolicy 按整轮折叠，界面展示时用
+ * [ConversationContextBuilder.stripTurnContext] 去掉快照。
  */
 object TurnContextBuilder {
 
@@ -47,30 +46,65 @@ object TurnContextBuilder {
         val maxSelectedChars: Int = 4_000,
     )
 
+    /** 编辑器现场快照；必须在 EDT / 读锁中采集，之后可在任意线程渲染。 */
+    class EditorSnapshot(
+        val activeFile: String?,
+        val activeAbsolutePath: String?,
+        val cursorLine: Int?,
+        val openTabs: List<String>,
+        val diagnostics: List<String>,
+        val selection: Selection?,
+    )
+
+    class Selection(
+        val startLine: Int,
+        val endLine: Int,
+        val language: String,
+        val code: String,
+    )
+
+    /** git 现场快照；[changedFiles] 为 null 表示未执行 `git status`（EDT 回退路径）。 */
+    class GitSnapshot(
+        val branch: String?,
+        val changedFiles: Int?,
+        val changedPaths: List<String> = emptyList(),
+    )
+
     private const val OPEN = "<turn_context>"
     private const val CLOSE = "</turn_context>"
+    private const val MAX_DIRTY_FILES = 8
 
-    fun build(project: Project?, options: Options = Options()): String {
-        val snapshot = readSnapshot(project, options)
-        val git = gitInfo(project?.basePath)
+    /** 扫描子模块构建文件时跳过的构建产物/缓存目录。 */
+    private val BUILD_SCAN_SKIP = setOf("build", "out", "target", "node_modules", "gradle")
+
+    fun build(project: Project?, options: Options = Options()): String =
+        render(project, options, captureEditor(project, options), captureGit(project?.basePath))
+
+    /** 一次性渲染：编辑器快照在 EDT、git 在后台分别采集后传入。 */
+    fun render(
+        project: Project?,
+        options: Options,
+        editor: EditorSnapshot?,
+        git: GitSnapshot?,
+    ): String {
         val sb = StringBuilder(OPEN)
 
         appendField(sb, "Mode", options.mode)
         appendField(sb, "Working Directory (cwd)", project?.basePath)
-        appendField(sb, "OS / Shell", osAndShell())
+        appendField(sb, "OS / Shell", EnvironmentInfo.osAndShell())
         appendField(sb, "Date", LocalDate.now().toString())
         appendField(sb, "Git Branch", gitLine(git, project?.basePath))
         appendList(sb, "Dirty Files", git?.changedPaths.orEmpty().map { displayPath(project, it) })
-        appendField(sb, "Project SDK / Build", sdkAndBuild(project, snapshot?.activeAbsolutePath))
+        appendField(sb, "Project SDK / Build", sdkAndBuild(project, editor?.activeAbsolutePath))
 
-        if (snapshot != null) {
-            if (snapshot.activeFile != null) {
-                val lineSuffix = snapshot.cursorLine?.let { " (Line $it)" }.orEmpty()
-                appendField(sb, "Active File", snapshot.activeFile + lineSuffix)
+        if (editor != null) {
+            if (editor.activeFile != null) {
+                val lineSuffix = editor.cursorLine?.let { " (Line $it)" }.orEmpty()
+                appendField(sb, "Active File", editor.activeFile + lineSuffix)
             }
-            appendList(sb, "Open Tabs", snapshot.openTabs)
-            appendList(sb, "Diagnostics in Active File", snapshot.diagnostics)
-            snapshot.selection?.let { selection ->
+            appendList(sb, "Open Tabs", editor.openTabs)
+            appendList(sb, "Diagnostics in Active File", editor.diagnostics)
+            editor.selection?.let { selection ->
                 sb.append("\n- Selected Code (Lines ").append(selection.startLine).append('-')
                     .append(selection.endLine).append("):")
                 sb.append("\n```").append(selection.language).append('\n')
@@ -84,6 +118,56 @@ object TurnContextBuilder {
 
         sb.append('\n').append(CLOSE)
         return sb.toString()
+    }
+
+    /**
+     * 采集编辑器现场。调用方需处于 EDT 或已持有读锁；
+     * 这里是纯内存/Psi 访问，不启动外部进程，可以安全地在点击发送时同步调用。
+     */
+    fun captureEditor(project: Project?, options: Options = Options()): EditorSnapshot? {
+        project ?: return null
+        return try {
+            ApplicationManager.getApplication().runReadAction<EditorSnapshot?> {
+                val fileEditorManager = FileEditorManager.getInstance(project)
+                val editor = selectedEditor(fileEditorManager)
+                val psiFile = editor?.let { PsiDocumentManager.getInstance(project).getPsiFile(it.document) }
+                val activePath = psiFile?.virtualFile?.path
+                val language = psiFile?.language?.displayName.orEmpty()
+
+                val openTabs = fileEditorManager.openFiles
+                    // jar/远程等非本地文件（JDK 源码、库源码）不参与，避免无意义路径。
+                    .filter { it.isInLocalFileSystem }
+                    .map { it.path }
+                    .filter { it != activePath }
+                    .map { displayPath(project, it) }
+                    .distinct()
+                    .take(options.maxOpenTabs.coerceAtLeast(0))
+
+                EditorSnapshot(
+                    activeFile = activePath?.let { displayPath(project, it) },
+                    activeAbsolutePath = activePath,
+                    cursorLine = editor?.caretModel?.logicalPosition?.line?.plus(1),
+                    openTabs = openTabs,
+                    diagnostics = editor?.let { diagnosticsOf(project, it, options.maxDiagnostics) }.orEmpty(),
+                    selection = editor?.let { selectionOf(it, language, options.maxSelectedChars) },
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 采集 git 现场：后台线程执行 `git status --porcelain --branch`，
+     * 一次拿到分支、变更数与未提交文件；EDT 上不启动外部进程，退回只读 .git/HEAD。
+     */
+    fun captureGit(cwd: String?): GitSnapshot? {
+        cwd ?: return null
+        if (!ApplicationManager.getApplication().isDispatchThread) {
+            runGitStatus(cwd)?.let { return it }
+        }
+        val branch = readGitHead(cwd) ?: return null
+        return GitSnapshot(branch, null)
     }
 
     // -----------------------------------------------------------------------
@@ -106,51 +190,13 @@ object TurnContextBuilder {
     // 环境信息
     // -----------------------------------------------------------------------
 
-    private fun osAndShell(): String {
-        val name = System.getProperty("os.name").orEmpty()
-        val version = System.getProperty("os.version").orEmpty()
-        val os = when {
-            name.startsWith("Mac", ignoreCase = true) -> "macOS $version"
-            name.startsWith("Windows", ignoreCase = true) -> "Windows $version"
-            else -> "$name $version"
-        }.trim()
-        val shell = when {
-            name.startsWith("Windows", ignoreCase = true) -> "PowerShell"
-            name.startsWith("Mac", ignoreCase = true) -> "zsh"
-            else -> "bash"
-        }
-        return if (os.isEmpty()) shell else "$os / $shell"
-    }
-
-    private class GitInfo(
-        val branch: String?,
-        val changedFiles: Int?,
-        /** 未提交文件的相对路径（最多 [MAX_DIRTY_FILES] 条），EDT 回退路径下为空。 */
-        val changedPaths: List<String> = emptyList(),
-    )
-
-    private const val MAX_DIRTY_FILES = 8
-
-    private fun gitLine(git: GitInfo?, cwd: String?): String? {
+    private fun gitLine(git: GitSnapshot?, cwd: String?): String? {
+        // 不是 git 仓库时显式说明，避免模型误以为只是字段被省略。
         val branch = git?.branch
-        if (branch == null) {
-            // 不是 git 仓库时显式说明，避免模型误以为只是字段被省略。
-            return if (cwd != null && File(cwd).isDirectory) "(no git repository)" else null
-        }
+            ?: return if (cwd != null && File(cwd).isDirectory) "(no git repository)" else null
         val changed = git.changedFiles ?: return branch
         if (changed <= 0) return branch
         return "$branch ($changed modified file${if (changed == 1) "" else "s"})"
-    }
-
-    private fun gitInfo(cwd: String?): GitInfo? {
-        cwd ?: return null
-        // 一次 `git status --branch` 同时拿到分支与变更数；
-        // 设置页预览可能跑在 EDT 上，此时退回读取 .git/HEAD，避免同步等待外部进程。
-        if (!ApplicationManager.getApplication().isDispatchThread) {
-            runGitStatus(cwd)?.let { return it }
-        }
-        val branch = readGitHead(cwd) ?: return null
-        return GitInfo(branch, null)
     }
 
     /** 从 cwd 向上找 .git/HEAD，解析分支名；找不到（或游离 HEAD）时返回 null。 */
@@ -171,7 +217,7 @@ object TurnContextBuilder {
     }
 
     /** 解析 `git status --porcelain --branch`：首行 `## branch...origin/branch`，其余为变更条目。 */
-    private fun runGitStatus(cwd: String): GitInfo? = try {
+    private fun runGitStatus(cwd: String): GitSnapshot? = try {
         val process = ProcessBuilder("git", "-C", cwd, "status", "--porcelain", "--branch")
             .redirectErrorStream(true)
             .start()
@@ -189,7 +235,7 @@ object TurnContextBuilder {
                 null
             } else {
                 val entries = lines.filterNot { it.startsWith("## ") }
-                GitInfo(branch, entries.size, entries.mapNotNull(::dirtyPathOf).take(MAX_DIRTY_FILES))
+                GitSnapshot(branch, entries.size, entries.mapNotNull(::dirtyPathOf).take(MAX_DIRTY_FILES))
             }
         }
     } catch (_: Exception) {
@@ -254,8 +300,27 @@ object TurnContextBuilder {
             dir = dir.parentFile
             depth++
         }
-        return detectBuildSystem(base)
+
+        // 根目录没有标准构建文件时，显式给出子模块构建系统或 IDEA 模块，
+        // 避免模型按最常见的 pom.xml / build.gradle 盲猜。
+        val modules = childBuildSystems(base)
+        if (modules.isNotEmpty()) {
+            return "根目录无构建文件；子模块 " + modules.joinToString(", ") { "${it.first} (${it.second})" }
+        }
+        return if (hasIdeaModule(base)) "IntelliJ IDEA 模块 (.iml)" else null
     }
+
+    /** 一级子目录里的构建系统，跳过构建产物目录，避免把 target/build 下的文件当模块线索。 */
+    private fun childBuildSystems(base: File, limit: Int = 5): List<Pair<String, String>> =
+        base.listFiles()
+            ?.filter { it.isDirectory && !it.name.startsWith(".") && it.name !in BUILD_SCAN_SKIP }
+            ?.mapNotNull { dir -> detectBuildSystem(dir)?.let { dir.name to it } }
+            ?.sortedBy { it.first }
+            ?.take(limit)
+            .orEmpty()
+
+    private fun hasIdeaModule(base: File): Boolean =
+        base.listFiles()?.any { it.isFile && it.extension.equals("iml", ignoreCase = true) } == true
 
     private fun detectBuildSystem(dir: File): String? = when {
         File(dir, "pom.xml").isFile -> "Maven"
@@ -283,57 +348,8 @@ object TurnContextBuilder {
     }
 
     // -----------------------------------------------------------------------
-    // 编辑器快照（统一在 read action 中采集）
+    // 编辑器快照细节
     // -----------------------------------------------------------------------
-
-    private class Selection(
-        val startLine: Int,
-        val endLine: Int,
-        val language: String,
-        val code: String,
-    )
-
-    private class Snapshot(
-        val activeFile: String?,
-        val activeAbsolutePath: String?,
-        val cursorLine: Int?,
-        val openTabs: List<String>,
-        val diagnostics: List<String>,
-        val selection: Selection?,
-    )
-
-    private fun readSnapshot(project: Project?, options: Options): Snapshot? {
-        project ?: return null
-        return try {
-            ApplicationManager.getApplication().runReadAction<Snapshot?> {
-                val fileEditorManager = FileEditorManager.getInstance(project)
-                val editor = selectedEditor(fileEditorManager)
-                val psiFile = editor?.let { PsiDocumentManager.getInstance(project).getPsiFile(it.document) }
-                val activePath = psiFile?.virtualFile?.path
-                val language = psiFile?.language?.displayName.orEmpty()
-
-                val openTabs = fileEditorManager.openFiles
-                    // jar/远程等非本地文件（JDK 源码、库源码）不参与，避免无意义路径。
-                    .filter { it.isInLocalFileSystem }
-                    .map { it.path }
-                    .filter { it != activePath }
-                    .map { displayPath(project, it) }
-                    .distinct()
-                    .take(options.maxOpenTabs.coerceAtLeast(0))
-
-                Snapshot(
-                    activeFile = activePath?.let { displayPath(project, it) },
-                    activeAbsolutePath = activePath,
-                    cursorLine = editor?.caretModel?.logicalPosition?.line?.plus(1),
-                    openTabs = openTabs,
-                    diagnostics = editor?.let { diagnosticsOf(project, it, options.maxDiagnostics) }.orEmpty(),
-                    selection = editor?.let { selectionOf(it, language, options.maxSelectedChars) },
-                )
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
 
     /** 聊天窗口获得焦点时 selectedTextEditor 可能为空，回退到最近选中的文本编辑器。 */
     private fun selectedEditor(fileEditorManager: FileEditorManager): Editor? =

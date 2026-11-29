@@ -42,6 +42,8 @@ class AgentPoolService(private val project: Project) : Disposable {
                     reserveForAnswer = settings.reserveForAnswer,
                     charsPerToken = settings.charsPerToken,
                 ),
+                // 给 ReAct 一个上限：防止模型无限调工具；最后一轮会自动改为"要求总结"。
+                maxSteps = MAX_AGENT_STEPS,
             )
         }
     }
@@ -53,6 +55,8 @@ class AgentPoolService(private val project: Project) : Disposable {
     }
 
     companion object {
+        private const val MAX_AGENT_STEPS = 20
+
         fun getInstance(project: Project): AgentPoolService =
             project.getService(AgentPoolService::class.java)
     }

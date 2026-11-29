@@ -25,8 +25,8 @@ import java.util.stream.Stream
 class FindSymbolTool(private val project: Project) {
     fun handle(args: Map<String, Any?>): String {
         val cwd = args[ToolParams.CWD] as? String
-        val symbol = args["symbol"] as? String ?: return "缺少 symbol 参数"
-        if (symbol.isBlank()) return "symbol 不能为空"
+        val symbol = args["symbol"] as? String ?: throw IllegalArgumentException("缺少 symbol 参数")
+        if (symbol.isBlank()) throw IllegalArgumentException("symbol 不能为空")
 
         val kind = (args["kind"] as? String ?: "any").lowercase()
         val searchPath = args["path"] as? String ?: "."

@@ -51,6 +51,8 @@
             id="praxis.context"
             displayName="上下文"/>
         <notificationGroup id="Praxis" displayType="BALLOON"/>
+        <!-- 启动时重建静态提示词缓存，保证首次请求使用最新内容。 -->
+        <postStartupActivity implementation="com.example.ide.startup.SystemPromptCacheWarmer"/>
     </extensions>
 
     <actions>

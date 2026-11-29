@@ -24,12 +24,12 @@ import java.util.stream.Stream
 class GlobFileTool(private val project: Project) {
     fun handle(args: Map<String, Any?>): String {
         val cwd = args[ToolParams.CWD] as? String
-        val pattern = args["pattern"] as? String ?: return "缺少 pattern 参数"
+        val pattern = args["pattern"] as? String ?: throw IllegalArgumentException("缺少 pattern 参数")
         val maxResults = (args["max_results"] as? Number)?.toInt()?.coerceIn(1, 500) ?: 100
         val base = ToolPaths.resolveDirectory(project, cwd, ".")
         val matcher = try {
             FileSystems.getDefault().getPathMatcher("glob:$pattern")
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             return "非法 glob 模式: $pattern"
         }
 

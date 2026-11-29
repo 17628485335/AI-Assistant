@@ -24,8 +24,8 @@ import java.nio.file.Files
 class WriteFileTool(private val project: Project) {
     fun handle(args: Map<String, Any?>): String {
         val cwd = args[ToolParams.CWD] as? String
-        val path = args["path"] as? String ?: return "缺少 path 参数"
-        val content = args["content"] as? String ?: return "缺少 content 参数"
+        val path = args["path"] as? String ?: throw IllegalArgumentException("缺少 path 参数")
+        val content = args["content"] as? String ?: throw IllegalArgumentException("缺少 content 参数")
         val target = ToolPaths.resolveTarget(project, cwd, path)
 
         var result = "已写入 $path"

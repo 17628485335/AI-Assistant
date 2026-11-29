@@ -5,6 +5,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 import java.nio.file.Path
 
 class JsonlChatSessionStoreTest {
@@ -84,5 +86,78 @@ class JsonlChatSessionStoreTest {
         store.deleteSession(second.id)
         assertEquals(listOf(first.id), store.listSessions().map { it.id })
         assertEquals(first.id, store.getActiveSessionId())
+    }
+
+    @Test
+    fun `session file starts with header and survives index loss`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        store.appendMessages(meta.id, listOf(StoredMessage(role = Role.USER, content = "你好")))
+        store.close()
+
+        val file = dir.resolve("sessions").resolve("${meta.id}.jsonl")
+        val lines = Files.readAllLines(file, UTF_8)
+        assertEquals(2, lines.size)
+        assertTrue(lines[0].contains("\"type\":\"header\""))
+        assertTrue(lines[0].contains(meta.id))
+        assertTrue(lines[0].contains("Chat 1"))
+
+        Files.delete(dir.resolve("index.json"))
+
+        val reopened = JsonlChatSessionStore(dir)
+        val restored = reopened.listSessions().single()
+        assertEquals(meta.id, restored.id)
+        assertEquals("Chat 1", restored.title)
+        assertEquals(meta.createdAt, restored.createdAt)
+        assertEquals(1, restored.messageCount)
+        assertEquals(listOf("你好"), reopened.loadMessages(meta.id).map { it.content })
+    }
+
+    @Test
+    fun `clearMessages keeps header so session survives index loss`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        store.appendMessages(meta.id, listOf(StoredMessage(role = Role.USER, content = "hello")))
+        store.clearMessages(meta.id)
+        store.close()
+
+        val file = dir.resolve("sessions").resolve("${meta.id}.jsonl")
+        assertTrue(Files.exists(file))
+        assertEquals(1, Files.readAllLines(file, UTF_8).size)
+
+        Files.delete(dir.resolve("index.json"))
+
+        val reopened = JsonlChatSessionStore(dir)
+        val restored = reopened.listSessions().single()
+        assertEquals(meta.id, restored.id)
+        assertEquals("Chat 1", restored.title)
+        assertEquals(0, restored.messageCount)
+        assertTrue(reopened.loadMessages(meta.id).isEmpty())
+    }
+
+    @Test
+    fun `legacy file without header is still recovered from disk`(@TempDir dir: Path) {
+        val legacyId = "legacy-session"
+        val sessionsDir = dir.resolve("sessions")
+        Files.createDirectories(sessionsDir)
+        Files.writeString(
+            sessionsDir.resolve("$legacyId.jsonl"),
+            "{\"seq\":1,\"role\":\"USER\",\"content\":\"hi\"}\n",
+        )
+
+        val store = JsonlChatSessionStore(dir)
+        val restored = store.listSessions().single()
+        assertEquals(legacyId, restored.id)
+        assertEquals(1, restored.messageCount)
+        assertEquals(listOf("hi"), store.loadMessages(legacyId).map { it.content })
+
+        val appended = StoredMessage(role = Role.ASSISTANT, content = "hello")
+        store.appendMessages(legacyId, listOf(appended))
+
+        // 追加时会重写成带 header 的新格式，消息保持原顺序。
+        val lines = Files.readAllLines(sessionsDir.resolve("$legacyId.jsonl"), UTF_8)
+        assertEquals(3, lines.size)
+        assertTrue(lines[0].contains("\"type\":\"header\""))
+        assertEquals(listOf("hi", "hello"), store.loadMessages(legacyId).map { it.content })
     }
 }

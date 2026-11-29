@@ -26,8 +26,35 @@ object ToolPaths {
         val base = resolveCwd(root, cwd)
         val raw = path as? String ?: throw IllegalArgumentException("缺少 path 参数")
         val target = resolve(root, base, raw)
-        if (mustExist) require(Files.isRegularFile(target)) { "文件不存在或不是普通文件: $target" }
+        if (!mustExist) return target
+
+        // 区分「不存在」「是目录」「非常规文件」：模型只有拿到准确原因才能自我纠正。
+        if (Files.isDirectory(target)) {
+            throw IllegalArgumentException("是目录，不是文件: $target（读取目录请用 list_directory）")
+        }
+        if (!Files.exists(target)) {
+            throw IllegalArgumentException(missingFileMessage(target))
+        }
+        require(Files.isRegularFile(target)) { "不是普通文件: $target" }
         return target
+    }
+
+    /** 文件不存在时附带同目录条目，避免模型反复猜测 pom.xml / build.gradle 之类的约定路径。 */
+    private fun missingFileMessage(target: Path, limit: Int = 12): String = buildString {
+        append("文件不存在: ").append(target)
+        val entries = siblingEntries(target.parent, limit)
+        if (entries.isNotEmpty()) {
+            append("；同目录可用条目: ").append(entries.joinToString(", "))
+        }
+    }
+
+    private fun siblingEntries(dir: Path?, limit: Int): List<String> {
+        if (dir == null || !Files.isDirectory(dir)) return emptyList()
+        return dir.toFile().listFiles()
+            ?.sortedBy { it.name }
+            ?.take(limit)
+            ?.map { if (it.isDirectory) it.name + "/" else it.name }
+            .orEmpty()
     }
 
     fun resolveTarget(project: Project, cwd: Any?, path: Any?): Path =

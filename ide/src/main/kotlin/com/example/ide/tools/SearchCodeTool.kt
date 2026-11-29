@@ -28,8 +28,11 @@ import java.util.stream.Stream
 class SearchCodeTool(private val project: Project) {
     fun handle(args: Map<String, Any?>): String {
         val cwd = args[ToolParams.CWD] as? String
-        val query = args["query"] as? String ?: return "缺少 query 参数"
-        if (query.isBlank()) return "query 不能为空"
+        val query = args["query"] as? String
+        if (query.isNullOrBlank() && args["pattern"] is String) {
+            throw IllegalArgumentException("缺少 query 参数：搜索文本请放在 query；pattern 是 glob_files 的参数名")
+        }
+        if (query.isNullOrBlank()) throw IllegalArgumentException("缺少 query 参数")
 
         val searchPath = args["path"] as? String ?: "."
         val base = ToolPaths.resolveDirectory(project, cwd, searchPath)

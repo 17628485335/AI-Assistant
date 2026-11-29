@@ -35,7 +35,9 @@ class ReActAgentTest {
         assertEquals("answer", result.answer)
         assertEquals(1, client.callCount)
         assertEquals(1, result.steps)
-        assertEquals(Role.USER, result.messages.last().role)
+        // 最终回答也要作为 AIMessage 写进对话，否则下一轮请求的历史里会缺少上一轮的回答。
+        assertEquals(Role.ASSISTANT, result.messages.last().role)
+        assertEquals("answer", result.messages.last().content)
     }
 
     @Test

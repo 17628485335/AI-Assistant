@@ -22,9 +22,9 @@ import java.util.concurrent.TimeUnit
 class RunCommandTool(private val project: Project) {
     fun handle(args: Map<String, Any?>): String {
         val cwd = args[ToolParams.CWD] as? String
-        val command = args["command"] as? String ?: return "缺少 command 参数"
+        val command = args["command"] as? String ?: throw IllegalArgumentException("缺少 command 参数")
         val tokens = tokenize(command)
-        if (tokens.isEmpty()) return "command 不能为空"
+        if (tokens.isEmpty()) throw IllegalArgumentException("command 不能为空")
         if (tokens.first().lowercase() in BLOCKED_COMMANDS) {
             return "出于安全原因禁止执行: ${tokens.first()}"
         }

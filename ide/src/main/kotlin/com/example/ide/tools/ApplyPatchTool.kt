@@ -25,7 +25,7 @@ import java.nio.file.Path
 class ApplyPatchTool(private val project: Project) {
     fun handle(args: Map<String, Any?>): String {
         val cwd = args[ToolParams.CWD] as? String
-        val patch = args["patch"] as? String ?: return "缺少 patch 参数"
+        val patch = args["patch"] as? String ?: throw IllegalArgumentException("缺少 patch 参数")
         val ops = parsePatch(patch)
         if (ops.isEmpty()) return "补丁为空或格式不支持"
 

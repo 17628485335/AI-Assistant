@@ -2,6 +2,7 @@ package com.example.core.session
 
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonParser
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -14,10 +15,27 @@ import java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
 import java.nio.file.StandardOpenOption.WRITE
 import java.util.UUID
 
+private const val HEADER_TYPE = "header"
+private const val SESSION_FILE_SUFFIX = ".jsonl"
+
 private data class SessionIndex(
     var version: Int = 1,
     var activeSessionId: String? = null,
     var sessions: MutableList<SessionMeta> = mutableListOf(),
+)
+
+/** jsonl 首行的会话头：让单个文件自包含会话身份，index.json 丢失也能还原会话。 */
+private data class SessionHeader(
+    val type: String = HEADER_TYPE,
+    val version: Int = 1,
+    val sessionId: String = "",
+    val title: String = "",
+    val createdAt: Long = 0L,
+)
+
+private class SessionFileContent(
+    val header: SessionHeader?,
+    val messages: List<StoredMessage>,
 )
 
 class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
@@ -51,19 +69,7 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
     }
 
     override fun loadMessages(sessionId: String): List<StoredMessage> = synchronized(lock) {
-        val file = sessionFile(sessionId)
-        if (!Files.exists(file)) return emptyList()
-
-        Files.newBufferedReader(file, UTF_8).useLines { lines ->
-            lines.mapNotNull { line ->
-                if (line.isBlank()) return@mapNotNull null
-                try {
-                    lineGson.fromJson(line, StoredMessage::class.java)
-                } catch (_: Exception) {
-                    null
-                }
-            }.toList()
-        }
+        readSessionFile(sessionFile(sessionId)).messages
     }
 
     override fun createSession(title: String): SessionMeta = synchronized(lock) {
@@ -74,11 +80,13 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
             createdAt = now,
             updatedAt = now,
         )
+
+        // 先落盘会话文件（含 header）再登记索引，避免索引残留指向不存在文件的条目。
+        Files.createDirectories(sessionsDir)
+        writeSessionFile(sessionFile(meta.id), meta, emptyList())
+
         index.sessions.add(meta)
         if (index.activeSessionId == null) index.activeSessionId = meta.id
-
-        Files.createDirectories(sessionFile(meta.id).parent)
-        Files.createFile(sessionFile(meta.id))
         writeIndex()
         meta.copy()
     }
@@ -96,11 +104,17 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
                 )
             }
 
-            Files.newBufferedWriter(sessionFile(sessionId), UTF_8, CREATE, WRITE, APPEND).use { writer ->
-                records.forEach { message ->
-                    lineGson.toJson(message, writer)
-                    writer.newLine()
+            val file = sessionFile(sessionId)
+            if (startsWithHeader(file)) {
+                Files.newBufferedWriter(file, UTF_8, CREATE, WRITE, APPEND).use { writer ->
+                    records.forEach { message ->
+                        lineGson.toJson(message, writer)
+                        writer.newLine()
+                    }
                 }
+            } else {
+                // 新会话或旧格式（首行不是 header）：整文件重写，顺带补上会话头。
+                writeSessionFile(file, meta, readSessionFile(file).messages + records)
             }
 
             meta.messageCount += records.size
@@ -119,7 +133,7 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
             )
         }
 
-        writeLines(sessionFile(sessionId), records)
+        writeSessionFile(sessionFile(sessionId), meta, records)
         meta.messageCount = records.size
         meta.updatedAt = now
         writeIndex()
@@ -127,7 +141,8 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
 
     override fun clearMessages(sessionId: String) = synchronized(lock) {
         val meta = index.sessions.firstOrNull { it.id == sessionId } ?: return
-        Files.deleteIfExists(sessionFile(sessionId))
+        // 只清空消息、保留会话头，文件仍可独立还原会话身份。
+        writeSessionFile(sessionFile(sessionId), meta, emptyList())
         meta.messageCount = 0
         meta.updatedAt = System.currentTimeMillis()
         writeIndex()
@@ -158,14 +173,50 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
 
     private fun reconcile() = synchronized(lock) {
         var dirty = false
-        val iterator = index.sessions.iterator()
-        while (iterator.hasNext()) {
-            val meta = iterator.next()
-            if (!Files.exists(sessionFile(meta.id))) {
-                iterator.remove()
-                dirty = true
+
+        // 以磁盘上的 jsonl 为准补回索引：index.json 丢失或损坏时仍能恢复全部会话。
+        sessionFiles().forEach { file ->
+            val fileName = file.fileName.toString()
+            val content = readSessionFile(file)
+            val existing = index.sessions.firstOrNull { sessionFile(it.id).fileName.toString() == fileName }
+
+            if (existing == null) {
+                val id = content.header?.sessionId
+                    ?.takeIf { it.isNotBlank() && sessionFile(it).fileName.toString() == fileName }
+                    ?: fileName.removeSuffix(SESSION_FILE_SUFFIX)
+                if (index.sessions.none { it.id == id }) {
+                    index.sessions.add(
+                        SessionMeta(
+                            id = id,
+                            title = content.header?.title?.takeIf { it.isNotBlank() } ?: defaultTitle(),
+                            createdAt = content.header?.createdAt?.takeIf { it > 0 } ?: lastModified(file),
+                            updatedAt = lastModified(file),
+                            messageCount = content.messages.size,
+                        ),
+                    )
+                    dirty = true
+                }
+            } else {
+                if (existing.messageCount != content.messages.size) {
+                    existing.messageCount = content.messages.size
+                    dirty = true
+                }
+                val headerTitle = content.header?.title
+                if (existing.title.isBlank() && !headerTitle.isNullOrBlank()) {
+                    existing.title = headerTitle
+                    dirty = true
+                }
+                val headerCreatedAt = content.header?.createdAt ?: 0L
+                if (existing.createdAt <= 0 && headerCreatedAt > 0) {
+                    existing.createdAt = headerCreatedAt
+                    dirty = true
+                }
             }
         }
+
+        // 索引里指向已删除文件的条目随之移除。
+        if (index.sessions.removeAll { !Files.exists(sessionFile(it.id)) }) dirty = true
+
         if (index.activeSessionId != null && index.sessions.none { it.id == index.activeSessionId }) {
             index.activeSessionId = null
             dirty = true
@@ -173,14 +224,76 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         if (dirty) writeIndex()
     }
 
+    private fun sessionFiles(): List<Path> =
+        sessionsDir.toFile()
+            .listFiles { file -> file.isFile && file.name.endsWith(SESSION_FILE_SUFFIX) }
+            ?.map { it.toPath() }
+            ?.sortedBy { it.fileName.toString() }
+            .orEmpty()
+
+    private fun defaultTitle(): String = "Chat ${index.sessions.size + 1}"
+
+    private fun lastModified(file: Path): Long =
+        try {
+            Files.getLastModifiedTime(file).toMillis()
+        } catch (_: Exception) {
+            System.currentTimeMillis()
+        }
+
+    /** 只读首个非空行判断是否为会话头，避免追加消息时全量解析文件。 */
+    private fun startsWithHeader(file: Path): Boolean {
+        if (!Files.exists(file)) return false
+        val firstLine = Files.newBufferedReader(file, UTF_8).use { reader ->
+            var line = reader.readLine()
+            while (line != null && line.isBlank()) line = reader.readLine()
+            line
+        } ?: return false
+        return parseHeader(firstLine) != null
+    }
+
+    private fun readSessionFile(file: Path): SessionFileContent {
+        if (!Files.exists(file)) return SessionFileContent(null, emptyList())
+
+        var header: SessionHeader? = null
+        val messages = mutableListOf<StoredMessage>()
+        var lineNo = 0
+        Files.newBufferedReader(file, UTF_8).useLines { lines ->
+            lines.forEach { line ->
+                if (line.isBlank()) return@forEach
+                lineNo++
+                if (lineNo == 1) {
+                    header = parseHeader(line)
+                    if (header != null) return@forEach
+                }
+                val message = runCatching { lineGson.fromJson(line, StoredMessage::class.java) }.getOrNull()
+                if (message != null) messages += message
+            }
+        }
+        return SessionFileContent(header, messages)
+    }
+
+    private fun parseHeader(line: String): SessionHeader? = try {
+        val element = JsonParser.parseString(line)
+        val type = element.takeIf { it.isJsonObject }
+            ?.asJsonObject
+            ?.get("type")
+            ?.takeIf { it.isJsonPrimitive }
+            ?.asString
+        if (type != HEADER_TYPE) null else lineGson.fromJson(element, SessionHeader::class.java)
+    } catch (_: Exception) {
+        null
+    }
+
     private fun writeIndex() {
         writeJson(indexFile, index)
     }
 
-    private fun writeLines(file: Path, messages: List<StoredMessage>) {
+    private fun writeSessionFile(file: Path, meta: SessionMeta, messages: List<StoredMessage>) {
         val temp = tempFile(file)
         Files.createDirectories(temp.parent)
         Files.newBufferedWriter(temp, UTF_8, CREATE, TRUNCATE_EXISTING, WRITE).use { writer ->
+            lineGson.toJson(headerOf(meta), writer)
+            writer.newLine()
             messages.forEach { message ->
                 lineGson.toJson(message, writer)
                 writer.newLine()
@@ -188,6 +301,12 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         }
         moveIntoPlace(temp, file)
     }
+
+    private fun headerOf(meta: SessionMeta): SessionHeader = SessionHeader(
+        sessionId = meta.id,
+        title = meta.title,
+        createdAt = meta.createdAt,
+    )
 
     private fun writeJson(file: Path, value: Any) {
         val temp = tempFile(file)
@@ -211,6 +330,6 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
 
     private fun sessionFile(sessionId: String): Path {
         val safeId = sessionId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        return sessionsDir.resolve("$safeId.jsonl")
+        return sessionsDir.resolve("$safeId$SESSION_FILE_SUFFIX")
     }
 }

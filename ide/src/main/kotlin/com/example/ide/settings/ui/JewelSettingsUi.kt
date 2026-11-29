@@ -114,6 +114,28 @@ fun SettingsPage(content: @Composable ColumnScope.() -> Unit) {
     }
 }
 
+/** 页面顶部的风险提示条：浅色底 + 描边，用于提醒谨慎修改会影响模型行为的配置。 */
+@Composable
+fun WarningBanner(text: String) {
+    val background = Color(JBColor.namedColor("Praxis.warning.background", JBColor(0xFFF6E5, 0x3B2F1E)).rgb)
+    val borderColor = Color(JBColor.namedColor("Praxis.warning.border", JBColor(0xE3B767, 0x7A6034)).rgb)
+    val foreground = Color(JBColor.namedColor("Praxis.warning.text", JBColor(0x8A5B00, 0xE0B15C)).rgb)
+    val shape = RoundedCornerShape(4.dp)
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(background)
+            .border(1.dp, borderColor, shape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        BasicText(
+            text = text,
+            style = TextStyle(fontSize = 12.sp, lineHeight = 18.sp, color = foreground),
+        )
+    }
+}
+
 /** 页面顶部说明文字。 */
 @Composable
 fun PageDescription(text: String) {

@@ -46,6 +46,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -1008,9 +1009,10 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
                         model = model,
                         onDismiss = {
                             model.closeMentionPicker()
-                            inputFocus.requestFocus()
+                            // 面板可能在关闭/销毁过程中，焦点请求失败不影响功能。
+                            runCatching { inputFocus.requestFocus() }
                         },
-                        onInserted = { inputFocus.requestFocus() },
+                        onInserted = { runCatching { inputFocus.requestFocus() } },
                     )
                 }
             }
@@ -1555,7 +1557,6 @@ private fun MentionPicker(
     val listState = rememberLazyListState()
     val searchFocus = remember { FocusRequester() }
 
-    LaunchedEffect(Unit) { searchFocus.requestFocus() }
     // 键盘上下移动时把高亮项滚进视口。
     LaunchedEffect(candidates.size, selected) {
         if (candidates.isNotEmpty()) {
@@ -1683,7 +1684,7 @@ private fun MentionRow(path: String, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
-/** 选择器底部的搜索框：图标 + 输入框，焦点态用强调色描边。 */
+/** 选择器顶部的搜索框：图标 + 输入框，焦点态用强调色描边。 */
 @Composable
 private fun MentionSearchField(
     model: ChatModel,
@@ -1691,6 +1692,15 @@ private fun MentionSearchField(
     onKeyEvent: (KeyEvent) -> Boolean,
 ) {
     var focused by remember { mutableStateOf(false) }
+    // Popup 内容在独立组合里挂载，父组合的 LaunchedEffect 执行时焦点节点还没 attach，
+    // 直接 requestFocus 会抛 "FocusRequester is not initialized"。这里在搜索框自身
+    // 组合完成后逐帧重试（最多 3 帧），直到焦点成功拿到。
+    LaunchedEffect(Unit) {
+        repeat(3) {
+            withFrameNanos { }
+            if (runCatching { focusRequester.requestFocus() }.isSuccess) return@LaunchedEffect
+        }
+    }
     val shape = RoundedCornerShape(8.dp)
     Row(
         Modifier
@@ -1732,12 +1742,28 @@ private fun MentionSearchField(
  * @ 选择器的工程文件索引。
  *
  * 遍历 [ProjectFileIndex] 收集相对 cwd 的文件路径，结果按 15 秒缓存，
- * 避免每敲一个字符都重新遍历工程；带空格的文件名无法用 `@path` 表达，直接跳过。
+ * 避免每敲一个字符都重新遍历工程。
+ *
+ * 过滤规则：带空格的文件名无法用 `@path` 表达，跳过；
+ * 编译产物（.class/.jar/.pyc 等）与构建目录（build、out、target …）不作为引用候选，
+ * 这些内容对模型没有参考价值，还会把列表刷满。
  */
 private object MentionIndex {
 
     private const val MAX_FILES = 4_000
     private const val CACHE_TTL_MS = 15_000L
+
+    /** 构建输出 / 依赖 / 版本控制目录：出现在任意层级都跳过。 */
+    private val IGNORED_DIRS = setOf(
+        "build", "out", "target", "bin", "obj", "dist", "node_modules",
+        "__pycache__", ".gradle", ".idea", ".git", ".svn",
+    )
+
+    /** 编译产物与二进制文件扩展名。 */
+    private val IGNORED_EXTENSIONS = setOf(
+        "class", "jar", "war", "ear", "pyc", "pyo", "obj", "o", "a", "lib",
+        "dll", "so", "dylib", "exe", "dex", "apk", "aar", "kotlin_module",
+    )
 
     private class Snapshot(val at: Long, val files: List<String>)
 
@@ -1775,10 +1801,11 @@ private object MentionIndex {
                 ProjectFileIndex.getInstance(project).iterateContent { file ->
                     if (out.size >= MAX_FILES) return@iterateContent false
                     if (!file.isDirectory && !file.name.contains(' ')) {
-                        runCatching { basePath.relativize(File(file.path).toPath()).toString() }
+                        val relative = runCatching { basePath.relativize(File(file.path).toPath()).toString() }
                             .getOrNull()
+                            ?.replace('\\', '/')
                             ?.takeIf { it.isNotBlank() }
-                            ?.let { out += it }
+                        if (relative != null && isMentionable(relative)) out += relative
                     }
                     true
                 }
@@ -1791,6 +1818,14 @@ private object MentionIndex {
         }
         cache[base] = Snapshot(now, files)
         return files
+    }
+
+    /** 编译产物 / 构建目录里的文件不进候选：路径里出现构建目录名，或扩展名属于字节码/二进制。 */
+    private fun isMentionable(relativePath: String): Boolean {
+        val segments = relativePath.split('/')
+        if (segments.size > 1 && segments.dropLast(1).any { it in IGNORED_DIRS }) return false
+        val extension = relativePath.substringAfterLast('/').substringAfterLast('.', "").lowercase()
+        return extension.isEmpty() || extension !in IGNORED_EXTENSIONS
     }
 }
 

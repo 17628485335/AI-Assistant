@@ -33,6 +33,7 @@ import com.example.ide.settings.ui.SectionHeader
 import com.example.ide.settings.ui.Separator
 import com.example.ide.settings.ui.SettingsPage
 import com.example.ide.settings.ui.SettingsTextArea
+import com.example.ide.settings.ui.WarningBanner
 import com.example.ide.settings.ui.jewelSettingsPanel
 import com.example.ide.settings.ui.settingsBorder
 import com.example.ide.settings.ui.settingsMuted
@@ -199,6 +200,11 @@ private fun invalidateAgents() {
 @Composable
 private fun PromptPage(page: PromptPageState) {
     SettingsPage {
+        WarningBanner(
+            "请确保你完全知道自己在做什么再修改本页面内容。这些提示词会直接决定模型每一轮的行为，" +
+                "改错可能导致工具调用失败、输出异常或误改代码。",
+        )
+        Spacer(Modifier.height(12.dp))
         PageDescription(
             "维护 Praxis 的系统提示词：可编辑的七段按顺序拼接后随每次对话发送，" +
                 "轮次上下文由程序动态生成。",
@@ -263,26 +269,28 @@ private fun PromptPage(page: PromptPageState) {
 private val TurnContextExample = """
     <turn_context>
     - Mode: craft
-    - Working Directory (cwd): /Users/jay/IdeaProjects/my_plugin
+    - Working Directory (cwd): /Users/jay/IdeaProjects/duplicate/untitled_plugin
     - OS / Shell: macOS 15.6 / zsh
     - Date: 2026-11-29
     - Git Branch: main (2 modified files)
-    - Project SDK / Build: Java 21 (Maven)
-    - Active File: demo-api/src/main/java/com/example/api/ApiResponse.java (Line 21)
+    - Dirty Files:
+      - ide/src/main/kotlin/com/example/ide/chat/ChatComposePanel.kt
+      - ide/src/main/kotlin/com/example/ide/context/TurnContextBuilder.kt
+    - Project SDK / Build: Java 21 (Gradle)
+    - Active File: ide/src/main/kotlin/com/example/ide/chat/ChatComposePanel.kt (Line 516)
     - Open Tabs:
-      - src/Main.java
-      - demo-api/pom.xml
+      - ide/src/main/kotlin/com/example/ide/settings/PromptConfigurable.kt
+      - ide/src/main/kotlin/com/example/ide/context/TurnContextBuilder.kt
     - Diagnostics in Active File:
-      - [Line 21] warning: Java file is located outside of the module source root
-    - Selected Code (Lines 18-35):
-    ```java
-    public final class ApiResponse<T> {
-        // ...
-    }
+      - [Line 516] warning: Variable 'round' is never used
+    - Selected Code (Lines 58-64):
+    ```kotlin
+    appendField(sb, "Mode", options.mode)
+    appendField(sb, "Working Directory (cwd)", project?.basePath)
+    appendField(sb, "OS / Shell", osAndShell())
     ```
     - Mentioned Files:
-      - src/Main.java
-      - demo-api/pom.xml
+      - ide/src/main/kotlin/com/example/ide/context/TurnContextBuilder.kt
     </turn_context>
 """.trimIndent()
 

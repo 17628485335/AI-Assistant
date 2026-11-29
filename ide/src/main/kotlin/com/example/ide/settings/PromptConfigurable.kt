@@ -107,7 +107,7 @@ private enum class PromptFieldSpec(
 ) {
     Role(
         title = "角色:",
-        hint = "role：定义 CodeBuddy 的身份、职责与能力边界，作为系统提示词的起始部分。",
+        hint = "role：定义 Praxis 的身份、职责与能力边界，作为系统提示词的起始部分。",
         defaultValue = LlmSettings.State.DEFAULT_ROLE,
     ),
     CommunicationRules(
@@ -200,7 +200,7 @@ private fun invalidateAgents() {
 private fun PromptPage(page: PromptPageState) {
     SettingsPage {
         PageDescription(
-            "维护 CodeBuddy 的系统提示词：可编辑的七段按顺序拼接后随每次对话发送，" +
+            "维护 Praxis 的系统提示词：可编辑的七段按顺序拼接后随每次对话发送，" +
                 "轮次上下文由程序动态生成。",
         )
         SectionHeader("提示词内容")

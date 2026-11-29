@@ -210,7 +210,7 @@ class ChatComposePanel(private val project: Project) {
     }
 
     fun openSettings() {
-        ShowSettingsUtil.getInstance().showSettingsDialog(project, "CodeBuddy")
+        ShowSettingsUtil.getInstance().showSettingsDialog(project, "Praxis")
     }
 
     /** 直接打开设置里的「模型设置」页，供输入区下拉框的「自定义模型」入口使用。 */
@@ -513,7 +513,7 @@ private class ChatModel(private val project: Project) {
         val history = session.messages.toList()
         session.messages += Message.user(text)
 
-        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "CodeBuddy", true) {
+        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Praxis", true) {
             override fun run(indicator: ProgressIndicator) {
                 this@ChatModel.indicator = indicator
                 val processRecords = mutableListOf<StoredMessage>()
@@ -687,7 +687,7 @@ private class ChatModel(private val project: Project) {
     fun notify(message: String) {
         ApplicationManager.getApplication().invokeLater {
             NotificationGroupManager.getInstance()
-                .getNotificationGroup("Code Assistant")
+                .getNotificationGroup("Praxis")
                 .createNotification(message, NotificationType.INFORMATION)
                 .notify(project)
         }

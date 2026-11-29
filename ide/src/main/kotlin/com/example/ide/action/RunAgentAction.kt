@@ -13,6 +13,6 @@ import javax.swing.Icon
 class RunAgentAction : AnAction() {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
-        ToolWindowManager.getInstance(project).getToolWindow("CodeBuddy")?.activate {}
+        ToolWindowManager.getInstance(project).getToolWindow("Praxis")?.activate {}
     }
 }

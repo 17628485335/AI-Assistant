@@ -155,7 +155,7 @@ private fun persistModels(page: LlmPageState) {
 @Composable
 private fun LlmPage(page: LlmPageState) {
     SettingsPage {
-        PageDescription("为 CodeBuddy 选择对话使用的模型，并维护对应的 API 密钥。")
+        PageDescription("为 Praxis 选择对话使用的模型，并维护对应的 API 密钥。")
 
         SectionHeader("模型列表")
         if (page.drafts.isEmpty()) {

@@ -24,7 +24,7 @@ class ChatToolWindowFactory : ToolWindowFactory {
             headerAction("历史会话", AllIcons.Vcs.History) { panel.showHistory() },
             headerAction("设置", AllIcons.General.Settings) { panel.openSettings() },
             headerAction("账户", AllIcons.General.User) {
-                Messages.showInfoMessage(project, "账户功能暂未开放", "CodeBuddy")
+                Messages.showInfoMessage(project, "账户功能暂未开放", "Praxis")
             },
         ))
     }

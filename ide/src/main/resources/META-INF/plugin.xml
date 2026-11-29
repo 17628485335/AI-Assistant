@@ -1,8 +1,8 @@
 <idea-plugin>
-    <id>com.example.codeassistant</id>
-    <name>Code Assistant</name>
+    <id>com.example.praxis</id>
+    <name>Praxis</name>
     <vendor>example</vendor>
-    <description>AI-powered code assistant for JetBrains IDEs.</description>
+    <description>Praxis — an AI coding assistant that reads, edits, and verifies code inside JetBrains IDEs.</description>
 
     <depends>com.intellij.modules.platform</depends>
     <!-- Compose + Jewel 由 IDEA 平台的 content module 提供。这里必须用 <dependencies><module>
@@ -22,43 +22,43 @@
 
     <extensions defaultExtensionNs="com.intellij">
         <toolWindow
-            id="CodeBuddy"
+            id="Praxis"
             anchor="right"
             secondary="true"
             factoryClass="com.example.ide.toolwindow.ChatToolWindowFactory"/>
         <applicationConfigurable
             instance="com.example.ide.settings.OverviewConfigurable"
-            id="codeAssistant"
-            displayName="CodeBuddy"/>
+            id="praxis"
+            displayName="Praxis"/>
         <applicationConfigurable
-            parentId="codeAssistant"
+            parentId="praxis"
             instance="com.example.ide.settings.LlmConfigurable"
-            id="codeAssistant.llm"
+            id="praxis.llm"
             displayName="模型设置"/>
         <applicationConfigurable
-            parentId="codeAssistant"
+            parentId="praxis"
             instance="com.example.ide.settings.PromptConfigurable"
-            id="codeAssistant.prompt"
+            id="praxis.prompt"
             displayName="提示词"/>
         <applicationConfigurable
-            parentId="codeAssistant"
+            parentId="praxis"
             instance="com.example.ide.settings.SearchConfigurable"
-            id="codeAssistant.search"
+            id="praxis.search"
             displayName="联网搜索"/>
         <applicationConfigurable
-            parentId="codeAssistant"
+            parentId="praxis"
             instance="com.example.ide.settings.ContextConfigurable"
-            id="codeAssistant.context"
+            id="praxis.context"
             displayName="上下文"/>
-        <notificationGroup id="Code Assistant" displayType="BALLOON"/>
+        <notificationGroup id="Praxis" displayType="BALLOON"/>
     </extensions>
 
     <actions>
         <action
             id="com.example.ide.RunAgent"
             class="com.example.ide.action.RunAgentAction"
-            text="CodeBuddy"
-            description="Open CodeBuddy">
+            text="Praxis"
+            description="Open Praxis">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
         </action>
     </actions>

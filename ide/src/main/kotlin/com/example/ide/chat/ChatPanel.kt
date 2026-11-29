@@ -1643,7 +1643,7 @@ class ChatPanel(private val project: Project) {
             maximumSize = Dimension(Int.MAX_VALUE, Int.MAX_VALUE)
         }
         outer.add(Box.createVerticalGlue())
-        outer.add(JBLabel("使用 CodeBuddy 构建").apply {
+        outer.add(JBLabel("使用 Praxis 构建").apply {
             font = font.deriveFont(Font.BOLD, JBUI.scale(20).toFloat())
             foreground = TEXT_COLOR
             horizontalAlignment = SwingConstants.CENTER
@@ -2463,7 +2463,7 @@ class ChatPanel(private val project: Project) {
         val settings = LlmSettings.getInstance().settings
         val profile = settings.getActiveModel()
         if (profile.apiKey.isBlank()) {
-            notify("请先配置 API Key：Settings > CodeBuddy")
+            notify("请先配置 API Key：Settings > Praxis")
             return
         }
 
@@ -2491,7 +2491,7 @@ class ChatPanel(private val project: Project) {
 
         val agent = com.example.ide.agent.AgentPoolService.getInstance(project).agent(settings)
 
-        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "CodeBuddy", true) {
+        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Praxis", true) {
             override fun onCancel() {
                 getApplication().invokeLater { view.abort("已取消") }
             }
@@ -2662,7 +2662,7 @@ class ChatPanel(private val project: Project) {
 
     private fun notify(message: String) {
         NotificationGroupManager.getInstance()
-            .getNotificationGroup("Code Assistant")
+            .getNotificationGroup("Praxis")
             .createNotification(message, NotificationType.WARNING)
             .notify(project)
     }

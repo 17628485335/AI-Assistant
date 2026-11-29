@@ -67,8 +67,8 @@ internal val settingsMuted: Color get() = Color(UIUtil.getInactiveTextColor().rg
 internal val settingsPageBackground: Color get() = Color(JBColor.PanelBackground.rgb)
 internal val settingsFieldBackground: Color get() = Color(JBColor.background().rgb)
 internal val settingsBorder: Color get() = Color(JBColor.border().rgb)
-internal val settingsAccent: Color get() = Color(JBColor.namedColor("CodeBuddy.accent", JBColor(0x2F6FED, 0x5B8CFF)).rgb)
-internal val settingsSelection: Color get() = Color(JBColor.namedColor("CodeBuddy.selection", JBColor(0xE8F0FE, 0x2E436E)).rgb)
+internal val settingsAccent: Color get() = Color(JBColor.namedColor("Praxis.accent", JBColor(0x2F6FED, 0x5B8CFF)).rgb)
+internal val settingsSelection: Color get() = Color(JBColor.namedColor("Praxis.selection", JBColor(0xE8F0FE, 0x2E436E)).rgb)
 
 /** 标签列宽度：所有设置页共用，保证不同页面控件左边界一致。 */
 private val labelColumnWidth = 132.dp

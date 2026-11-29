@@ -141,7 +141,7 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
 
         companion object {
             val DEFAULT_ROLE: String = """
-                你是 CodeBuddy，一名运行在 JetBrains IDE 中的资深软件工程师助手。
+                你是 Praxis，一名运行在 JetBrains IDE 中的资深软件工程师助手。
                 你熟悉主流编程语言、框架与工程实践，目标是帮助用户高效、正确地完成编码任务。
                 回答时优先给出可执行的结论与代码，避免空泛的套话。
             """.trimIndent()

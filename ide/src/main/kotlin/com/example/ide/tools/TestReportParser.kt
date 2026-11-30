@@ -26,16 +26,31 @@ internal data class TestReport(
     val failures: List<TestFailure>,
 ) {
     fun render(exitCode: Int, seconds: Double, framework: String): String = buildString {
-        val status = if (exitCode == 0) "PASSED" else "FAILED"
+        // exit=0 但报告里仍有失败（多模块只跑了部分模块）同样不能算通过。
+        val ok = exitCode == 0 && failed == 0 && errors == 0
+        val status = if (ok) "PASSED" else "FAILED"
         appendLine(
             "结果：$total 个测试，通过 $passed，失败 $failed，错误 $errors，跳过 $skipped" +
                 "（${String.format(Locale.ROOT, "%.1f", seconds)}s，$framework，exit=$exitCode，$status）",
         )
-        if (failures.isEmpty()) {
-            append("失败详情：无")
+        if (total == 0) {
+            // 报告文件存在但 tests=0：常见于测试被跳过、模块未配测试插件、或被 -DskipTests 过滤。
+            // 不能返回空结果——调用方会把「没解析到报告」当成编译失败，这里反过来把
+            // 「一个测试都没跑」当成通过，两种误判都会让模型误以为代码已被验证。
+            append("未收集到任何用例：确认测试类是否被扫描到、是否被跳过；" + "构建若失败（exit=$exitCode），用 run_command 看编译错误。不要据此认为代码没问题。")
             return@buildString
         }
-        appendLine("失败 ${failures.size} 个：")
+        // 失败明细是截断后的列表，标题必须用真实失败数（failed+errors），
+        // 否则「失败 1 个」下面列出 20 条会自相矛盾。
+        val problem = failed + errors
+        // 通过时不额外占一行「失败详情：无」：总数那行已经说清楚了。
+        if (problem == 0) return@buildString
+        if (failures.isEmpty()) {
+            append("失败 $problem 个，但报告里没有可解析的失败详情（可能来自其他格式的报告）。")
+            return@buildString
+        }
+        val omitted = problem - failures.size
+        appendLine("失败 $problem 个，明细列出 ${failures.size} 个${if (omitted > 0) "（其余 $omitted 个省略）" else ""}：")
         failures.forEachIndexed { index, failure ->
             appendLine("${index + 1}. ${failure.className}#${failure.methodName}")
             failure.location?.let { appendLine("   位置：$it") }
@@ -110,7 +125,8 @@ internal object TestReportParser {
                 failures += failuresOf(suite)
             }
         }
-        if (total == 0) return null
+        // total=0 也返回报告：XML 存在却没解析出用例，本身就是需要告诉模型的事实。
+        // 直接返回 null 会被调用方当成「没有报告 → 编译失败」，掩盖真正原因。
         val passed = (total - failed - errors - skipped).coerceAtLeast(0)
         return TestReport(total, passed, failed, errors, skipped, failures.take(20))
     }

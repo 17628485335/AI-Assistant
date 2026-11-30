@@ -12,10 +12,13 @@ import com.intellij.ui.content.ContentFactory
 import javax.swing.Icon
 
 import com.example.ide.chat.ChatComposePanel
+import com.example.ide.chat.ChatPanelRegistry
 
 class ChatToolWindowFactory : ToolWindowFactory {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val panel = ChatComposePanel(project)
+        // 编辑器右键菜单靠这张表拿到同一个面板实例，避免再开一个聊天窗口。
+        ChatPanelRegistry.register(project, panel)
         val content = ContentFactory.getInstance().createContent(panel.component, "", false)
         toolWindow.contentManager.addContent(content)
 

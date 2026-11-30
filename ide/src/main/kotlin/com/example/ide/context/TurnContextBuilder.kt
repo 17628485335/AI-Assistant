@@ -35,7 +35,8 @@ object TurnContextBuilder {
      * @param mode 当前运行模式（ask / craft），与静态提示词里的 mode_policy 对应。
      * @param mentionedFiles 用户通过 @ 显式引用的文件/目录，未引用时为空。
      * @param maxDiagnostics 当前文件诊断最多注入几条。
-     * @param maxSelectedChars 选中代码的最大字符数，超出截断。
+     * @param maxSelectedChars 每一段选中代码的最大字符数，超出截断。
+     * @param maxSelections 单轮最多注入几段选中代码。
      */
     data class Options(
         val mode: String = "craft",
@@ -44,9 +45,14 @@ object TurnContextBuilder {
         // val maxOpenTabs: Int = 8,
         val maxDiagnostics: Int = 8,
         val maxSelectedChars: Int = 4_000,
+        val maxSelections: Int = MAX_SELECTIONS,
     )
 
-    /** 编辑器现场快照；必须在 EDT / 读锁中采集，之后可在任意线程渲染。 */
+    /**
+     * 编辑器现场快照；必须在 EDT / 读锁中采集，之后可在任意线程渲染。
+     *
+     * [selections] 是选区列表：实时采集最多一段，右键菜单「添加到对话」可以累计多段。
+     */
     class EditorSnapshot(
         val activeFile: String?,
         val activeAbsolutePath: String?,
@@ -54,14 +60,21 @@ object TurnContextBuilder {
         // 打开标签页不再进入 turn_context，字段保留注释便于恢复。
         // val openTabs: List<String>,
         val diagnostics: List<String>,
-        val selection: Selection?,
+        val selections: List<Selection>,
     )
 
+    /**
+     * 一段选中代码。
+     *
+     * [file] 只在多段选区时使用：单段沿用原有的 `Selected Code (Lines a-b)` 格式（文件由 Active File 给出），
+     * 多段时每段自带路径，避免模型分不清代码来自哪个文件。
+     */
     class Selection(
         val startLine: Int,
         val endLine: Int,
         val language: String,
         val code: String,
+        val file: String? = null,
     )
 
     /** git 现场快照；[changedFiles] 为 null 表示未执行 `git status`（EDT 回退路径）。 */
@@ -70,6 +83,9 @@ object TurnContextBuilder {
         val changedFiles: Int?,
         val changedPaths: List<String> = emptyList(),
     )
+
+    /** 单轮选区上限：与右键菜单的累计上限一致，每段还会按 [Options.maxSelectedChars] 截断。 */
+    internal const val MAX_SELECTIONS = 6
 
     private const val OPEN = "<turn_context>"
     private const val CLOSE = "</turn_context>"
@@ -106,9 +122,15 @@ object TurnContextBuilder {
             // Open Tabs 已移除：标签页列表对定位问题的帮助有限，还会挤占上下文预算。
             // appendList(sb, "Open Tabs", editor.openTabs)
             appendList(sb, "Diagnostics in Active File", editor.diagnostics)
-            editor.selection?.let { selection ->
+            // 多段选区时每段补上文件路径：此时 Active File 未必是选中代码所在的文件。
+            val multiple = editor.selections.size > 1
+            editor.selections.take(options.maxSelections).forEach { selection ->
                 sb.append("\n- Selected Code (Lines ").append(selection.startLine).append('-')
-                    .append(selection.endLine).append("):")
+                    .append(selection.endLine)
+                if (multiple && !selection.file.isNullOrBlank()) {
+                    sb.append(", ").append(selection.file)
+                }
+                sb.append("):")
                 sb.append("\n```").append(selection.language).append('\n')
                 sb.append(selection.code)
                 if (!selection.code.endsWith('\n')) sb.append('\n')
@@ -151,7 +173,7 @@ object TurnContextBuilder {
                     activeAbsolutePath = activePath,
                     cursorLine = editor?.caretModel?.logicalPosition?.line?.plus(1),
                     diagnostics = editor?.let { diagnosticsOf(project, it, options.maxDiagnostics) }.orEmpty(),
-                    selection = editor?.let { selectionOf(it, language, options.maxSelectedChars) },
+                    selections = listOfNotNull(editor?.let { selectionOf(it, language, options.maxSelectedChars) }),
                 )
             }
         } catch (_: Exception) {
@@ -334,7 +356,7 @@ object TurnContextBuilder {
     }
 
     /** 工程内路径转相对 cwd；cwd 之外的本地文件保留绝对路径，避免模型拼错。 */
-    private fun displayPath(project: Project?, path: String): String {
+    internal fun displayPath(project: Project?, path: String): String {
         val base = project?.basePath ?: return path
         return try {
             val basePath = File(base).toPath()

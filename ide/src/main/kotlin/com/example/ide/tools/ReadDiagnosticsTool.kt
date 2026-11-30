@@ -12,6 +12,7 @@ import com.intellij.openapi.application.runReadAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.psi.PsiDocumentManager
@@ -50,23 +51,70 @@ class ReadDiagnosticsTool(private val project: Project) {
         }
         if (files.isEmpty()) return "(没有可检查的文件)"
 
-        val out = StringBuilder()
+        val blocks = StringBuilder()
         var total = 0
+        var analyzed = 0
+        var unavailable = 0
+        var clean = 0
         files.forEach { file ->
+            val reason = unavailableReason(file)
+            if (reason != null) {
+                unavailable++
+                blocks.appendLine("## ${relative(file)}: ⚠ 诊断不可用 — $reason")
+                return@forEach
+            }
+            analyzed++
             val issues = diagnosticsOf(file, severity, maxItems)
             if (issues.isEmpty()) {
-                out.appendLine("## ${relative(file)}: 无问题")
+                // 「无问题」不逐文件输出：一文件两行，扫全部已打开文件时全是噪声。
+                clean++
             } else {
                 total += issues.size
-                out.appendLine("## ${relative(file)} (${issues.size} 个问题)")
-                issues.forEach { out.appendLine(it) }
+                blocks.appendLine("## ${relative(file)} (${issues.size} 个问题)")
+                issues.forEach { blocks.appendLine(it) }
             }
-            out.appendLine()
         }
-        if (total == 0) {
-            out.appendLine("提示：daemon 可能尚未分析完成；若刚改完文件，可稍后重试或跑 run_tests 做编译级验证。")
+        return ToolText.truncate(buildString {
+            append(blocks)
+            when {
+                // 一个文件都没真正分析：空高亮不能当「没有错误」，否则模型会拿它当验证依据。
+                analyzed == 0 -> append(
+                    "⚠ 以上文件都没有可用的语言级诊断（$unavailable 个不可分析），这不是「检查通过」。" +
+                        "请用 run_tests 或 run_command 做编译验证。",
+                )
+
+                total == 0 -> append(
+                    "无问题：已检查 $analyzed 个文件（severity=$severity）。" +
+                        "daemon 可能尚未分析完；若刚改完文件，可稍后重试或跑 run_tests 做编译验证。" +
+                        if (unavailable > 0) "另有 $unavailable 个文件无法分析（见上）。" else "",
+                )
+
+                clean > 0 -> append("另有 $clean 个文件无问题")
+            }
+        }.trimEnd(), DIAGNOSTICS_MAX_CHARS)
+    }
+
+    /**
+     * 为什么这个文件拿不到可信的诊断。
+     *
+     * daemon 只分析「项目内容根内的源码文件」：未索引文件、库源码、非源码类型的高亮
+     * 天然是空列表，而空列表不等于没有错误。必须把这种情况单独说出来，
+     * 否则模型会把「没检查」当成「检查通过」。
+     */
+    private fun unavailableReason(file: VirtualFile): String? {
+        if (file.isDirectory) return "目标不是文件"
+        val index = ProjectRootManager.getInstance(project).fileIndex
+        val root = runReadAction { index.getContentRootForFile(file) }
+            ?: return "不在项目内容根下（未被索引，IDE 不会分析它）"
+        val inSource = runReadAction { index.isInSourceContent(file) }
+        if (!inSource) {
+            return "不在源码根内（${root.path} 下但不是 sources root，IDE 不做语言级分析）"
         }
-        return out.toString().trimEnd()
+        val extension = file.extension?.lowercase()
+        if (extension !in SOURCE_EXTENSIONS) {
+            return "扩展名 .$extension 不是可分析的源码类型"
+        }
+        return null
     }
 
     private fun openFiles(): List<VirtualFile> =
@@ -126,4 +174,12 @@ class ReadDiagnosticsTool(private val project: Project) {
 
     private fun isOpen(file: VirtualFile): Boolean =
         FileEditorManager.getInstance(project).openFiles.any { it == file }
+
+    private companion object {
+        /** daemon 会做语言级分析的源码类型；其它扩展名的「无问题」不可信。 */
+        val SOURCE_EXTENSIONS = setOf("java", "kt", "kts", "groovy", "scala")
+
+        /** 诊断输出上限：问题清单再长也不会超过这个量级，超出说明该缩小到单个文件。 */
+        const val DIAGNOSTICS_MAX_CHARS = 8_000
+    }
 }

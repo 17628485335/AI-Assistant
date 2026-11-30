@@ -182,4 +182,187 @@ class JsonlChatSessionStoreTest {
         assertTrue(lines[0].contains("\"type\":\"header\""))
         assertEquals(listOf("hi", "hello"), store.loadMessages(legacyId).map { it.content })
     }
+
+    @Test
+    fun `duplicate tool record with same callId is written once`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        val tool = StoredMessage.tool(
+            name = "apply_patch",
+            arguments = "{\"path\":\"a.kt\"}",
+            result = "已应用",
+            ok = true,
+            callId = "call-1",
+        )
+        store.appendMessages(meta.id, listOf(StoredMessage(role = Role.USER, content = "改一下"), tool))
+        // 重试/事件重放会带着新的消息 id 再提交同一次工具结果，只能落库一次。
+        store.appendMessages(meta.id, listOf(tool.copy(id = "another-id")))
+        store.close()
+
+        val reopened = JsonlChatSessionStore(dir)
+        val messages = reopened.loadMessages(meta.id)
+        assertEquals(2, messages.size)
+        assertEquals(2, reopened.listSessions().single().messageCount)
+        assertEquals(listOf("call-1"), messages.filter { it.isToolRecord() }.map { it.toolCallId })
+        // 文件行数 = header + 消息数：被丢弃的记录不能占用 seq。
+        val lines = Files.readAllLines(dir.resolve("sessions").resolve("${meta.id}.jsonl"), UTF_8)
+        assertEquals(3, lines.size)
+    }
+
+    @Test
+    fun `different callIds are all kept`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        store.appendMessages(meta.id, listOf(StoredMessage.tool("read_file", "{}", "a", true, "call-1")))
+        store.appendMessages(meta.id, listOf(StoredMessage.tool("read_file", "{}", "b", true, "call-2")))
+
+        val messages = store.loadMessages(meta.id)
+        assertEquals(listOf("call-1", "call-2"), messages.map { it.toolCallId })
+        assertEquals(listOf(1, 2), messages.map { it.seq })
+    }
+
+    @Test
+    fun `tool records without callId keep legacy append behavior`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        val legacy = StoredMessage.tool("run_command", "{}", "ok", true, callId = "")
+        store.appendMessages(meta.id, listOf(legacy))
+        store.appendMessages(meta.id, listOf(legacy.copy(id = "second")))
+
+        // 没有 callId 就无法判定重复，不能靠工具名+参数猜测。
+        assertEquals(2, store.loadMessages(meta.id).size)
+    }
+
+    @Test
+    fun `clearMessages resets dedup index`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        val tool = StoredMessage.tool("apply_patch", "{}", "ok", true, "call-1")
+        store.appendMessages(meta.id, listOf(tool))
+        store.clearMessages(meta.id)
+        store.appendMessages(meta.id, listOf(tool.copy(id = "after-clear")))
+
+        assertEquals(listOf("call-1"), store.loadMessages(meta.id).map { it.toolCallId })
+    }
+
+    @Test
+    fun `replaceMessages rebuilds dedup index`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        val tool = StoredMessage.tool("apply_patch", "{}", "ok", true, "call-1")
+        store.appendMessages(meta.id, listOf(tool))
+        // 整表替换后旧记录已不存在，同一个 callId 必须能再写进来。
+        store.replaceMessages(meta.id, emptyList())
+        store.appendMessages(meta.id, listOf(tool.copy(id = "after-replace")))
+
+        assertEquals(listOf("call-1"), store.loadMessages(meta.id).map { it.toolCallId })
+    }
+
+    @Test
+    fun `persists file change summaries across reopen`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        store.appendMessages(
+            meta.id,
+            listOf(
+                StoredMessage.tool(
+                    name = "apply_patch",
+                    arguments = "{}",
+                    result = "已应用",
+                    ok = true,
+                    callId = "call-1",
+                    round = 1,
+                    changes = listOf(
+                        StoredFileChange(
+                            path = "src/A.kt",
+                            kind = "MODIFY",
+                            added = 3,
+                            removed = 1,
+                            diff = "@@ -1 +1 @@\n-a\n+b",
+                            toolName = "apply_patch",
+                            absolutePath = "/tmp/A.kt",
+                        ),
+                    ),
+                ),
+            ),
+        )
+        store.close()
+
+        // 重启后靠这些字段重建「本轮变更」折叠块；前后全文不落盘，Diff 退化为内嵌预览。
+        val tool = JsonlChatSessionStore(dir).loadMessages(meta.id).single()
+        assertEquals(1, tool.changes.size)
+        val change = tool.changes.single()
+        assertEquals("src/A.kt", change.path)
+        assertEquals("MODIFY", change.kind)
+        assertEquals(3, change.added)
+        assertEquals(1, change.removed)
+        assertTrue(change.diff.isNotBlank())
+        assertEquals("apply_patch", change.toolName)
+        assertEquals("/tmp/A.kt", change.absolutePath)
+    }
+
+    @Test
+    fun `legacy tool record without changes parses as empty list`(@TempDir dir: Path) {
+        val legacyId = "legacy-tool"
+        val sessionsDir = dir.resolve("sessions")
+        Files.createDirectories(sessionsDir)
+        // 旧版本写入的工具记录没有 changes 字段，反序列化必须回退到空列表而不是丢掉整条记录。
+        Files.writeString(
+            sessionsDir.resolve("$legacyId.jsonl"),
+            "{\"type\":\"header\",\"version\":1,\"sessionId\":\"$legacyId\",\"title\":\"Legacy\",\"createdAt\":0}\n" +
+                "{\"seq\":1,\"role\":\"TOOL\",\"content\":\"ok\",\"kind\":\"tool\",\"ok\":true," +
+                "\"toolName\":\"apply_patch\",\"toolArgs\":\"{}\",\"toolCallId\":\"call-1\",\"round\":1}\n",
+        )
+
+        val tool = JsonlChatSessionStore(dir).loadMessages(legacyId).single()
+        assertEquals("call-1", tool.toolCallId)
+        assertTrue(tool.changes.isEmpty())
+    }
+
+    @Test
+    fun `summary file is created per session and can be overwritten`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        // 每个会话一个摘要文件：新建后就已经存在（空摘要）。
+        val file = dir.resolve("summaries").resolve("${meta.id}.summary.json")
+        assertTrue(Files.exists(file))
+        assertEquals(null, store.readSummary(meta.id))
+
+        store.writeSummary(meta.id, SessionSummary("第一版摘要", "USER:1"))
+        store.writeSummary(meta.id, SessionSummary("第二版摘要", "USER:2"))
+        store.close()
+
+        // 可覆写：重启后只剩最后一份，且只对应一个摘要文件。
+        val reopened = JsonlChatSessionStore(dir)
+        val summary = reopened.readSummary(meta.id)!!
+        assertEquals("第二版摘要", summary.summary)
+        assertEquals("USER:2", summary.anchor)
+        assertEquals(1L, Files.list(dir.resolve("summaries")).use { it.count() })
+
+        // 清空历史时摘要一起清掉：否则新一轮开头会挂着上一段历史的摘要。
+        reopened.clearMessages(meta.id)
+        assertEquals(null, reopened.readSummary(meta.id))
+
+        // 会话删掉，摘要文件跟着清掉。
+        reopened.deleteSession(meta.id)
+        assertEquals(null, reopened.readSummary(meta.id))
+        assertTrue(!Files.exists(file))
+    }
+
+    @Test
+    fun `summary write for unknown session is dropped`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        store.deleteSession(meta.id)
+
+        // 会话已不在索引里（另一个窗口删的）：不能再写，否则 summaries/ 会积下无主的孤儿文件。
+        store.writeSummary(meta.id, SessionSummary("旧会话的摘要", "USER:1"))
+        assertEquals(null, store.readSummary(meta.id))
+        assertEquals(0L, Files.list(dir.resolve("summaries")).use { it.count() })
+
+        // 仍存在的会话不受影响。
+        val alive = store.createSession("Chat 2")
+        store.writeSummary(alive.id, SessionSummary("摘要", "USER:2"))
+        assertEquals("摘要", store.readSummary(alive.id)?.summary)
+    }
 }

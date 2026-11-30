@@ -18,8 +18,10 @@ internal object CommandGuards {
         val operator = findShellOperator(command) ?: return null
         return buildString {
             append("不支持 `").append(operator).append("`：命令直接以 argv 执行，不经过 shell。\n")
-            append("请拆成多次调用（先建目录、再解压、最后查看输出）；")
-            append("需要用管道/重定向查看输出时，改用 read_log、search_code 或 write_file。\n")
+            append("常见等价写法：\n")
+            append("- 不需要 `2>/dev/null` 或 `> out.txt`：stdout/stderr 已由工具捕获并返回，直接去掉重定向即可。\n")
+            append("- 不要 `cmd1 && cmd2` 或 `cmd | head`：拆成多次调用，根据上一步返回结果决定下一步。\n")
+            append("- 需要查看文件内容用 read_file，需要搜索用 search_code，不需要 `cat` / `grep` 管道。\n")
             append("本次未执行：").append(command.trim())
         }
     }
@@ -75,6 +77,19 @@ internal object CommandGuards {
             }
         }
         if (current.isNotEmpty()) result += current.toString()
-        return result
+        // 工具直接用 argv 执行，不会经过 shell，因此 `~` 必须自己展开；
+        // 否则 `ls ~/.m2` 会被当成一个相对路径 `~/.m2`，报「文件不存在」。
+        return result.map(::expandHome)
+    }
+
+    /** 展开 shell 会处理但这里不会处理的 `~`；其它含 `~` 的写法（如 `~user`）保持原样。 */
+    private fun expandHome(token: String): String {
+        val home = System.getProperty("user.home").orEmpty()
+        if (home.isEmpty()) return token
+        return when {
+            token == "~" -> home
+            token.startsWith("~/") -> home + token.substring(1)
+            else -> token
+        }
     }
 }

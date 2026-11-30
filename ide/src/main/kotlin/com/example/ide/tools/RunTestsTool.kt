@@ -1,11 +1,13 @@
 package com.example.ide.tools
 
+import com.example.core.tool.ToolFailure
 import com.example.core.tool.ToolIcons
 import com.example.core.tool.ToolMeta
 import com.example.core.tool.ToolParam
 import com.example.core.tool.ToolParamType
 import com.example.core.tool.ToolParams
 import com.intellij.openapi.project.Project
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Locale
@@ -48,23 +50,87 @@ class RunTestsTool(private val project: Project) {
     private data class Plan(val command: List<String>, val framework: String)
 
     private fun buildPlan(dir: Path, target: String?): Plan? {
-        val mvnw = dir.resolve("mvnw")
-        val gradlew = dir.resolve("gradlew")
         return when {
             Files.isRegularFile(dir.resolve("pom.xml")) -> {
-                val mvn = if (Files.isExecutable(mvnw)) listOf("./mvnw") else listOf("mvn")
+                val mvn = buildCommand(dir, wrapper = "mvnw", name = "mvn", envKeys = listOf("MAVEN_HOME", "M2_HOME"))
                 val t = target?.let { listOf("-Dtest=$it") } ?: emptyList()
                 Plan(mvn + listOf("-q", "-B") + t + listOf("test"), "maven")
             }
             Files.isRegularFile(dir.resolve("build.gradle.kts")) || Files.isRegularFile(dir.resolve("build.gradle")) -> {
-                val gradle = if (Files.isExecutable(gradlew)) listOf("./gradlew") else listOf("gradle")
+                val gradle = buildCommand(dir, wrapper = "gradlew", name = "gradle", envKeys = listOf("GRADLE_HOME"))
                 val t = target?.let { listOf("--tests", it) } ?: emptyList()
                 Plan(gradle + listOf("test", "--console=plain") + t, "gradle")
             }
-            Files.isRegularFile(dir.resolve("package.json")) -> Plan(listOf("npm", "test", "--silent"), "npm")
+            Files.isRegularFile(dir.resolve("package.json")) -> {
+                val npm = buildCommand(dir, wrapper = "", name = "npm", envKeys = emptyList())
+                Plan(npm + listOf("test", "--silent"), "npm")
+            }
             else -> null
         }
     }
+
+    /**
+     * 解析构建可执行文件：wrapper → 项目内 tools/**/bin → 环境变量 → PATH。
+     *
+     * 沙箱 IDE 的 PATH 通常不带 mvn / gradle（用 Homebrew 或专目录安装时尤其如此），
+     * 直接写裸命令名会得到 exit=2 “command not found”，模型会当成测试失败。
+     * 找不到时抛 [ToolFailure] 并给出可复制的绝对路径写法，而不是悄悄失败。
+     */
+    private fun buildCommand(dir: Path, wrapper: String, name: String, envKeys: List<String>): List<String> {
+        if (wrapper.isNotEmpty() && Files.isExecutable(dir.resolve(wrapper))) {
+            return listOf("./$wrapper")
+        }
+        findInTools(dir, name)?.let { return listOf(it.toString()) }
+        envKeys.firstNotNullOfOrNull { key ->
+            System.getenv(key)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { Path.of(it).resolve("bin").resolve(name) }
+                ?.takeIf { Files.isExecutable(it) }
+        }?.let { return listOf(it.toString()) }
+        if (pathExecutable(name)) return listOf(name)
+
+        val searched = buildString {
+            append("wrapper / tools/**/bin")
+            if (envKeys.isNotEmpty()) append(" / ${envKeys.joinToString("/")}")
+            append(" / PATH")
+        }
+        throw ToolFailure(
+            "找不到 $name（已查：$searched）。\n" +
+                "改用 run_command 并给出绝对路径，如 `…/$name -q -B test`。",
+        )
+    }
+
+    /** 在项目内（含上层目录）的 `tools` 目录里找 `<name>`：只认 `bin/` 下的可执行文件。 */
+    private fun findInTools(dir: Path, name: String): Path? {
+        var current: Path? = dir.toAbsolutePath().normalize()
+        var levels = 0
+        while (current != null && levels <= MAX_UPWARD_LEVELS) {
+            val tools = current.resolve("tools")
+            if (Files.isDirectory(tools)) {
+                val hit = runCatching {
+                    Files.walk(tools, TOOLS_MAX_DEPTH).use { stream ->
+                        stream.filter { Files.isRegularFile(it) }
+                            .filter { it.fileName.toString() == name }
+                            .filter { it.parent?.fileName?.toString() == "bin" }
+                            .findFirst()
+                            .orElse(null)
+                    }
+                }.getOrNull()
+                if (hit != null && Files.isExecutable(hit)) return hit
+            }
+            current = current.parent
+            levels++
+        }
+        return null
+    }
+
+    /** PATH 里是否真的存在该可执行文件；避免返回裸命令名后得到 exit=2。 */
+    private fun pathExecutable(name: String): Boolean =
+        System.getenv("PATH").orEmpty()
+            .split(File.pathSeparatorChar)
+            .asSequence()
+            .filter { it.isNotBlank() }
+            .any { Files.isExecutable(Path.of(it, name)) }
 
     /**
      * 没有 XML 报告时的兜底：通常意味着编译失败。
@@ -82,9 +148,8 @@ class RunTestsTool(private val project: Project) {
         }
         appendLine(
             "结果：没有解析到测试报告（$framework，exit=${result.exitCode}，" +
-                "${String.format(Locale.ROOT, "%.1f", elapsed)}s）",
+                "${String.format(Locale.ROOT, "%.1f", elapsed)}s）；通常是编译/构建失败，或该框架不输出 JUnit XML。",
         )
-        appendLine("通常是编译/构建失败，或该框架不输出 JUnit XML。")
 
         val summary = parseSummary(result.output)
         if (summary != null) {
@@ -122,5 +187,13 @@ class RunTestsTool(private val project: Project) {
                 return "tests=${match.groupValues[3]} failed=${match.groupValues[1]} passed=${match.groupValues[2]}"
             }
         return null
+    }
+
+    private companion object {
+        /** 向上查找 tools 目录的最大层数：多模块仓库常见 2-3 层。 */
+        const val MAX_UPWARD_LEVELS = 6
+
+        /** tools 目录内的最大搜索深度：tools/apache-maven-3.9.9/bin/mvn 是 3 层。 */
+        const val TOOLS_MAX_DEPTH = 4
     }
 }

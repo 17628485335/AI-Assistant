@@ -1,11 +1,16 @@
 package com.example.core.agent
 
 import com.example.core.context.ContextPolicy
+import com.example.core.context.HistorySummarizer
+import com.example.core.context.TokenCounter
 import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmResponse
 import com.example.core.llm.LlmStreamEvent
+import com.example.core.llm.LlmUsage
 import com.example.core.message.AiMessage
+import com.example.core.message.HumanMessage
 import com.example.core.message.Message
+import com.example.core.message.Role
 import com.example.core.message.ToolCall
 import com.example.core.tool.ToolRegistry
 import com.example.core.tool.ToolResult
@@ -17,6 +22,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.runBlocking
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.MessageDigest
 
 class ReActAgent(
     client: LlmClient,
@@ -32,6 +40,21 @@ class ReActAgent(
 
     private val stepLimit: Int? = maxSteps
     private val hintStep: Int? = softSteps?.let { soft -> minOf(soft, stepLimit ?: Int.MAX_VALUE) }
+
+    /**
+     * 已执行过的写/执行类调用（key = 工具名 + 参数）。
+     *
+     * AgentPoolService 按配置缓存 agent 实例，所以这张表能跨请求生效：
+     * 用户重试、界面重发、或模型在新请求里原样重复同一步时直接复用结果，
+     * 不会把已经应用的补丁再打一次（那会直接报「找不到原文」）。
+     *
+     * 只记录成功的写操作：失败必须允许真正重试；只读工具不入表——
+     * 文件内容会变，缓存旧结果比重复读更危险。
+     */
+    private val executedWrites = object : LinkedHashMap<String, ToolResult>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ToolResult>?): Boolean =
+            size > EXECUTED_WRITE_CACHE
+    }
 
     override fun run(
         userInput: String,
@@ -76,6 +99,10 @@ class ReActAgent(
         var forceSummary = false
         // 上一轮发现「没有新信息」，下一轮请求里注入收敛提示。
         var stagnated = false
+        // 工具显式要求结束本轮（ask_user）：把它的内容作为本轮回答，不再请求模型。
+        var stopWith: String? = null
+        // 本轮已附带的图片张数：图片每轮都随历史重发，不设上限时多次读图能把预算吃穿。
+        var attachedImages = 0
 
         while (stepLimit == null || steps < stepLimit || forceSummary) {
             steps++
@@ -92,10 +119,16 @@ class ReActAgent(
                 else -> null
             }
             stagnated = false
-            val request = if (hint != null) conversation + Message.system(hint) else conversation
+            // 历史不裁剪：全量随请求发送，前缀只增不减，缓存可以一路命中。
+            // 唯一的瘦身手段是摘图片——整体超预算时才触发，且图片无法按文本裁剪。
+            shedImagesUntilFit(conversation)
+            val request = buildList {
+                addAll(conversation)
+                if (hint != null) add(Message.system(hint))
+            }
 
             var response: LlmResponse? = null
-            chatStream(fitContext(request)).collect { event ->
+            chatStream(request).collect { event ->
                 when (event) {
                     is LlmStreamEvent.ThinkingToken -> emit(AgentStreamEvent.ThinkingToken(event.text))
                     is LlmStreamEvent.Token -> emit(AgentStreamEvent.Token(event.text))
@@ -110,6 +143,12 @@ class ReActAgent(
             emit(AgentStreamEvent.LlmCallFinished(steps, executedTools, current.usage))
             answer = current.content
             finishReason = current.finishReason
+            // 实测上下文逼近窗口：把较早轮次压成摘要，只留最近两轮原文。
+            // 必须在下一步请求之前完成，否则下一步照样超长。
+            summarizeIfNearLimit(conversation, current.usage)?.let { summarized ->
+                // 摘要与「未摘要历史的起点」交给调用方落盘：每会话一个摘要文件，覆写。
+                emit(AgentStreamEvent.HistorySummarized(summarized.summary, summarized.anchor))
+            }
 
             if (toolCalls.isEmpty() || finalRound) {
                 // 最后一轮的回复同样要进对话：否则调用方拿到的 messages 里没有这条 AIMessage，
@@ -146,14 +185,13 @@ class ReActAgent(
                         stalled = true
                         results[index] = ToolResult(
                             false,
-                            "同一条调用（${call.name}）已用相同参数执行了 ${times - 1} 次且结果没有变化，" +
-                                "判定为无效循环并停止。请换一种方式（缩小命令范围、更换工具或参数），或直接基于已有结果回答。",
+                            "${call.name} 已用相同参数执行 ${times - 1} 次且结果无变化，" +
+                                "判定为无效循环并停止。请换一种方式或基于已有结果回答。",
                         )
                     }
                     times >= REPEAT_SKIP_AT -> results[index] = ToolResult(
                         false,
-                        "该调用与之前完全相同，结果见上一条 tool 消息，本次没有重复执行。" +
-                            "请分析已有输出后再决定下一步，不要原样重试。",
+                        "与之前完全相同的调用，结果见上一条 tool 消息，本次未执行。请勿原样重试。",
                     )
                     else -> pending += index
                 }
@@ -188,11 +226,36 @@ class ReActAgent(
 
             toolCalls.forEachIndexed { index, call ->
                 val toolResult = results[index] ?: ToolResult(false, "工具未执行")
-                conversation.add(Message.tool(toolResult.content, call.id))
+                // 进历史前统一封顶：历史一旦写入就不再改（前缀缓存），所以限额只能在这里做，
+                // 不能靠后面的整轮丢弃——那会把真正有用的上下文一起删掉。
+                // 只裁一次：历史、界面、落盘用同一份字节，重启恢复后的前缀才与在线时逐字节一致。
+                val content = capToolContent(call, toolResult.content)
+                conversation.add(Message.tool(content, call.id))
+                // tool 消息只能带文本：图片由 agent 补一条用户消息挂上去，模型下一轮才真能看到。
+                if (toolResult.images.isNotEmpty()) {
+                    if (attachedImages + toolResult.images.size > MAX_IMAGES_PER_TURN) {
+                        conversation.add(
+                            Message.user(
+                                "（本轮附图已达 $MAX_IMAGES_PER_TURN 张上限，这张没有附上；请先基于已有图片回答）",
+                                synthetic = true,
+                            ),
+                        )
+                    } else {
+                        conversation.add(
+                            Message.user(
+                                "（上面这张图由 ${call.name} 读取）",
+                                toolResult.images,
+                                synthetic = true,
+                            ),
+                        )
+                        attachedImages += toolResult.images.size
+                    }
+                }
+                if (toolResult.stop && stopWith == null) stopWith = toolResult.content
                 emit(
                     AgentStreamEvent.ToolExecuted(
                         name = call.name,
-                        content = toolResult.content,
+                        content = content,
                         ok = toolResult.ok,
                         arguments = call.arguments,
                         callId = call.id,
@@ -202,6 +265,13 @@ class ReActAgent(
                     answer = "工具执行失败: ${toolResult.content.take(ANSWER_FAILURE_CHARS)}"
                 }
             }
+            // ask_user 这类工具要求暂停：把问题本身当成本轮回答，等用户下一条消息再继续。
+            if (stopWith != null) {
+                answer = listOf(answer.takeIf { it.isNotBlank() }, stopWith)
+                    .filterNotNull()
+                    .joinToString("\n\n")
+                break
+            }
             // 判定死循环后不立刻掐断：再给模型一轮，用已有结果写结论（对用户比「已取消」有用）。
             if (stalled) forceSummary = true
         }
@@ -209,21 +279,162 @@ class ReActAgent(
         emit(AgentStreamEvent.Complete(AgentResult(conversation, answer, steps, finishReason)))
     }.flowOn(Dispatchers.IO)
 
-    private fun runTool(call: ToolCall): ToolResult =
+    /**
+     * 工具声明的固定开销（每次请求都重发，见 [Agent.toolSchemaTokens]）。
+     *
+     * 缓存在实例上：agent 被 AgentPoolService 复用，工具表在生命周期内不变，
+     * 而估算要跑一遍三十多个工具的完整 schema，不能每步都算。
+     */
+    private val toolSchemaTokenCost: Int by lazy { toolSchemaTokens() }
+
+    /**
+     * 真正留给对话的预算：总预算扣掉工具声明。
+     *
+     * 服务端算的是 tools + messages 的总和。只按 messages 倒计时会让「看起来还在预算内」
+     * 的请求其实已经超长，因此超预算判断必须把 tools 一起计入。
+     */
+    private val requestBudget: ContextPolicy.Budget by lazy {
+        contextBudget.copy(
+            maxTokens = contextBudget.maxTokens - toolSchemaTokenCost,
+            reserveForAnswer = 0,
+        )
+    }
+
+    /**
+     * 超预算时的最后手段：从最早的图片开始摘掉。
+     *
+     * 历史已不再按预算裁剪，所以请求超长时唯一能瘦身的就是图片；
+     * 图片进历史后无法按文本裁剪，只能整张拿掉。
+     *
+     * 关键是把改写写回 [conversation]：一旦摘除就固化，后续步骤与落盘看到同一份内容，
+     * 而不会每次请求都改写一次前缀。
+     */
+    private fun shedImagesUntilFit(conversation: MutableList<Message>) {
+        val headCount = headSystemCount(conversation)
+        while (overBudget(conversation)) {
+            val index = (headCount until conversation.size).firstOrNull { i ->
+                val message = conversation[i]
+                message is HumanMessage && message.images.isNotEmpty()
+            } ?: break
+            val message = conversation[index] as HumanMessage
+            conversation[index] = message.copy(images = emptyList())
+        }
+    }
+
+    private fun overBudget(conversation: List<Message>): Boolean {
+        val limit = requestBudget.tokenLimit
+        if (limit <= 0) return false
+        return TokenCounter.estimate(conversation, contextBudget.model) > limit
+    }
+
+    /**
+     * 实测上下文超过窗口 [HistorySummarizer.TRIGGER_RATIO] 时压缩较早轮次。
+     *
+     * 触发点放在每次 LLM 调用结束后：服务端刚返回的 usage 是这一次请求的真实输入量，
+     * 比发送前估算更准；而摘要必须赶在下一步请求之前完成，否则下一步照样超长。
+     *
+     * 网关不返回 usage 时退回本地估算；摘要失败（请求异常、返回空、轮次不足）
+     * 一律保留原历史——压缩失败不能把对话搞坏。
+     *
+     * @return 发生摘要时的成果（已就地替换 [conversation]），未触发时为 null。
+     */
+    private fun summarizeIfNearLimit(conversation: MutableList<Message>, usage: LlmUsage?): HistorySummarizer.Result? {
+        val window = contextBudget.maxTokens
+        if (window <= 0) return null
+        val measured = usage?.totalTokens ?: 0
+        val used = if (measured > 0) {
+            measured
+        } else {
+            TokenCounter.estimate(conversation, contextBudget.model) + toolSchemaTokenCost
+        }
+        if (used.toDouble() / window < HistorySummarizer.TRIGGER_RATIO) return null
+        val summarized = HistorySummarizer.summarize(conversation, client) ?: return null
+        // 就地替换：后续步骤、界面展示与落盘拿到的是同一份摘要后的历史。
+        conversation.clear()
+        conversation.addAll(summarized.messages)
+        return summarized
+    }
+
+    /**
+     * 头部连续的 System 消息数（静态提示词）。
+     *
+     * 摘图片时跳过它们：图片只会挂在用户消息上，系统提示词本身没有可摘内容。
+     */
+    private fun headSystemCount(conversation: List<Message>): Int =
+        conversation.takeWhile { it.role == Role.SYSTEM }.size
+
+    private fun runTool(call: ToolCall): ToolResult {
         if (readOnlyTools && call.name !in READ_ONLY_TOOLS) {
-            ToolResult(
+            return ToolResult(
                 false,
                 "当前是 Chat 模式（只读），不允许调用 ${call.name}。请切换到 Craft 模式再执行修改。",
             )
-        } else {
-            executeTool(call)
         }
+        // 只读工具每次都真正执行：文件内容会变，缓存结果会变成幻觉。
+        if (call.name in READ_ONLY_TOOLS) return executeTool(call)
+
+        val key = call.name + '\u0000' + call.arguments
+        synchronized(executedWrites) {
+            executedWrites[key]?.let { cached ->
+                return ToolResult(
+                    cached.ok,
+                    // 结果本身同样封顶：缓存命中时再灌一次大文本，等于把同一段内容付两遍 token。
+                    capToolContent(call, cached.content) +
+                        "\n\n（此前已执行过，本次复用结果，未重复执行；如需重跑请调整参数。）",
+                )
+            }
+        }
+        val result = executeTool(call)
+        // 只记住成功的写操作：失败重试必须真正落盘，否则模型会被永远卡在同一步。
+        if (result.ok) synchronized(executedWrites) { executedWrites[key] = result }
+        return result
+    }
 
     /** 结果指纹：抹掉数字与空白，只保留结构；时间戳、端口、pid、计数因此不影响判重。 */
     private fun normalizeFingerprint(text: String): String =
         text.replace(DIGITS, "#").replace(WHITESPACE, " ").trim().take(FINGERPRINT_CHARS)
 
+    /**
+     * 单条工具结果进上下文前的最后一道闸门。
+     *
+     * 各工具已按用途自行裁剪，这里只兜「意外超大」的结果：超出上限时保留头尾，
+     * 中间内容写到临时文件，并在结果里给出路径——模型需要时再 read_file 精确取回，
+     * 而不是让一段日志把上下文吃掉、逼着后面按整轮丢弃真实历史。
+     */
+    private fun capToolContent(call: ToolCall, content: String): String {
+        val limit = toolResultLimit(call.name)
+        if (content.length <= limit) return content
+        val head = limit * 3 / 4
+        val tail = limit - head
+        val omitted = content.length - head - tail
+        val spilled = spillOutput(call, content)
+        return buildString(limit + 200) {
+            append(content, 0, head)
+            append("\n...[中间省略 $omitted 字符，")
+            append(if (spilled != null) "完整输出已写入 $spilled，可用 read_file 查看" else "已截断")
+            append("]...\n")
+            append(content, content.length - tail, content.length)
+        }
+    }
+
+    /** 把完整输出写到临时文件，返回路径；写入失败时返回 null（退化为纯截断）。 */
+    private fun spillOutput(call: ToolCall, content: String): String? = runCatching {
+        val dir = Path.of(System.getProperty("java.io.tmpdir"), "praxis-tool-output")
+        Files.createDirectories(dir)
+        // 文件名取内容指纹：同样的输出落到同一个文件，不会因重试堆出一堆临时文件。
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(content.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+            .take(12)
+        val file = dir.resolve("${call.name}-$digest.log")
+        if (!Files.exists(file)) Files.writeString(file, content)
+        file.toString()
+    }.getOrNull()
+
     companion object {
+        /** 跨请求复用写操作结果的容量：一条补丁结果通常很大，不保留太多。 */
+        private const val EXECUTED_WRITE_CACHE = 512
+
         /** 步数耗尽前的收尾提示，只追加到当次请求，不进入对话历史。 */
         private const val LAST_STEP_HINT =
             "信息已经足够。请立即基于已有的观察结果给出最终回答，不要再调用任何工具。"
@@ -255,6 +466,14 @@ class ReActAgent(
         /** 同一份结果指纹出现 N 次：判定死循环，强制收尾。 */
         private const val RESULT_REPEAT_STOP_AT = 5
 
+        /**
+         * 单轮最多附带的图片张数。
+         *
+         * 图片不像文本，无法在进历史后裁剪（改了就是断路缓存），所以只能限制新增：
+         * 每张约 800 token，且每一轮都随历史重发。与聊天框的未发送附件上限保持一致。
+         */
+        private const val MAX_IMAGES_PER_TURN = 4
+
         /** 指纹比对的最短长度：过短的输出（空白、`done`）不足以证明「没有新信息」。 */
         private const val MIN_FINGERPRINT_CHARS = 12
 
@@ -264,6 +483,17 @@ class ReActAgent(
         /** 工具失败时塞进 answer 的最大长度，避免整段日志变成最终回答。 */
         private const val ANSWER_FAILURE_CHARS = 300
 
+        /**
+         * 单条结果进上下文的上限。
+         *
+         * 读文件/源码类保留细节；命令与测试类日志密度低；其余（列举、搜索、写入）更小。
+         */
+        private fun toolResultLimit(name: String): Int = when (name) {
+            "read_file", "library_api", "fetch_url" -> 12_000
+            "run_command", "run_tests" -> 8_000
+            else -> 8_000
+        }
+
         private val DIGITS = Regex("\\d+")
         private val WHITESPACE = Regex("\\s+")
 
@@ -272,6 +502,7 @@ class ReActAgent(
             "read_file", "list_directory", "glob_files", "search_code",
             "find_symbol", "file_outline", "find_references", "read_diagnostics",
             "web_search", "fetch_url", "git_info", "library_api", "read_log",
+            "read_image", "call_hierarchy", "list_tests", "list_run_configurations",
         )
     }
 }

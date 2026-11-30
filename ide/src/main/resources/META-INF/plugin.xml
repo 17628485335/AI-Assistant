@@ -63,5 +63,59 @@
             description="Open Praxis">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
         </action>
+
+        <!-- 编辑器右键菜单：选中代码后出现的 Praxis 子菜单（添加到对话 / 编辑 / 解释 / 优化 / 注释）。 -->
+        <group
+            id="Praxis.EditorSelectionMenu"
+            class="com.example.ide.action.EditorSelectionMenuGroup"
+            text="Praxis"
+            popup="true">
+            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+        </group>
+
+        <action
+            id="com.example.ide.AddSelectionToChat"
+            class="com.example.ide.action.AddSelectionToChatAction"
+            text="添加到对话"
+            description="把选中的代码加入对话输入框，由你补充问题">
+            <add-to-group group-id="Praxis.EditorSelectionMenu" anchor="last"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt meta I"/>
+        </action>
+
+        <action
+            id="com.example.ide.EditSelection"
+            class="com.example.ide.action.EditSelectionAction"
+            text="编辑"
+            description="切到 Craft 模式并带上选中的代码">
+            <add-to-group group-id="Praxis.EditorSelectionMenu" anchor="last"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="shift meta I"/>
+        </action>
+
+        <action
+            id="com.example.ide.ExplainSelection"
+            class="com.example.ide.action.ExplainSelectionAction"
+            text="解释代码"
+            description="解释选中的代码">
+            <add-to-group group-id="Praxis.EditorSelectionMenu" anchor="last"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift P"/>
+        </action>
+
+        <action
+            id="com.example.ide.OptimizeSelection"
+            class="com.example.ide.action.OptimizeSelectionAction"
+            text="优化代码"
+            description="优化选中的代码">
+            <add-to-group group-id="Praxis.EditorSelectionMenu" anchor="last"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift O"/>
+        </action>
+
+        <action
+            id="com.example.ide.CommentSelection"
+            class="com.example.ide.action.CommentSelectionAction"
+            text="生成注释"
+            description="为选中的代码生成注释">
+            <add-to-group group-id="Praxis.EditorSelectionMenu" anchor="last"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift V"/>
+        </action>
     </actions>
 </idea-plugin>

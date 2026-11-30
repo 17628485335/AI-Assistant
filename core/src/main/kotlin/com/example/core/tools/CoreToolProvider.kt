@@ -6,5 +6,6 @@ import com.example.core.tool.ToolContext
 class CoreToolProvider : ToolProvider {
     override fun provide(context: ToolContext): List<Tool> = listOf(
         Tool.of<WebSearchTool> { WebSearchTool(context.tavilyApiKey).handle(it) },
+        Tool.of<FetchUrlTool> { FetchUrlTool().handle(it) },
     )
 }

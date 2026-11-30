@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit
  * - 输出按模板逐行拼接，字段顺序固定，便于模型稳定解析。
  *
  * 采集拆成两步，便于"点击发送的瞬间"与"后台补数据"解耦：
- * - [captureEditor] 必须在 EDT / 读锁中执行，采集当前文件、光标、选区、标签页与诊断；
+ * - [captureEditor] 必须在 EDT / 读锁中执行，采集当前文件、光标、选区与诊断；
  * - [captureGit] 在后台线程执行 `git status`，拿到分支与未提交文件（EDT 上回退为只读 .git/HEAD）。
  *
  * 保留策略：每轮快照随当轮用户消息永久保留（历史只追加、不重写，前缀缓存才能逐轮命中）；
@@ -34,14 +34,14 @@ object TurnContextBuilder {
     /**
      * @param mode 当前运行模式（ask / craft），与静态提示词里的 mode_policy 对应。
      * @param mentionedFiles 用户通过 @ 显式引用的文件/目录，未引用时为空。
-     * @param maxOpenTabs 打开的标签页最多注入几条。
      * @param maxDiagnostics 当前文件诊断最多注入几条。
      * @param maxSelectedChars 选中代码的最大字符数，超出截断。
      */
     data class Options(
         val mode: String = "craft",
         val mentionedFiles: List<String> = emptyList(),
-        val maxOpenTabs: Int = 8,
+        // Open Tabs 字段已停用（信息噪声大、命中率低），采集与注入一并注释。
+        // val maxOpenTabs: Int = 8,
         val maxDiagnostics: Int = 8,
         val maxSelectedChars: Int = 4_000,
     )
@@ -51,7 +51,8 @@ object TurnContextBuilder {
         val activeFile: String?,
         val activeAbsolutePath: String?,
         val cursorLine: Int?,
-        val openTabs: List<String>,
+        // 打开标签页不再进入 turn_context，字段保留注释便于恢复。
+        // val openTabs: List<String>,
         val diagnostics: List<String>,
         val selection: Selection?,
     )
@@ -102,7 +103,8 @@ object TurnContextBuilder {
                 val lineSuffix = editor.cursorLine?.let { " (Line $it)" }.orEmpty()
                 appendField(sb, "Active File", editor.activeFile + lineSuffix)
             }
-            appendList(sb, "Open Tabs", editor.openTabs)
+            // Open Tabs 已移除：标签页列表对定位问题的帮助有限，还会挤占上下文预算。
+            // appendList(sb, "Open Tabs", editor.openTabs)
             appendList(sb, "Diagnostics in Active File", editor.diagnostics)
             editor.selection?.let { selection ->
                 sb.append("\n- Selected Code (Lines ").append(selection.startLine).append('-')
@@ -134,20 +136,20 @@ object TurnContextBuilder {
                 val activePath = psiFile?.virtualFile?.path
                 val language = psiFile?.language?.displayName.orEmpty()
 
-                val openTabs = fileEditorManager.openFiles
-                    // jar/远程等非本地文件（JDK 源码、库源码）不参与，避免无意义路径。
-                    .filter { it.isInLocalFileSystem }
-                    .map { it.path }
-                    .filter { it != activePath }
-                    .map { displayPath(project, it) }
-                    .distinct()
-                    .take(options.maxOpenTabs.coerceAtLeast(0))
+                // 采集打开的标签页（已停用，随 Open Tabs 字段一起注释）：
+                // val openTabs = fileEditorManager.openFiles
+                //     // jar/远程等非本地文件（JDK 源码、库源码）不参与，避免无意义路径。
+                //     .filter { it.isInLocalFileSystem }
+                //     .map { it.path }
+                //     .filter { it != activePath }
+                //     .map { displayPath(project, it) }
+                //     .distinct()
+                //     .take(options.maxOpenTabs.coerceAtLeast(0))
 
                 EditorSnapshot(
                     activeFile = activePath?.let { displayPath(project, it) },
                     activeAbsolutePath = activePath,
                     cursorLine = editor?.caretModel?.logicalPosition?.line?.plus(1),
-                    openTabs = openTabs,
                     diagnostics = editor?.let { diagnosticsOf(project, it, options.maxDiagnostics) }.orEmpty(),
                     selection = editor?.let { selectionOf(it, language, options.maxSelectedChars) },
                 )

@@ -39,6 +39,28 @@ class JsonlChatSessionStoreTest {
     }
 
     @Test
+    fun `rename keeps index and session header in sync`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession(ChatSessionStore.DEFAULT_TITLE)
+        assertEquals("Empty Chat", meta.title)
+        store.appendMessages(meta.id, listOf(StoredMessage(role = Role.USER, content = "帮我看下缓存失效的问题")))
+        store.renameSession(meta.id, "缓存失效排查")
+        store.close()
+
+        // 索引在：标题来自 index.json，且重写 header 不会丢消息。
+        val reopened = JsonlChatSessionStore(dir)
+        assertEquals("缓存失效排查", reopened.listSessions().single().title)
+        assertEquals(1, reopened.loadMessages(meta.id).size)
+        reopened.close()
+
+        // 索引丢失：按会话文件头重建，标题也不应退回默认值。
+        Files.delete(dir.resolve("index.json"))
+        val rebuilt = JsonlChatSessionStore(dir)
+        assertEquals("缓存失效排查", rebuilt.listSessions().single().title)
+        rebuilt.close()
+    }
+
+    @Test
     fun `persists thinking and tool process records across reopen`(@TempDir dir: Path) {
         val store = JsonlChatSessionStore(dir)
         val meta = store.createSession("Chat 1")

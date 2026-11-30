@@ -19,13 +19,13 @@ class AgentPoolService(private val project: Project) : Disposable {
 
     private val pool = AgentPool<Agent>(maxSize = 6)
 
-    fun agent(settings: LlmSettings.State): Agent {
+    fun agent(settings: LlmSettings.State, readOnly: Boolean = false): Agent {
         val profile = settings.getActiveModel()
         val key = listOf(
             profile.displayName, profile.name, profile.baseUrl, profile.apiKey,
             settings.temperature.toString(), settings.contextLength.toString(),
             settings.reserveForAnswer.toString(), settings.charsPerToken.toString(),
-            settings.tavilyApiKey,
+            settings.tavilyApiKey, readOnly.toString(),
         ).joinToString("|")
 
         return pool.getOrCreate(key) {
@@ -42,8 +42,11 @@ class AgentPoolService(private val project: Project) : Disposable {
                     reserveForAnswer = settings.reserveForAnswer,
                     charsPerToken = settings.charsPerToken,
                 ),
-                // 给 ReAct 一个上限：防止模型无限调工具；最后一轮会自动改为"要求总结"。
+                // 两级步数上限：软上限先要求收敛，硬上限强制收尾。
                 maxSteps = MAX_AGENT_STEPS,
+                softSteps = SOFT_AGENT_STEPS,
+                // Chat 模式在工具层面只读，不依赖提示词约束。
+                readOnlyTools = readOnly,
             )
         }
     }
@@ -55,7 +58,18 @@ class AgentPoolService(private val project: Project) : Disposable {
     }
 
     companion object {
-        private const val MAX_AGENT_STEPS = 20
+        /**
+         * 软上限：到这一步先注入「请收敛」提示，模型通常会在下一轮直接给结论。
+         */
+        private const val SOFT_AGENT_STEPS = 15
+
+        /**
+         * 硬上限：到这一步只允许再要一轮总结，之后不再执行工具。
+         *
+         * 必须保留：模型陷入「改参数重试」的循环（例如反复 kill → 启动 → curl 探活）时，
+         * 单轮可以跑到几十轮，既烧 token 也不会自己停下来，只有硬上限能保证终止。
+         */
+        private const val MAX_AGENT_STEPS = 25
 
         fun getInstance(project: Project): AgentPoolService =
             project.getService(AgentPoolService::class.java)

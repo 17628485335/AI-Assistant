@@ -22,12 +22,20 @@ object ToolText {
         if (Files.size(path) > MAX_FILE_BYTES) {
             return "[文件过大，已跳过: $path]"
         }
-        return String(Files.readAllBytes(path), UTF_8)
+        return readText(path)
     }
+
+    /**
+     * 宽松解码：非法字节替换成 U+FFFD，**绝不**抛 `MalformedInputException`。
+     *
+     * 项目里常混有 GBK / ISO-8859-1 编码的文件（尤其 `.properties` 与构建产物），
+     * 用 `Files.readAllLines(UTF_8)` 会直接抛 "Input length = 1"，把整个搜索带崩。
+     */
+    fun readText(path: Path): String = String(Files.readAllBytes(path), UTF_8)
 
     fun readLines(path: Path): List<String> {
         if (Files.size(path) > MAX_FILE_BYTES) return emptyList()
-        return Files.readAllLines(path, UTF_8)
+        return readText(path).lines()
     }
 
     /**
@@ -42,7 +50,7 @@ object ToolText {
         maxLines: Int = DEFAULT_MAX_LINES,
     ): String {
         if (Files.size(path) > MAX_FILE_BYTES) return "[文件过大，已跳过: $path]"
-        val lines = Files.readAllLines(path, UTF_8)
+        val lines = readText(path).lines()
         val total = lines.size
         if (total == 0) return "[$path] 空文件"
 

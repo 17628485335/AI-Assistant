@@ -91,6 +91,24 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         meta.copy()
     }
 
+    /**
+     * 重命名会话：索引里的标题与会话文件头的标题一起改。
+     *
+     * 会话文件是「首行 header + 逐行消息」的追加式日志，改标题要重写整个文件；
+     * 标题变更只发生在首次提问后，频率极低，这点写放大可以接受。
+     */
+    override fun renameSession(sessionId: String, title: String) = synchronized(lock) {
+        val newTitle = title.trim()
+        if (newTitle.isEmpty()) return
+        val meta = index.sessions.firstOrNull { it.id == sessionId } ?: return
+        if (meta.title == newTitle) return
+        meta.title = newTitle
+        meta.updatedAt = System.currentTimeMillis()
+        writeIndex()
+        val file = sessionFile(sessionId)
+        if (Files.exists(file)) rewriteHeader(file, headerOf(meta))
+    }
+
     override fun appendMessages(sessionId: String, messages: List<StoredMessage>) {
         if (messages.isEmpty()) return
 
@@ -231,7 +249,8 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
             ?.sortedBy { it.fileName.toString() }
             .orEmpty()
 
-    private fun defaultTitle(): String = "Chat ${index.sessions.size + 1}"
+    /** 会话文件缺少 header 标题时的兜底名称，与新标签页的默认标题保持一致。 */
+    private fun defaultTitle(): String = ChatSessionStore.DEFAULT_TITLE
 
     private fun lastModified(file: Path): Long =
         try {
@@ -296,6 +315,27 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
             writer.newLine()
             messages.forEach { message ->
                 lineGson.toJson(message, writer)
+                writer.newLine()
+            }
+        }
+        moveIntoPlace(temp, file)
+    }
+
+    /** 只替换首行 header，正文逐行照抄，避免为了改标题把消息重新序列化一遍。 */
+    private fun rewriteHeader(file: Path, header: SessionHeader) {
+        if (!Files.exists(file)) return
+        val lines = try {
+            Files.readAllLines(file, UTF_8)
+        } catch (_: Exception) {
+            return
+        }
+        val temp = tempFile(file)
+        Files.createDirectories(temp.parent)
+        Files.newBufferedWriter(temp, UTF_8, CREATE, TRUNCATE_EXISTING, WRITE).use { writer ->
+            lineGson.toJson(header, writer)
+            writer.newLine()
+            lines.drop(1).forEach { line ->
+                writer.write(line)
                 writer.newLine()
             }
         }

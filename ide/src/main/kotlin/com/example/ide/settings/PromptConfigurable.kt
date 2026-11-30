@@ -259,8 +259,8 @@ private fun PromptPage(page: PromptPageState) {
         Spacer(Modifier.height(6.dp))
         SectionHeader("轮次上下文")
         HintText(
-            "turn_context 不落盘、不可编辑：每轮对话开始时由程序根据当前时间、工程、" +
-                "打开的文件与上下文预算动态生成，下面的预览即当前环境下的实际内容。" +
+            "turn_context 不落盘、不可编辑：每轮对话开始时由程序根据当前时间、工程与" +
+                "上下文预算动态生成，下面的预览即当前环境下的实际内容。" +
                 "其中 Git Branch / Dirty Files 需要工程位于 git 仓库内，" +
                 "Mentioned Files 只在提问里用 @ 引用文件时才出现（预览无输入，因此不含该项）。",
         )
@@ -291,9 +291,6 @@ private val TurnContextExample = """
       - ide/src/main/kotlin/com/example/ide/context/TurnContextBuilder.kt
     - Project SDK / Build: Java 21 (Gradle)
     - Active File: ide/src/main/kotlin/com/example/ide/chat/ChatComposePanel.kt (Line 516)
-    - Open Tabs:
-      - ide/src/main/kotlin/com/example/ide/settings/PromptConfigurable.kt
-      - ide/src/main/kotlin/com/example/ide/context/TurnContextBuilder.kt
     - Diagnostics in Active File:
       - [Line 516] warning: Variable 'round' is never used
     - Selected Code (Lines 58-64):

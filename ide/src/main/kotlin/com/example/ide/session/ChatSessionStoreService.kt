@@ -23,6 +23,7 @@ class ChatSessionStoreService(private val project: Project) : ChatSessionStore, 
     override fun setActiveSessionId(sessionId: String?) = store().setActiveSessionId(sessionId)
     override fun loadMessages(sessionId: String): List<StoredMessage> = store().loadMessages(sessionId)
     override fun createSession(title: String): SessionMeta = store().createSession(title)
+    override fun renameSession(sessionId: String, title: String) = store().renameSession(sessionId, title)
     override fun appendMessages(sessionId: String, messages: List<StoredMessage>) =
         store().appendMessages(sessionId, messages)
     override fun replaceMessages(sessionId: String, messages: List<StoredMessage>) =

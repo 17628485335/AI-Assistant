@@ -58,7 +58,9 @@ class SearchCodeTool(private val project: Project) {
                 .filter { fileMatcher == null || fileMatcher.matches(base.relativize(it)) }
                 .forEach { file ->
                     if (results.size >= maxResults) return@forEach
-                    ToolText.readLines(file).forEachIndexed { index, line ->
+                    // 单个文件读失败（编码异常、遍历途中被删除）只跳过它，不能中断整次搜索。
+                    val lines = runCatching { ToolText.readLines(file) }.getOrNull() ?: return@forEach
+                    lines.forEachIndexed { index, line ->
                         if (results.size >= maxResults) return@forEachIndexed
                         val matched = if (regex != null) {
                             regex.containsMatchIn(line)

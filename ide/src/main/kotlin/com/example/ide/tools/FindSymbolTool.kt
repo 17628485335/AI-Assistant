@@ -51,7 +51,9 @@ class FindSymbolTool(private val project: Project) {
                 .filter { it.fileName.toString().endsWith(".kt") || it.fileName.toString().endsWith(".java") }
                 .forEach { file ->
                     if (results.size >= maxResults) return@forEach
-                    ToolText.readLines(file).forEachIndexed { index, line ->
+                    // 同理：单个文件的编码/IO 异常不应中断整个符号搜索。
+                    val lines = runCatching { ToolText.readLines(file) }.getOrNull() ?: return@forEach
+                    lines.forEachIndexed { index, line ->
                         if (results.size >= maxResults) return@forEachIndexed
                         if (regex.containsMatchIn(line)) {
                             results += "${ToolPaths.relative(base, file)}:${index + 1}: ${line.trim()}"

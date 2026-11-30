@@ -10,6 +10,9 @@ data class Tool(
     fun execute(argumentsJson: String): ToolResult = try {
         val args = gson.fromJson<Map<String, Any?>>(argumentsJson, MAP_TYPE) ?: emptyMap()
         ToolResult(true, handler(args))
+    } catch (failure: ToolFailure) {
+        // 工具主动上报的失败（如命令退出码非 0）：内容原样回给模型，不加框架前缀。
+        ToolResult(false, failure.message.orEmpty())
     } catch (e: Exception) {
         ToolResult(false, "Tool '${spec.name}' failed: ${e.message}")
     }
@@ -36,3 +39,11 @@ data class Tool(
         }
     }
 }
+
+/**
+ * 工具主动上报的失败。
+ *
+ * 与普通异常的区别：消息会原样作为 tool 输出回到模型，不带 `Tool 'x' failed:` 前缀，
+ * 让「命令退出码非 0」这类业务失败保持可读，同时把 `ok=false` 传给 agent 的终止判断。
+ */
+class ToolFailure(message: String) : RuntimeException(message)

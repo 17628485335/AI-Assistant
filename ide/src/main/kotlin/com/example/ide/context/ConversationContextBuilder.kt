@@ -60,7 +60,16 @@ object ConversationContextBuilder {
             mode = normalizeMode(mode),
             mentionedFiles = mentionedFiles,
         )
-        val systemMessage = SystemPromptBuilder.buildMessage(settings, project)
+        // 项目规则（AGENTS.md / CLAUDE.md / .cursorrules）拼在静态提示词之后：
+        // 内容稳定时 system 前缀逐轮一致，不影响缓存；改了规则才会断开一次。
+        val systemMessage = SystemPromptBuilder.buildMessage(settings, project)?.let { base ->
+            val rules = ProjectRules.load(project)
+            if (rules.isNullOrBlank()) {
+                base
+            } else {
+                Message.system((base.content ?: "") + "\n\n<project_rules>\n" + rules + "\n</project_rules>")
+            }
+        }
         val turnContext = TurnContextBuilder.render(
             project = project,
             options = options,

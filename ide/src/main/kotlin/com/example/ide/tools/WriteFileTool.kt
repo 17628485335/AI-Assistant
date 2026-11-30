@@ -1,5 +1,6 @@
 package com.example.ide.tools
 
+import com.example.core.tool.ToolFailure
 import com.example.core.tool.ToolIcons
 import com.example.core.tool.ToolMeta
 import com.example.core.tool.ToolParam
@@ -10,6 +11,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VfsUtil
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
+import java.nio.file.Path
 
 @ToolMeta(
     name = "write_file",
@@ -27,6 +29,7 @@ class WriteFileTool(private val project: Project) {
         val path = args["path"] as? String ?: throw IllegalArgumentException("缺少 path 参数")
         val content = args["content"] as? String ?: throw IllegalArgumentException("缺少 content 参数")
         val target = ToolPaths.resolveTarget(project, cwd, path)
+        probeVariantConflict(target)?.let { throw ToolFailure(it) }
 
         var result = "已写入 $path"
         ApplicationManager.getApplication().invokeAndWait {
@@ -42,5 +45,38 @@ class WriteFileTool(private val project: Project) {
             }
         }
         return result
+    }
+
+    /**
+     * 「只保留一个复现文件」：同目录已有 Probe.java / ProbeN.java 时，拒绝再新建 Probe2、Probe3…
+     *
+     * 换一个文件名就等于重开一次调试循环（历史会话在 `target/probe` 下堆到 6 个文件、跑满 68 轮）。
+     * 提示词里虽然有这条规则，但模型在长上下文下守不住，所以在工具层兜底：
+     * 修改已存在的文件不受限制，只有「新建编号变体」会被拦。
+     */
+    private fun probeVariantConflict(target: Path): String? {
+        val name = target.fileName.toString()
+        val match = PROBE_VARIANT.matchEntire(name) ?: return null
+        if (Files.exists(target)) return null
+        val dir = target.parent ?: return null
+        if (!Files.isDirectory(dir)) return null
+        val ext = match.groupValues[1]
+        val siblings = runCatching {
+            Files.list(dir).use { stream -> stream.toList() }
+        }.getOrDefault(emptyList()).map { it.fileName.toString() }
+        val base = siblings.firstOrNull { it.equals("Probe.$ext", ignoreCase = true) }
+            ?: siblings.firstOrNull { it != name && PROBE_ANY.matches(it) && it.endsWith(".$ext", ignoreCase = true) }
+            ?: return null
+        return "同一目录已有复现文件 $base，不要再新建 $name。\n" +
+            "请直接修改 $base（一个复现脚本改到底），否则每次换名字都等于重开一次调试循环；" +
+            "确认问题后记得删除这些临时文件。"
+    }
+
+    private companion object {
+        /** Probe2.java / probe3.kt 这类「编号变体」。 */
+        val PROBE_VARIANT = Regex("^[Pp]robe\\d+\\.(\\w+)$")
+
+        /** 任意 Probe 开头的复现文件（Probe.java、Probe2.java…）。 */
+        val PROBE_ANY = Regex("^[Pp]robe\\d*\\.\\w+$")
     }
 }

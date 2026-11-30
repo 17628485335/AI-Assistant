@@ -1,10 +1,17 @@
 package com.example.core.agent
 
+import com.example.core.llm.LlmUsage
+
 sealed interface AgentStreamEvent {
     data class LlmCallStarted(val round: Int) : AgentStreamEvent
     data class ThinkingToken(val text: String) : AgentStreamEvent
     data class Token(val text: String) : AgentStreamEvent
-    data class LlmCallFinished(val round: Int, val hasToolCalls: Boolean) : AgentStreamEvent
+    data class LlmCallFinished(
+        val round: Int,
+        val hasToolCalls: Boolean,
+        /** 本轮服务端返回的 token 用量；网关不返回 usage 时为 null。 */
+        val usage: LlmUsage? = null,
+    ) : AgentStreamEvent
     data class ToolCallStarted(
         val name: String,
         val arguments: String,

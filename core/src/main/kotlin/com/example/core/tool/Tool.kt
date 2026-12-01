@@ -10,7 +10,7 @@ data class Tool(
     fun execute(argumentsJson: String): ToolResult = try {
         val args = gson.fromJson<Map<String, Any?>>(argumentsJson, MAP_TYPE) ?: emptyMap()
         val output = handler(args)
-        ToolResult(true, output.text, output.images, output.stop)
+        ToolResult(true, output.text, output.images, output.stop, output.conclusive)
     } catch (failure: ToolFailure) {
         // 工具主动上报的失败（如命令退出码非 0）：内容原样回给模型，不加框架前缀。
         ToolResult(false, failure.message.orEmpty())

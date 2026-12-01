@@ -14,6 +14,8 @@ import java.nio.file.StandardOpenOption.APPEND
 import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
 import java.nio.file.StandardOpenOption.WRITE
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 
 private const val HEADER_TYPE = "header"
@@ -22,10 +24,19 @@ private const val SUMMARY_FILE_SUFFIX = ".summary.json"
 private const val USAGE_FILE_SUFFIX = ".usage.json"
 private const val CHANGE_FILE_SUFFIX = ".changes.json"
 
+/** 图片文件名取指纹的前 16 个十六进制字符：足够防碰撞，也短到能人眼对得上。 */
+private const val IMAGE_NAME_CHARS = 16
+
 private data class SessionIndex(
     var version: Int = 1,
     var activeSessionId: String? = null,
     var sessions: MutableList<SessionMeta> = mutableListOf(),
+    /**
+     * 标签栏上开着的会话 id；null = 旧版索引（没有这个概念），读取时按「全部打开」处理。
+     *
+     * 只存 id 不存会话内容：关闭标签不影响会话本身，删会话时才从这份清单里移除。
+     */
+    var openSessionIds: MutableList<String>? = null,
 )
 
 /** jsonl 首行的会话头：让单个文件自包含会话身份，index.json 丢失也能还原会话。 */
@@ -42,12 +53,16 @@ private class SessionFileContent(
     val messages: List<StoredMessage>,
 )
 
+/** 一张待落盘的图片：解码后的字节 + 文件名（文件名就是内容指纹，天然去重）。 */
+private class StoredImage(val bytes: ByteArray, val name: String)
+
 class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
     private val rootDir: Path = baseDir
     private val sessionsDir: Path = rootDir.resolve("sessions")
     private val summariesDir: Path = rootDir.resolve("summaries")
     private val usageDir: Path = rootDir.resolve("usage")
     private val changesDir: Path = rootDir.resolve("changes")
+    private val imagesDir: Path = rootDir.resolve("images")
     private val indexFile: Path = rootDir.resolve("index.json")
     private val indexGson = GsonBuilder().setPrettyPrinting().create()
     private val lineGson = Gson()
@@ -69,6 +84,7 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         Files.createDirectories(summariesDir)
         Files.createDirectories(usageDir)
         Files.createDirectories(changesDir)
+        Files.createDirectories(imagesDir)
         index = readIndex()
         reconcile()
         // 每个会话都有自己的一份摘要文件（初始为空），升级前建立的会话在这里补上。
@@ -86,6 +102,21 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
     override fun setActiveSessionId(sessionId: String?) = synchronized(lock) {
         if (index.activeSessionId == sessionId) return
         index.activeSessionId = sessionId
+        writeIndex()
+    }
+
+    override fun readOpenSessionIds(): List<String>? = synchronized(lock) {
+        // 索引里可能残留已删除会话的 id：读出来先按现存会话过滤，界面不必再防一手。
+        // distinct 是保险：同一会话在清单里出现两次会得到两个内容互不影响的标签。
+        index.openSessionIds
+            ?.filter { id -> index.sessions.any { it.id == id } }
+            ?.distinct()
+    }
+
+    override fun writeOpenSessionIds(ids: List<String>) = synchronized(lock) {
+        val open = ids.filter { id -> index.sessions.any { it.id == id } }
+        if (index.openSessionIds == open) return
+        index.openSessionIds = open.toMutableList()
         writeIndex()
     }
 
@@ -191,6 +222,8 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         val meta = index.sessions.firstOrNull { it.id == sessionId } ?: return
         // 只清空消息、保留会话头，文件仍可独立还原会话身份。
         writeSessionFile(sessionFile(sessionId), meta, emptyList())
+        // 历史没了，那几张图也就没人引用：一并删掉，别在 images/ 里堆无主文件。
+        purgeImages(sessionId)
         // 历史没了，摘要也必须一起清：否则新一轮会挂着上一段历史的摘要。
         writeJson(summaryFile(sessionId), SessionSummary())
         // 用量同理：旧数字描述的是已经不存在的那段历史。
@@ -257,16 +290,49 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         writeJson(changesFile(sessionId), state.copy(updatedAt = System.currentTimeMillis()))
     }
 
+    override fun saveImages(sessionId: String, dataUrls: List<String>): List<String> = synchronized(lock) {
+        if (dataUrls.isEmpty()) return emptyList()
+        val dir = sessionImagesDir(sessionId)
+        dataUrls.map { url ->
+            val image = decodeDataUrl(url) ?: return@map ""
+            runCatching {
+                Files.createDirectories(dir)
+                val file = dir.resolve(image.name)
+                // 同一张图重贴（或同一轮里贴两次）不必写第二份：文件名就是内容指纹。
+                if (!Files.exists(file)) Files.write(file, image.bytes)
+                image.name
+            }.getOrDefault("")
+        }
+    }
+
+    override fun loadImages(sessionId: String, names: List<String>): List<String> = synchronized(lock) {
+        if (names.isEmpty()) return emptyList()
+        val dir = sessionImagesDir(sessionId)
+        names.mapNotNull { name ->
+            // 文件名来自 jsonl（用户可能手改过）：带路径分隔符的一律不认，不能读到目录外面去。
+            if (name.isBlank() || '/' in name || '\\' in name) return@mapNotNull null
+            val mime = imageMimeOf(name) ?: return@mapNotNull null
+            runCatching {
+                val file = dir.resolve(name)
+                if (!Files.exists(file)) return@runCatching null
+                "data:$mime;base64," + Base64.getEncoder().encodeToString(Files.readAllBytes(file))
+            }.getOrNull()
+        }
+    }
+
     override fun deleteSession(sessionId: String) = synchronized(lock) {
         val meta = index.sessions.firstOrNull { it.id == sessionId } ?: return
         index.sessions.remove(meta)
         if (index.activeSessionId == sessionId) {
             index.activeSessionId = index.sessions.lastOrNull()?.id
         }
+        // 会话没了，打开清单里也不能再留着它。
+        index.openSessionIds?.remove(sessionId)
         Files.deleteIfExists(sessionFile(sessionId))
         Files.deleteIfExists(summaryFile(sessionId))
         Files.deleteIfExists(usageFile(sessionId))
         Files.deleteIfExists(changesFile(sessionId))
+        purgeImages(sessionId)
         seenToolCalls.remove(sessionId)
         writeIndex()
     }
@@ -504,6 +570,52 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
     /** 变更处理结论同理：一个会话一份，每次保留/撤销都整份覆写。 */
     private fun changesFile(sessionId: String): Path =
         changesDir.resolve("${safeId(sessionId)}$CHANGE_FILE_SUFFIX")
+
+    /** 一个会话的图片目录：图片按会话分开放，删会话时整个目录一起清。 */
+    private fun sessionImagesDir(sessionId: String): Path = imagesDir.resolve(safeId(sessionId))
+
+    /**
+     * data URL → 可落盘的图片；不是位图、缺 baseline 或 base64 坏掉时返回 null。
+     *
+     * 后缀只按 MIME 定，不信任 URL 里的其它写法：格式与 `ImageSupport` 产出的那几种对齐。
+     */
+    private fun decodeDataUrl(dataUrl: String): StoredImage? {
+        val header = dataUrl.substringBefore(',')
+        if (!header.endsWith(";base64")) return null
+        val extension = when (header.removePrefix("data:").removeSuffix(";base64").lowercase()) {
+            "image/png" -> "png"
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/gif" -> "gif"
+            "image/webp" -> "webp"
+            else -> return null
+        }
+        val bytes = runCatching { Base64.getDecoder().decode(dataUrl.substringAfter(',')) }.getOrNull()
+            ?: return null
+        if (bytes.isEmpty()) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+            .take(IMAGE_NAME_CHARS)
+        return StoredImage(bytes, "$digest.$extension")
+    }
+
+    /** 落盘文件名 → MIME；认不出的后缀返回 null，读回时跳过。 */
+    private fun imageMimeOf(name: String): String? =
+        when (name.substringAfterLast('.', "").lowercase()) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            else -> null
+        }
+
+    /** 删掉一个会话的整个图片目录；目录不存在时什么也不做。 */
+    private fun purgeImages(sessionId: String) {
+        val dir = sessionImagesDir(sessionId)
+        if (!Files.exists(dir)) return
+        // 自底向上删：先删文件再删目录，否则非空目录删不掉。
+        runCatching { dir.toFile().walkBottomUp().forEach { it.delete() } }
+    }
 
     /** 文件名里只保留安全字符：会话 id 是 UUID，脏字符只可能来自被改过的索引。 */
     private fun safeId(sessionId: String): String =

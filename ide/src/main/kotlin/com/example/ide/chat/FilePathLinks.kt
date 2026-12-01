@@ -9,6 +9,7 @@ import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.DumbService
+import com.intellij.openapi.project.IndexNotReadyException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
@@ -156,6 +157,9 @@ internal object FilePathLinks {
     /**
      * 点击处理：认识的引用就在 IDE 里跳转，`http(s)` 交给浏览器。
      *
+     * 解析（含索引查询）在后台线程跑，拿到结果再回 EDT 开编辑器：
+     * 点击回调本身在 EDT 上，直接查索引会被平台判成慢操作。
+     *
      * @return true 表示已处理；false 表示这不是本文件的链接（调用方无需再做什么）。
      */
     fun open(project: Project, url: String): Boolean {
@@ -168,17 +172,30 @@ internal object FilePathLinks {
             notify(project, "索引还没建好，暂时无法跳转，请稍后重试。")
             return true
         }
-        val target = when {
-            url.startsWith(SYMBOL_OPEN_PREFIX) -> resolveSymbol(project, reference)
-            else -> resolveFile(project, reference)
+        val symbol = url.startsWith(SYMBOL_OPEN_PREFIX)
+        // 解析要查索引：FilenameIndex 首次查询会顺手建索引，在 EDT 上做会踩
+        // SlowOperations 的 SEVERE，工程大时点一下卡半天。放后台线程，回 EDT 再开编辑器。
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val outcome = runCatching {
+                if (symbol) resolveSymbol(project, reference) else resolveFile(project, reference)
+            }
+            val target = outcome.getOrNull()
+            val notReady = outcome.exceptionOrNull() is IndexNotReadyException
+            ApplicationManager.getApplication().invokeLater {
+                if (project.isDisposed) return@invokeLater
+                when {
+                    target != null -> {
+                        // 3 参构造是「偏移量」；4 参是「行 + 列」，混用会跳到文件首行。
+                        FileEditorManager.getInstance(project).openEditor(
+                            OpenFileDescriptor(project, target.first, target.second),
+                            true,
+                        )
+                    }
+                    notReady -> notify(project, "索引还没建好，暂时无法跳转，请稍后重试。")
+                    else -> notify(project, "没有找到 `$reference`，它可能不在当前工程里。")
+                }
+            }
         }
-        if (target == null) {
-            notify(project, "没有找到 `$reference`，它可能不在当前工程里。")
-            return true
-        }
-        // 3 参构造是「偏移量」；4 参是「行 + 列」，混用会跳到文件首行。
-        FileEditorManager.getInstance(project)
-            .openEditor(OpenFileDescriptor(project, target.first, target.second), true)
         return true
     }
 

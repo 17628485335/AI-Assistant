@@ -24,6 +24,8 @@ class ChatSessionStoreService(private val project: Project) : ChatSessionStore, 
     override fun listSessions(): List<SessionMeta> = store().listSessions()
     override fun getActiveSessionId(): String? = store().getActiveSessionId()
     override fun setActiveSessionId(sessionId: String?) = store().setActiveSessionId(sessionId)
+    override fun readOpenSessionIds(): List<String>? = store().readOpenSessionIds()
+    override fun writeOpenSessionIds(ids: List<String>) = store().writeOpenSessionIds(ids)
     override fun loadMessages(sessionId: String): List<StoredMessage> = store().loadMessages(sessionId)
     override fun createSession(title: String): SessionMeta = store().createSession(title)
     override fun renameSession(sessionId: String, title: String) = store().renameSession(sessionId, title)
@@ -33,6 +35,10 @@ class ChatSessionStoreService(private val project: Project) : ChatSessionStore, 
         store().replaceMessages(sessionId, messages)
     override fun clearMessages(sessionId: String) = store().clearMessages(sessionId)
     override fun deleteSession(sessionId: String) = store().deleteSession(sessionId)
+    override fun saveImages(sessionId: String, dataUrls: List<String>): List<String> =
+        store().saveImages(sessionId, dataUrls)
+    override fun loadImages(sessionId: String, names: List<String>): List<String> =
+        store().loadImages(sessionId, names)
     override fun readSummary(sessionId: String): SessionSummary? = store().readSummary(sessionId)
     override fun writeSummary(sessionId: String, summary: SessionSummary) =
         store().writeSummary(sessionId, summary)

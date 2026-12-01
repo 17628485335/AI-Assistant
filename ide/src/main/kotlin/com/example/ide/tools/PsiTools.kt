@@ -40,6 +40,10 @@ class PsiTools : ToolProvider {
             Tool.of<GitInfoTool> { GitInfoTool(project).handle(it) },
             Tool.of<RenameSymbolTool> { RenameSymbolTool(project).handle(it) },
             Tool.of<LibraryApiTool> { LibraryApiTool(project).handle(it) },
+            // 项目模型层：IDE 实际挂到 classpath 上的库清单。
+            // 「pom 里有依赖、代码却报 Cannot resolve」时，一次调用就能看清根因是没同步，
+            // 不必再用 ls ~/.m2 / mvn dependency:tree 一步步拼证据。
+            Tool.of<ProjectDependenciesTool> { ProjectDependenciesTool(project).handle(it) },
             // 交互层：计划锚点与结构化提问（ask_user 会结束本轮等用户回答）。
             Tool.of<TodoWriteTool> { TodoWriteTool().handle(it) },
             Tool.of<AskUserTool> { AskUserTool().handle(it) },

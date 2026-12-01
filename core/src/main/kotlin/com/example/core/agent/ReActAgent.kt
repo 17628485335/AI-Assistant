@@ -14,6 +14,7 @@ import com.example.core.message.Role
 import com.example.core.message.ToolCall
 import com.example.core.tool.ToolRegistry
 import com.example.core.tool.ToolResult
+import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -55,6 +56,14 @@ class ReActAgent(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ToolResult>?): Boolean =
             size > EXECUTED_WRITE_CACHE
     }
+
+    /**
+     * 已见过的最多计划条目数，用于判断本轮 `todo_write` 是否带来了「新计划」。
+     *
+     * 与 [executedWrites] 一样是实例级状态：agent 按项目复用，跨会话时只可能把某次新计划
+     * 当成旧计划而少拦一次，不会反过来误拦正在推进的已确认计划。
+     */
+    private var plannedItemCount = 0
 
     override fun run(
         userInput: String,
@@ -99,10 +108,20 @@ class ReActAgent(
         var forceSummary = false
         // 上一轮发现「没有新信息」，下一轮请求里注入收敛提示。
         var stagnated = false
+        // 连续「整轮无收获」的次数：本轮每条工具结果要么是空输出、要么与之前一字不差。
+        var noInfoStreak = 0
         // 工具显式要求结束本轮（ask_user）：把它的内容作为本轮回答，不再请求模型。
         var stopWith: String? = null
         // 本轮已附带的图片张数：图片每轮都随历史重发，不设上限时多次读图能把预算吃穿。
         var attachedImages = 0
+        // 工具是否已经给出过结论（如 project_dependencies 零命中 = 项目模型没同步）。
+        // 一旦有结论，本请求内后续的同类取证直接拦掉，不再白付一轮请求。
+        // 只记「有没有」，不存结论原文：原文已经在那条 tool 消息里，回贴一遍等于同一份证据付两次。
+        var conclusionReached = false
+        // 「同一目标」被取证的次数（见 targetKeyOf）：换个行范围/开关重查同一件事也算。
+        val targetHits = HashMap<String, Int>()
+        // 上一轮出现「同一目标反复查」：下一轮请求里注入换目标的提示。
+        var repeatedTarget = false
 
         while (stepLimit == null || steps < stepLimit || forceSummary) {
             steps++
@@ -115,10 +134,12 @@ class ReActAgent(
                 forceSummary -> FORCE_SUMMARY_HINT
                 finalRound -> LAST_STEP_HINT
                 hintStep != null && steps >= hintStep -> SOFT_STEP_HINT
+                repeatedTarget -> TARGET_REPEAT_HINT
                 stagnated -> NO_PROGRESS_HINT
                 else -> null
             }
             stagnated = false
+            repeatedTarget = false
             // 历史不裁剪：全量随请求发送，前缀只增不减，缓存可以一路命中。
             // 唯一的瘦身手段是摘图片——整体超预算时才触发，且图片无法按文本裁剪。
             shedImagesUntilFit(conversation)
@@ -180,6 +201,12 @@ class ReActAgent(
                 val key = call.name + '\u0000' + call.arguments
                 val times = (identicalCalls[key] ?: 0) + 1
                 identicalCalls[key] = times
+                // 结论短路：这条线索已经查到底，换个参数再查只是同一份证据的第二份拷贝。
+                val concluded = if (times >= REPEAT_SKIP_AT || !conclusionReached) {
+                    null
+                } else {
+                    replyAfterConclusion(call)
+                }
                 when {
                     times >= REPEAT_STOP_AT -> {
                         stalled = true
@@ -193,7 +220,23 @@ class ReActAgent(
                         false,
                         "与之前完全相同的调用，结果见上一条 tool 消息，本次未执行。请勿原样重试。",
                     )
+                    concluded != null -> results[index] = ToolResult(false, concluded)
                     else -> pending += index
+                }
+            }
+
+            // 计划闸门：本轮 todo_write 写出了更大的计划时，丢掉同一批里的写类调用。
+            enforcePlanGate(toolCalls, pending, results)
+
+            // 同一目标的重复取证：`read_file` 分两次读同一个 .iml、`mvn -q` 换成 `mvn -o -q`
+            // 重跑同一条命令——参数确实不同，逐字节判重兜不住，但拿到的仍是同一件事实。
+            pending.toList().forEach { index ->
+                val target = targetKeyOf(toolCalls[index]) ?: return@forEach
+                val times = (targetHits[target] ?: 0) + 1
+                targetHits[target] = times
+                when {
+                    times >= TARGET_REPEAT_STOP_AT -> stalled = true
+                    times >= TARGET_REPEAT_HINT_AT -> repeatedTarget = true
                 }
             }
 
@@ -210,17 +253,51 @@ class ReActAgent(
                 pending.forEachIndexed { k, i -> results[i] = computed[k] }
             }
 
+            // 记下本轮「线索已经查到底」：后续同类取证不再执行，直接告诉模型去回答，
+            // 而不是「再查一遍确认」。
+            if (!conclusionReached) {
+                toolCalls.forEachIndexed { index, _ ->
+                    if (results[index]?.conclusive == true) conclusionReached = true
+                }
+            }
+
             // 结果指纹：参数微调后输出仍然一模一样（换端口重启、反复 404、同一份编译日志），
             // 说明这一步没带来任何新信息。只看结构（抹掉数字与空白），空白输出（如 sleep）不计入。
+            var anyNewInfo = false
             toolCalls.forEachIndexed { index, call ->
                 val result = results[index] ?: return@forEachIndexed
+                // 成功的写操作本身就是进展：文件/进程状态已经变了，但回执文案可能一模一样
+                //（同一文件连改三处，行号被指纹抹掉后完全相同）。把写算进「无收获」
+                // 会在正常修改的中段把会话掐掉，所以这些工具一律视为有新信息。
+                if (result.ok && call.name in PROGRESS_TOOLS) {
+                    anyNewInfo = true
+                    return@forEachIndexed
+                }
                 val signature = call.name + '|' + normalizeFingerprint(result.content)
+                // 输出太短（空白、`done`、一句「命令执行成功（exit=0，无输出）」）同样算无信息：
+                // 这类结果无法证明有进展，却常常是整轮唯一的「收获」。
                 if (signature.length < MIN_FINGERPRINT_CHARS) return@forEachIndexed
                 val times = (staleResults[signature] ?: 0) + 1
                 staleResults[signature] = times
+                if (times == 1) anyNewInfo = true
                 when {
                     times >= RESULT_REPEAT_STOP_AT -> stalled = true
                     times >= RESULT_REPEAT_HINT_AT -> stagnated = true
+                }
+            }
+
+            // 「整轮什么都没拿到」单独计一轮。
+            // 上面两道闸门的前提是「同一份输出出现 N 次」，而实测更常见的浪费是另一种形态：
+            // 三次 `mvn -q` 参数各不相同、输出都是同一句无输出，单条结果短、指纹也短，
+            // 重复计数兜不住，于是每轮都白付一次完整请求。这里按轮判定，连撞两轮就提示、
+            // 三轮直接收尾——它比「同一份长日志出现三次」更早该被叫停。
+            if (anyNewInfo) {
+                noInfoStreak = 0
+            } else {
+                noInfoStreak++
+                when {
+                    noInfoStreak >= NO_INFO_STOP_AT -> stalled = true
+                    noInfoStreak >= NO_INFO_HINT_AT -> stagnated = true
                 }
             }
 
@@ -262,12 +339,14 @@ class ReActAgent(
                     ),
                 )
                 if (!toolResult.ok) {
-                    answer = "工具执行失败: ${toolResult.content.take(ANSWER_FAILURE_CHARS)}"
+                    answer = FAILURE_PREFIX + toolResult.content.take(ANSWER_FAILURE_CHARS)
                 }
             }
             // ask_user 这类工具要求暂停：把问题本身当成本轮回答，等用户下一条消息再继续。
             if (stopWith != null) {
-                answer = listOf(answer.takeIf { it.isNotBlank() }, stopWith)
+                // 失败占位不带进提问：与 ask_user 同一批的调用可能被计划闸门或重复检测拦下，
+                // 把「工具执行失败」接在问题前面，用户会以为整个任务炸了。
+                answer = listOf(answer.takeIf { it.isNotBlank() && !it.startsWith(FAILURE_PREFIX) }, stopWith)
                     .filterNotNull()
                     .joinToString("\n\n")
                 break
@@ -305,10 +384,7 @@ class ReActAgent(
      * 的请求其实已经超长，因此超预算判断必须把 tools 一起计入。
      */
     private val requestBudget: ContextPolicy.Budget by lazy {
-        contextBudget.copy(
-            maxTokens = contextBudget.maxTokens - toolSchemaTokenCost,
-            reserveForAnswer = 0,
-        )
+        contextBudget.copy(maxTokens = contextBudget.maxTokens - toolSchemaTokenCost)
     }
 
     /**
@@ -374,6 +450,58 @@ class ReActAgent(
     private fun headSystemCount(conversation: List<Message>): Int =
         conversation.takeWhile { it.role == Role.SYSTEM }.size
 
+    /**
+     * 计划闸门：`todo_write` 写出更大的计划时，同一批工具调用里的写操作一律不执行。
+     *
+     * 为什么需要：提示词只是倾向，模型经常把 `todo_write` 和第一个 `apply_edit` 塞进同一批，
+     * 计划还没等用户点头，文件已经改完——用户看到的「先列计划」只剩一句过程说明。
+     *
+     * 为什么按「条目变多」而不是「出现 todo_write」：确认之后每一步都会在同一批里
+     * 勾掉一步再继续改文件，那属于已确认计划内的动作，拦下来只会白多一轮。
+     *
+     * 只拦本轮、不设跨轮锁：真要拦住后续轮次，就得在计划未确认时一律拒写，
+     * 而模型不调 `ask_user` 时用户说「直接改」也无法解锁，会变成死锁。
+     */
+    private fun enforcePlanGate(
+        toolCalls: List<ToolCall>,
+        pending: MutableList<Int>,
+        results: Array<ToolResult?>,
+    ) {
+        val planCalls = toolCalls.filter { it.name == PLAN_TOOL }
+        if (planCalls.isEmpty()) return
+        val itemCount = planCalls.maxOf { planItemCountOf(it.arguments) }
+        if (itemCount <= plannedItemCount) return
+        plannedItemCount = itemCount
+
+        val iterator = pending.iterator()
+        while (iterator.hasNext()) {
+            val index = iterator.next()
+            val name = toolCalls[index].name
+            // 白名单里的工具（含 todo_write / ask_user）照常执行：前者是闸门本身，后者正是解锁动作。
+            if (name in READ_ONLY_TOOLS) continue
+            iterator.remove()
+            results[index] = ToolResult(
+                false,
+                "计划刚更新，本轮不执行 $name：先用 ask_user 把这份计划交给用户确认，确认后再动手。",
+            )
+        }
+    }
+
+    /**
+     * `todo_write` 参数里的计划条目数。
+     *
+     * 只数、不解析内容：这里要判断的是「计划是不是变大了」，条目正文怎么改无关。
+     * 参数解不出就按 0 处理——拿不到计划就不设闸，宁可放过也不误拦。
+     */
+    private fun planItemCountOf(argumentsJson: String): Int = runCatching {
+        JsonParser.parseString(argumentsJson)
+            .asJsonObject.get("items")
+            ?.asString
+            .orEmpty()
+            .lineSequence()
+            .count { it.isNotBlank() }
+    }.getOrDefault(0)
+
     private fun runTool(call: ToolCall): ToolResult {
         if (readOnlyTools && call.name !in READ_ONLY_TOOLS) {
             return ToolResult(
@@ -404,6 +532,81 @@ class ReActAgent(
     /** 结果指纹：抹掉数字与空白，只保留结构；时间戳、端口、pid、计数因此不影响判重。 */
     private fun normalizeFingerprint(text: String): String =
         text.replace(DIGITS, "#").replace(WHITESPACE, " ").trim().take(FINGERPRINT_CHARS)
+
+    /**
+     * 结论已经出来时，这一步还该不该执行。
+     *
+     * 返回 null = 照常执行；返回文本 = 用它代替执行结果。
+     *
+     * 为什么需要：`project_dependencies` 零命中已经把「项目模型没同步」这个结论给死了，
+     * 但模型会继续读 .iml、`ls ~/.m2`、换个过滤词再查一次——实测同一件事被验了七遍，
+     * 占用了一半以上的工具输出。证据已足够时，再多取一份只是把同一段内容买两遍。
+     *
+     * 回执刻意不贴结论原文：它就在上面那条 tool 消息里，复述一遍是同一份证据付两次 token，
+     * 还会给模型「再看一眼」的机会。这里只说「别重复了」和「接下来干什么」。
+     */
+    private fun replyAfterConclusion(call: ToolCall): String? {
+        if (!isDependencyProbing(call)) return null
+        return "这一步不必执行：$DEPENDENCY_TOOL 已经就这件事给出结论（见上文它的输出），" +
+            "同类取证不会改变答案。请直接回答或动手改；需要用户在 IDE 里操作（如重新导入 Maven/Gradle）就说清；" +
+            "不要再读 .iml、不要去 ~/.m2 找 jar，也不要换过滤词再查。"
+    }
+
+    /**
+     * 是否属于「查依赖到底在不在 classpath 里」的取证。
+     *
+     * 只收这一类动作，不整类拦掉 read_file / run_command：它们还能做别的事，
+     * 一律拦会把正常排查一起掐死。
+     */
+    private fun isDependencyProbing(call: ToolCall): Boolean {
+        if (call.name == DEPENDENCY_TOOL) return true
+        val arguments = call.arguments.lowercase()
+        return when (call.name) {
+            "read_file", "search_code", "glob_files", "list_directory", "run_command" ->
+                DEPENDENCY_PROBE_MARKERS.any { it in arguments }
+            else -> false
+        }
+    }
+
+    /**
+     * 「同一件事」的判定键：同工具 + 同目标，忽略范围、开关这些细节。
+     *
+     * 实测有两种重复绕过了逐字节判重：
+     * - `read_file` 分两次读同一个文件（同一份 `.iml` 两次共 20k 字符），行范围不同；
+     * - `run_command` 把 `mvn -o -q compile` 换成 `mvn -q compile` 重跑，参数不同、结论相同。
+     *
+     * 只收「同一目标重复调用必然拿不到新信息」的读类与命令类工具。
+     * `search_code`、`glob_files` 的查询词本身就是不同的问题，不算同一目标；
+     * `read_file` 带 pattern 的读取同理——它问的是「这个关键字在不在」，与整份读不是同一件事。
+     */
+    private fun targetKeyOf(call: ToolCall): String? = when (call.name) {
+        "read_file", "read_image", "read_diagnostics", "file_outline" -> {
+            val path = argString(call.arguments, "path")?.trim()?.replace('\\', '/')?.takeIf { it.isNotEmpty() }
+            val pattern = argString(call.arguments, "pattern")?.trim().orEmpty()
+            path?.let { call.name + '\u0001' + it + if (pattern.isEmpty()) "" else "\u0002" + pattern }
+        }
+        "run_command" -> commandTargetOf(call.arguments)?.let { call.name + '\u0001' + it }
+        else -> null
+    }
+
+    /**
+     * 命令的「目标签名」：去掉开关、抹掉数字后的 argv。
+     *
+     * `mvn -o -q compile` 与 `mvn -q compile` 因此归为同一条命令；
+     * 全是开关（没有子命令）时返回 null，不参与判重。
+     */
+    private fun commandTargetOf(argumentsJson: String): String? {
+        val command = argString(argumentsJson, "command")?.trim().orEmpty()
+        if (command.isEmpty()) return null
+        val targets = command.split(WHITESPACE).filter { it.isNotEmpty() && !it.startsWith("-") }
+        if (targets.isEmpty()) return null
+        return targets.joinToString(" ") { it.replace(DIGITS, "#") }
+    }
+
+    /** 从工具参数 JSON 里取一个字符串字段；取不到返回 null。 */
+    private fun argString(argumentsJson: String, key: String): String? = runCatching {
+        JsonParser.parseString(argumentsJson).asJsonObject.get(key)?.asString
+    }.getOrNull()
 
     /**
      * 单条工具结果进上下文前的最后一道闸门。
@@ -460,10 +663,17 @@ class ReActAgent(
             "本轮必须结束，不会再执行任何工具。请基于已有结果直接给出最终回答，" +
                 "说明：已经确认的事实、仍未解决的问题、建议用户下一步怎么做。"
 
-        /** 同一份输出反复出现时的提示：当前的尝试没有带来新信息。 */
+        /** 同一份输出或整轮无收获时的提示：当前的尝试没有带来新信息。 */
         private const val NO_PROGRESS_HINT =
-            "最近几步的工具输出与之前完全相同，说明当前思路没有取得进展。" +
-                "请立即更换思路（换工具、缩小范围、先检查前提），或直接基于已有信息回答。"
+            "最近几步的工具调用没有带来任何新信息：输出要么为空，要么与之前完全相同。" +
+                "请立即更换思路（换工具、缩小范围、先检查前提），或直接基于已有信息回答。" +
+                "exit=0 已经说明命令成功，不要为了「看看输出」再用相近参数重跑。"
+
+        /** 同一目标被反复取证时的提示：换范围、换开关重查拿不到新信息。 */
+        private const val TARGET_REPEAT_HINT =
+            "同一个目标已经查了多次（同一文件的不同行范围、同一条命令的不同开关）。" +
+                "这样重复拿不到新信息：要么内容已经掌握，直接回答；要么该换目标了（换个文件、换个库），" +
+                "或换用 search_code、file_outline、project_dependencies 这类一步到位的工具。"
 
         /** 第 N 次完全相同的调用开始跳过执行，直接回「结果同上」。 */
         private const val REPEAT_SKIP_AT = 3
@@ -476,6 +686,30 @@ class ReActAgent(
 
         /** 同一份结果指纹出现 N 次：判定死循环，强制收尾。 */
         private const val RESULT_REPEAT_STOP_AT = 5
+
+        /** 连续 N 轮「没有任何一条结果带来新信息」：提示更换思路。 */
+        private const val NO_INFO_HINT_AT = 2
+
+        /** 连续 N 轮整轮无收获：判定死循环，强制收尾。 */
+        private const val NO_INFO_STOP_AT = 3
+
+        /** 同一目标第 N 次取证：提示换目标，别再换个行范围重查一遍。 */
+        private const val TARGET_REPEAT_HINT_AT = 3
+
+        /** 同一目标第 N 次取证：判定停滞，本轮结束后补一轮总结。 */
+        private const val TARGET_REPEAT_STOP_AT = 5
+
+        /** 依赖清单工具名，与 `ProjectDependenciesTool` 的 `@ToolMeta(name)` 保持一致。 */
+        private const val DEPENDENCY_TOOL = "project_dependencies"
+
+        /**
+         * 「查依赖在不在 classpath 里」的取证痕迹：命中任意一条即算同类取证。
+         *
+         * 这些正是实测里被反复执行的命令与文件（读 .iml、`ls ~/.m2`、`mvn dependency:tree`）。
+         */
+        private val DEPENDENCY_PROBE_MARKERS = listOf(
+            "~/.m2", "/.m2", ".iml", "dependency:tree", "dependency:list", "jar tf", "unzip -l",
+        )
 
         /**
          * 单轮最多附带的图片张数。
@@ -500,13 +734,19 @@ class ReActAgent(
          * 读文件/源码类保留细节；命令与测试类日志密度低；其余（列举、搜索、写入）更小。
          */
         private fun toolResultLimit(name: String): Int = when (name) {
-            "read_file", "library_api", "fetch_url" -> 12_000
+            "read_file", "library_api", "fetch_url", "project_dependencies" -> 12_000
             "run_command", "run_tests" -> 8_000
             else -> 8_000
         }
 
         private val DIGITS = Regex("\\d+")
         private val WHITESPACE = Regex("\\s+")
+
+        /** 计划工具名，与 `TodoWriteTool` 的 `@ToolMeta(name)` 保持一致。 */
+        private const val PLAN_TOOL = "todo_write"
+
+        /** 工具失败占位前缀：只用于识别并剔除，不进最终文案。 */
+        private const val FAILURE_PREFIX = "工具执行失败: "
 
         /**
          * 只读工具白名单：Chat（只读）模式下只有它们能执行，且结果不进 [executedWrites] 缓存。
@@ -520,7 +760,21 @@ class ReActAgent(
             "find_symbol", "file_outline", "find_references", "read_diagnostics",
             "web_search", "fetch_url", "git_info", "library_api", "read_log",
             "read_image", "call_hierarchy", "list_tests", "list_run_configurations",
-            "todo_write", "ask_user",
+            "project_dependencies", "todo_write", "ask_user",
+        )
+
+        /**
+         * 只要成功就一定改变了状态、因而永远算「有收获」的工具。
+         *
+         * 不回退成「不在 [READ_ONLY_TOOLS] 里就是写」：未知/自定义工具会被当成写而
+         * 永远免检，空输出就再也届不到上限。也不收录 `run_command` / `run_tests`：
+         * 它们完全可能「成功但零信息」（如 `mvn -q`），那正是要计数的形态。
+         * 新增写类工具时记得加到这里。
+         */
+        private val PROGRESS_TOOLS = setOf(
+            "apply_edit", "edit_lines", "write_file", "apply_patch",
+            "delete_path", "move_path", "rename_symbol", "memory_write",
+            "start_process", "send_input", "stop_process", "run_configuration",
         )
 
         /**

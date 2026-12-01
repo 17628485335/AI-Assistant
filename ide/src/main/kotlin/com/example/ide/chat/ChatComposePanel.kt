@@ -66,6 +66,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -145,6 +146,7 @@ import com.example.core.tool.ToolIcons
 import com.example.core.tool.ToolSpec
 import com.example.core.session.ChatSessionStore
 import com.example.core.session.SessionChangeState
+import com.example.core.session.SessionMeta
 import com.example.core.session.SessionSummary
 import com.example.core.session.SessionUsage
 import com.example.core.session.StoredFileChange
@@ -179,6 +181,8 @@ import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.runReadAction
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.impl.EditorHistoryManager
@@ -192,8 +196,8 @@ import com.intellij.openapi.progress.Task
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
-import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.JBColor
 import com.intellij.util.ui.UIUtil
 import kotlinx.coroutines.CancellationException
@@ -219,6 +223,9 @@ import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.awt.image.BufferedImage
 import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -457,19 +464,12 @@ class ChatComposePanel(private val project: Project) {
     fun submitSelection(snippet: CodeSelection, prompt: String?, editMode: Boolean) =
         model.submitSelection(snippet, prompt, editMode)
 
-    fun showHistory() {
-        if (model.sessions.isEmpty()) return
-        val labels = model.sessions.mapIndexed { index, session -> "${index + 1}. ${session.title}" }
-        val popup = JBPopupFactory.getInstance()
-            .createPopupChooserBuilder(labels)
-            .setTitle("历史会话")
-            .setItemChosenCallback { selected: String ->
-                val index = labels.indexOf(selected)
-                if (index >= 0) model.switchSession(index)
-            }
-            .createPopup()
-        popup.showInFocusCenter()
-    }
+    /**
+     * 工具窗「历史会话」入口：展开面板内的历史浮层。
+     *
+     * 不用 JBPopup：那里只能放一排纯文本标签，看不到会话时间与规模，也没法就地删除。
+     */
+    fun showHistory() = model.openHistory()
 
     fun openSettings() {
         ShowSettingsUtil.getInstance().showSettingsDialog(project, "Praxis")
@@ -786,23 +786,132 @@ private class ChatModel(val project: Project) {
     var sending by mutableStateOf(false)
 
     /**
-     * 待发送的图片（data URL）。
+     * 待发送的图片：输入框里的图片块名字 → data URL。
      *
+     * 图片与 `@文件名` 共用同一套块：输入框里只留一行 `@截图.png`（同样的强调色标签、
+     * 同样整块退格），真实图片数据挂在这张表上，发送时按正文里还剩哪些块取用。
      * 只放内存：base64 落盘能把一个会话文件撑到几十 MB，
      * 且重启后旧截图对模型已无意义（需要时重新贴/重新 read_image）。
      */
-    val attachedImages = mutableStateListOf<String>()
+    private val imageChips = mutableStateMapOf<String, String>()
 
-    fun attachImage(dataUrl: String) {
-        if (attachedImages.size >= MAX_ATTACHED_IMAGES) {
+    /** 图片块名字；与文件块一起交给输入框做高亮与整块删除。 */
+    val imageChipNames: List<String> get() = imageChips.keys.toList()
+
+    /** 是否已经贴了图片（发送按钮的可用态据此判断）。 */
+    val hasImages: Boolean get() = imageChips.isNotEmpty()
+
+    /**
+     * 加一张待发送的图片：在光标处插入 `@名字` 块，图片数据记进 [imageChips]。
+     *
+     * @param preferredName 选择文件时传真实文件名；粘贴截图时留空，自动编号成 `截图.png`。
+     */
+    fun attachImage(dataUrl: String, preferredName: String? = null) {
+        if (imageChips.size >= MAX_ATTACHED_IMAGES) {
             notify("一条消息最多附 $MAX_ATTACHED_IMAGES 张图片")
             return
         }
-        if (dataUrl !in attachedImages) attachedImages += dataUrl
+        // 同一张图贴两次没有意义：块已经在草稿里了，直接忽略。
+        if (dataUrl in imageChips.values) return
+        val name = nextImageChipName(preferredName)
+        imageChips[name] = dataUrl
+        insertImageChip(name)
     }
 
-    fun removeImage(dataUrl: String) {
-        attachedImages.remove(dataUrl)
+    /**
+     * 图片块在输入框里的显示名：优先用真实文件名，重名时追序号。
+     *
+     * 名字只是给人看的（发送前会从正文里摘掉），但必须唯一：
+     * 块按名字定位、按名字删除，两张同名图会互相覆盖。
+     */
+    private fun nextImageChipName(preferred: String?): String {
+        val fileName = preferred
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('\\')
+            ?.takeIf { it.isNotBlank() }
+            ?: "截图.png"
+        val dot = fileName.lastIndexOf('.')
+        val stem = (if (dot > 0) fileName.substring(0, dot) else fileName).ifBlank { "截图" }
+        val ext = if (dot > 0) fileName.substring(dot) else ".png"
+        var candidate = "$stem$ext"
+        var index = 2
+        while (candidate in imageChips) {
+            candidate = "$stem-$index$ext"
+            index++
+        }
+        return candidate
+    }
+
+    /**
+     * 把图片块插到光标处（替换选区）。
+     *
+     * 与粘贴的落点一致：用户在哪里按的 Cmd+V，块就出现在哪里；
+     * 前后补空格，块不会粘在上一句的字上，光标也有地方接着写。
+     */
+    private fun insertImageChip(name: String) {
+        val value = input
+        val text = value.text
+        val start = value.selection.min.coerceIn(0, text.length)
+        val end = value.selection.max.coerceIn(0, text.length)
+        val prefix = if (start > 0 && !text[start - 1].isWhitespace()) " " else ""
+        val suffix = if (end < text.length && text[end].isWhitespace()) "" else " "
+        val block = "$prefix@$name$suffix"
+        val inserted = text.substring(0, start) + block + text.substring(end)
+        input = TextFieldValue(inserted, TextRange(start + block.length))
+    }
+
+    /**
+     * 正文里已经没有对应块的图片数据一并丢掉。
+     *
+     * 块被删掉却还把图片发出去，模型会收到一张正文里毫无交代的图；
+     * 名额（[MAX_ATTACHED_IMAGES]）也会被看不见的图片占住。
+     */
+    fun pruneImageChips() {
+        if (imageChips.isEmpty()) return
+        val text = input.text
+        imageChips.keys.toList().forEach { name ->
+            if (!text.contains("@$name")) imageChips.remove(name)
+        }
+    }
+
+    /** 待发送的图片：只取正文里仍然留着块的那些。 */
+    private fun imagesIn(text: String): List<String> =
+        imageChips.entries.filter { (name, _) -> text.contains("@$name") }.map { it.value }
+
+    /**
+     * 从正文里摘掉图片块。
+     *
+     * `@截图.png` 只是输入框里的占位，模型拿到的是图片本身；
+     * 留着这行字会诱导它去 read_file 一个不存在的文件。
+     * 插入时补的分隔空格跟着块一起走，正文里不会留下两个连续空格。
+     */
+    private fun textWithoutImageChips(text: String): String {
+        if (imageChips.isEmpty() || text.isEmpty()) return text
+        var out = text
+        imageChips.keys.forEach { name ->
+            val token = "@$name"
+            val at = out.indexOf(token)
+            if (at < 0) return@forEach
+            var from = at
+            var to = at + token.length
+            if (out.getOrNull(to)?.isWhitespace() == true) {
+                to++
+            } else if (from > 0 && out[from - 1].isWhitespace()) {
+                from--
+            }
+            out = out.removeRange(from, to)
+        }
+        return out.trim()
+    }
+
+    /**
+     * 润色后把图片块补回新文本：润色只改文字，草稿里的图片不该跟着消失。
+     */
+    private fun appendImageChips(text: String): String {
+        if (imageChips.isEmpty()) return text
+        val missing = imageChips.keys.filterNot { text.contains("@$it") }
+        if (missing.isEmpty()) return text
+        return (text.trimEnd() + " " + missing.joinToString(" ") { "@$it" }).trim()
     }
 
     /** 文件选择器添加图片：缩放与编码统一走 [ImageSupport]，与 read_image 同一套规则。 */
@@ -810,28 +919,94 @@ private class ChatModel(val project: Project) {
         val chooser = JFileChooser().apply {
             isMultiSelectionEnabled = true
             dialogTitle = "选择图片"
-            fileFilter = FileNameExtensionFilter("图片 (png, jpg, gif, webp)", "png", "jpg", "jpeg", "gif", "webp")
+            fileFilter = FileNameExtensionFilter(
+                "图片 (${IMAGE_EXTENSIONS.joinToString(", ")})",
+                *IMAGE_EXTENSIONS.toTypedArray(),
+            )
         }
         if (chooser.showOpenDialog(null) != JFileChooser.APPROVE_OPTION) return
         chooser.selectedFiles.forEach { file ->
             val dataUrl = runCatching { ImageSupport.toDataUrl(file.readBytes()) }.getOrNull()
-            if (dataUrl == null) notify("无法读取图片：${file.name}（格式不支持或已损坏）") else attachImage(dataUrl)
+            if (dataUrl == null) {
+                notify("无法读取图片：${file.name}（格式不支持或已损坏）")
+            } else {
+                attachImage(dataUrl, file.name)
+            }
         }
     }
 
     /**
-     * 粘贴：剪贴板里是图片（截图）时接管，返回 true。
-     * 文字粘贴返回 false，交回输入框默认处理。
+     * 粘贴：剪贴板里有图片就接管，返回 true；纯文字粘贴返回 false，交回输入框默认处理。
+     *
+     * 一次粘贴可以带多张（在 Finder 里多选复制）。
      */
     fun pasteImageFromClipboard(): Boolean {
-        val image = runCatching {
-            val clipboard = Toolkit.getDefaultToolkit().systemClipboard
-            if (!clipboard.isDataFlavorAvailable(DataFlavor.imageFlavor)) return false
-            clipboard.getData(DataFlavor.imageFlavor) as? java.awt.Image
-        }.getOrNull() ?: return false
-        val buffered = ImageSupport.fromAwtImage(image) ?: return false
-        attachImage(ImageSupport.toDataUrl(buffered))
+        val images = clipboardImages()
+        if (images.isEmpty()) return false
+        images.forEach { (dataUrl, name) -> attachImage(dataUrl, name) }
         return true
+    }
+
+    /**
+     * 从剪贴板取图片：(data URL, 建议名字)。
+     *
+     * macOS 上图片的载体不止一种：系统截图放 TIFF（Java 映射成 [DataFlavor.imageFlavor]），
+     * 而 CleanShot、微信、浏览器里复制往往只放 PNG / JPEG 的字节流。
+     * 只认 imageFlavor 就会出现「明明复制了图，粘贴却什么也没发生」，所以三种依次试：
+     * 位图 → PNG/JPEG 字节流 → 文件列表（Finder 里复制的图片文件，与文件选择器同一套编码）。
+     */
+    private fun clipboardImages(): List<Pair<String, String?>> {
+        val clipboard = runCatching { Toolkit.getDefaultToolkit().systemClipboard }.getOrNull()
+            ?: return emptyList()
+        // 1) 位图：系统截图、预览里复制的主路径。
+        try {
+            if (clipboard.isDataFlavorAvailable(DataFlavor.imageFlavor)) {
+                val image = clipboard.getData(DataFlavor.imageFlavor) as? java.awt.Image
+                val buffered = image?.let { ImageSupport.fromAwtImage(it) }
+                val dataUrl = buffered?.let { ImageSupport.toDataUrl(it) }
+                if (dataUrl != null) return listOf(Pair(dataUrl, null as String?))
+            }
+        } catch (_: Exception) {
+            // 单个格式读失败不影响后面几种，继续试。
+        }
+        // 2) 只放了图片字节流的应用：自己解码再走同一套缩放/编码。
+        for (mime in IMAGE_CLIPBOARD_MIMES) {
+            val flavor = runCatching { DataFlavor(mime) }.getOrNull() ?: continue
+            try {
+                if (!clipboard.isDataFlavorAvailable(flavor)) continue
+                val bytes = when (val data = clipboard.getData(flavor)) {
+                    is ByteArray -> data
+                    is java.io.InputStream -> data.use { input -> input.readBytes() }
+                    else -> null
+                } ?: continue
+                val dataUrl = ImageSupport.toDataUrl(bytes)
+                if (dataUrl != null) return listOf(Pair(dataUrl, null as String?))
+            } catch (_: Exception) {
+                // 同上：换下一个 MIME。
+            }
+        }
+        // 3) Finder 里复制的图片文件。
+        val files = runCatching {
+            if (!clipboard.isDataFlavorAvailable(DataFlavor.javaFileListFlavor)) {
+                emptyList()
+            } else {
+                (clipboard.getData(DataFlavor.javaFileListFlavor) as? List<*>)
+                    ?.filterIsInstance<File>()
+                    .orEmpty()
+            }
+        }.getOrNull().orEmpty()
+        val images = files.filter { it.isFile && it.extension.lowercase(Locale.ROOT) in IMAGE_EXTENSIONS }
+        // 混着别的文件时不接管：用户多半是想粘贴那几个文件的路径。
+        if (images.isEmpty() || images.size != files.size) return emptyList()
+        return images.mapNotNull { file ->
+            val dataUrl = runCatching { ImageSupport.toDataUrl(file.readBytes()) }.getOrNull()
+            if (dataUrl == null) {
+                notify("无法读取图片：${file.name}（格式不支持或已损坏）")
+                null
+            } else {
+                dataUrl to file.name
+            }
+        }
     }
 
     /**
@@ -971,10 +1146,10 @@ private class ChatModel(val project: Project) {
         )
     }
 
-    /** 当前可用预算（总窗口 - 为回答预留）；与发送时用同一口径，否则环的比例会跳。 */
+    /** 当前可用预算；与发送时用同一口径，否则环的比例会跳。 */
     private fun currentBudgetTokens(): Int {
         val settings = LlmSettings.getInstance().settings
-        return (settings.contextLength - settings.reserveForAnswer).coerceAtLeast(1)
+        return settings.contextLength.coerceAtLeast(1)
     }
 
     private fun currentEncodingLabel(): String =
@@ -1023,6 +1198,13 @@ private class ChatModel(val project: Project) {
     var mentionSelected by mutableStateOf(0)
 
     /**
+     * 粘贴模式：false = 原样贴文字；true = 把剪贴板里的代码换成 `@文件#L起-止` 引用块。
+     *
+     * 开关在输入卡片上方工具行的最后一个按钮，悬停可查看当前模式。
+     */
+    var pasteAsReference by mutableStateOf(false)
+
+    /**
      * 输入框里 `@文件名` → 真实相对路径。
      * 输入框只展示文件名，发送时需要靠这张表还原成路径；同名文件以最近一次插入的为准。
      */
@@ -1053,6 +1235,17 @@ private class ChatModel(val project: Project) {
     private companion object {
         /** 一条消息最多附几张图：再多既贵又没必要，批量看多图请用 read_image。 */
         const val MAX_ATTACHED_IMAGES = 4
+
+        /** 选择 / 粘贴时认得的图片扩展名：文件选择器的过滤器与剪贴板判断共用这一份。 */
+        val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp")
+
+        /**
+         * 剪贴板里可能承载图片的 MIME。
+         *
+         * 很多应用（CleanShot、微信、浏览器）不放位图，只放这几类字节流；
+         * 少了这几条就会出现「复制了图片但粘贴没反应」。
+         */
+        val IMAGE_CLIPBOARD_MIMES = listOf("image/png", "image/jpeg")
     }
 
     /** 正在进行中的标题请求（自动 + 手动共用），防止同一会话并发请求。 */
@@ -1060,7 +1253,11 @@ private class ChatModel(val project: Project) {
 
     init {
         val metas = store.listSessions()
-        metas.forEach { meta ->
+        val byId = metas.associateBy { it.id }
+        // 只恢复上次还开着的标签；没有记录（升级前的老索引）就沿用「全部打开」的老口径，
+        // 并在下面把这份清单落盘，之后关掉标签才不会再被重启复活。
+        val toRestore = store.readOpenSessionIds()?.let { ids -> ids.mapNotNull { byId[it] } } ?: metas
+        toRestore.forEach { meta ->
             val session = UiSession(meta.id)
             session.title = meta.title
             restore(session, store.loadMessages(meta.id))
@@ -1077,6 +1274,7 @@ private class ChatModel(val project: Project) {
         val activeId = store.getActiveSessionId()
         activeIndex = sessions.indexOfFirst { it.id == activeId }.takeIf { it >= 0 } ?: 0
         store.setActiveSessionId(activeSession.id)
+        persistOpenSessions()
     }
 
     val activeSession: UiSession get() = sessions[activeIndex.coerceIn(sessions.indices)]
@@ -1105,6 +1303,11 @@ private class ChatModel(val project: Project) {
     private fun roundIndexOf(session: UiSession): Int = session.items.count { it is UiItem.User }
 
     private fun restore(session: UiSession, stored: List<StoredMessage>) {
+        // 图片只落文件名，字节另存：这里统一读回 data URL，气泡缩略图与下一轮请求共用同一份。
+        // 没图的记录直接给空列表，不会为了读图多碰一次磁盘。
+        val imagesByRecord = stored.associateWith { item ->
+            if (item.images.isEmpty()) emptyList() else store.loadImages(session.id, item.images)
+        }
         stored.forEach { item ->
             when (item.kind) {
                 StoredMessage.KIND_THINKING ->
@@ -1123,14 +1326,17 @@ private class ChatModel(val project: Project) {
                     // 气泡只显示原始提问，快照仍可通过「本轮上下文」展开查看。
                     Role.USER -> {
                         val content = item.content.orEmpty()
+                        // 本轮贴过的图原样恢复：重启后气泡上看到的与发送时一致。
                         session.items += UiItem.User(
                             ConversationContextBuilder.stripTurnContext(content),
+                            imagesByRecord[item].orEmpty(),
                         ).also {
                             it.context = ConversationContextBuilder.extractTurnContext(content).ifBlank { null }
                         }
                     }
                     Role.ASSISTANT -> if (item.toolCalls.isEmpty() && !item.content.isNullOrBlank()) {
-                        session.items += UiItem.Assistant(item.content.orEmpty()).also { assistant ->
+                        // 带上轮次：轮次标题与阶段分隔线靠它对齐，也能让摘要里的模型调用次数对得上。
+                        session.items += UiItem.Assistant(item.content.orEmpty(), item.round).also { assistant ->
                             // 落过用量的回答：把 chip 的数字原样恢复，否则重启后只剩一个光秃秃的「复制」按钮。
                             item.usage?.let { saved ->
                                 assistant.tokens = saved.completionTokens
@@ -1148,9 +1354,10 @@ private class ChatModel(val project: Project) {
         // 已选项依然高亮、其余选项依然禁用，而不是又变回一张待回答的卡片。
         restoreAskUserAnswers(session.items)
         // 完整历史（含 assistant/tool 消息）单独维护，供下一轮请求使用。
+        // 图片一并拼回：重启后的下一轮仍能「看到」之前那张图，不必让用户重贴。
         session.messages += stored
             .filter { it.kind == StoredMessage.KIND_MESSAGE }
-            .map { it.toMessage() }
+            .map { item -> item.toMessage(imagesByRecord[item].orEmpty()) }
     }
 
     fun newSession() {
@@ -1158,6 +1365,7 @@ private class ChatModel(val project: Project) {
         val session = UiSession(meta.id).also { it.title = meta.title }
         sessions += session
         switchSession(sessions.lastIndex)
+        persistOpenSessions()
     }
 
     fun switchSession(index: Int) {
@@ -1166,22 +1374,156 @@ private class ChatModel(val project: Project) {
         store.setActiveSessionId(sessions[index].id)
     }
 
+    /**
+     * 关闭一个标签页：只是把它从标签栏收起来，会话与历史都还在，随时能从「历史会话」里重新打开。
+     *
+     * 真正删除数据只走 [deleteHistorySession]：两个动作分开，点一次 × 不会丢掉整段对话。
+     * 例外是一次都没用过的空会话（没提问、没消息、标题还是默认值）：没有内容可留，收起等同于丢弃。
+     */
     fun closeSession(index: Int) {
         val session = sessions.getOrNull(index) ?: return
         if (session.id == sendingSessionId) {
             notify("当前会话正在生成回复，请稍后再关闭")
             return
         }
-        store.deleteSession(session.id)
-        // 用量数据跟着会话走：会话没了，数字也得一起清掉，否则重建同 id 会话会显示旧值。
-        usageBySession.remove(session.id)
+        val untouched = session.items.isEmpty() && session.messages.isEmpty() &&
+            session.title == ChatSessionStore.DEFAULT_TITLE
+        if (untouched) {
+            deleteSessionFiles(session.id)
+        } else {
+            // 收起不是丢弃：内存态整份留在这里，从历史里重新打开时直接放回标签栏，
+            // 未确认改动的原文也还在，「撤销」不会因为关了一次标签就失效。
+            parkedSessions[session.id] = session
+        }
+        dropSessionTab(index)
+    }
+
+    /**
+     * 从标签栏移掉一页；删到空时补一个新的空会话，「至少有一个标签」始终成立。
+     *
+     * 当前页被移掉时下标要跟着左移一位（删的页在它前面）；直接夹到 lastIndex
+     * 会让选中项跳到别的会话上，看起来像「关掉一个、另一个内容变了」。
+     */
+    private fun dropSessionTab(index: Int) {
+        if (index !in sessions.indices) return
         sessions.removeAt(index)
         if (sessions.isEmpty()) {
             val meta = store.createSession(ChatSessionStore.DEFAULT_TITLE)
             sessions += UiSession(meta.id).also { it.title = meta.title }
+            activeIndex = 0
+        } else {
+            activeIndex = (if (index < activeIndex) activeIndex - 1 else activeIndex)
+                .coerceIn(sessions.indices)
         }
-        activeIndex = activeIndex.coerceAtMost(sessions.lastIndex)
         store.setActiveSessionId(activeSession.id)
+        persistOpenSessions()
+    }
+
+    /** 记录当前开着的标签：关闭只是「收起」，重启后不该又全部冒出来。 */
+    private fun persistOpenSessions() {
+        store.writeOpenSessionIds(sessions.map { it.id })
+    }
+
+    /**
+     * 收起但仍在内存里的会话（key = 会话 id）。
+     *
+     * 为什么留着：从历史里重新打开时要原样恢复界面、图片缓存与「改动前全文」（撤销靠它），
+     * 按磁盘内容重建会把这些丢掉。代价只是一个 UiSession 对象，与它原本在标签栏里占的一样。
+     */
+    private val parkedSessions = HashMap<String, UiSession>()
+
+    /** 删除会话的全部落盘内容，并清掉按会话 id 记账的内存缓存。 */
+    private fun deleteSessionFiles(sessionId: String) {
+        store.deleteSession(sessionId)
+        // 内存里收起的副本也不能留着：会话已经不存在，放回来只会得到一段存不下去的对话。
+        parkedSessions.remove(sessionId)
+        // 用量数据跟着会话走：会话没了，数字也得一起清掉，否则重建同 id 会话会显示旧值。
+        usageBySession.remove(sessionId)
+        // 标题请求的两份账也是按 id 记的：不清掉，将来重建同 id 会话会以为标题已经生成过。
+        autoTitleRequested.remove(sessionId)
+        titleRequestInFlight.remove(sessionId)
+    }
+
+    // -----------------------------------------------------------------------
+    // 历史会话浮层
+    // -----------------------------------------------------------------------
+
+    /**
+     * 历史浮层里列出的会话，按最近更新倒序。
+     *
+     * 每次展开都从索引重读一份快照：标签栏是「现在开着的」，浮层是「盘上存着的」，
+     * 手动删除后两边会不一致，重读一遍比分情况建同步逻辑简单得多。
+     */
+    val historySessions = mutableStateListOf<SessionMeta>()
+
+    /** 历史浮层是否展开；展开时它盖住整个对话页，只有它接受点击。 */
+    var historyOpen by mutableStateOf(false)
+        private set
+
+    fun openHistory() {
+        refreshHistory()
+        historyOpen = true
+    }
+
+    fun closeHistory() {
+        historyOpen = false
+    }
+
+    private fun refreshHistory() {
+        historySessions.clear()
+        // updatedAt 由 appendMessages / renameSession 维护，越新越靠前。
+        historySessions += store.listSessions().sortedByDescending { it.updatedAt }
+    }
+
+    /**
+     * 从历史浮层打开一个会话。
+     *
+     * 已经在标签栏里的直接切过去：同一会话开两个标签会各自持有一份内存态，
+     * 两边发送的消息会互相覆盖。不在的直接按落盘内容重建，恢复流程与启动时一致。
+     */
+    fun openHistorySession(sessionId: String) {
+        historyOpen = false
+        val openIndex = sessions.indexOfFirst { it.id == sessionId }
+        if (openIndex >= 0) {
+            switchSession(openIndex)
+            return
+        }
+        // 刚收起过的会话：内存态直接放回标签栏，比按磁盘重建更完整。
+        val parked = parkedSessions.remove(sessionId)
+        if (parked != null) {
+            sessions += parked
+            switchSession(sessions.lastIndex)
+            persistOpenSessions()
+            return
+        }
+        val meta = historySessions.firstOrNull { it.id == sessionId } ?: return
+        val session = UiSession(meta.id).also { it.title = meta.title }
+        restore(session, store.loadMessages(meta.id))
+        restoreChangeState(session)
+        restoreUsage(meta.id)
+        sessions += session
+        switchSession(sessions.lastIndex)
+        persistOpenSessions()
+    }
+
+    /**
+     * 删除一个历史会话：落盘文件、标签页、内存缓存一起清。
+     *
+     * 标签页必须跟着关：会话已不在索引里，[ChatSessionStore.appendMessages] 会直接丢弃后续写入，
+     * 留着它只会得到一段「界面上还能聊、重启后全部消失」的对话。
+     *
+     * 正在生成的那个会被拒绝：agent 还在往这个会话追加事件，文件删了之后
+     * 后续写入会落到空处，界面则停在一条已经不存在的话题上。
+     */
+    fun deleteHistorySession(sessionId: String) {
+        if (sessionId == sendingSessionId) {
+            notify("当前会话正在生成回复，请稍后再删除")
+            return
+        }
+        val openIndex = sessions.indexOfFirst { it.id == sessionId }
+        deleteSessionFiles(sessionId)
+        if (openIndex >= 0) dropSessionTab(openIndex)
+        refreshHistory()
     }
 
     fun stop() {
@@ -1363,6 +1705,71 @@ private class ChatModel(val project: Project) {
     }
 
     /**
+     * 行号模式下的粘贴：剪贴板里的代码在打开的编辑器里找到出处时，
+     * 换成 `@文件名#L起-L止` 引用块插进输入框，返回 true。
+     *
+     * 找不到出处（从浏览器、终端里复制的文字）就提示一句并返回 false，
+     * 由调用方交回输入框的默认纯文本粘贴：宁可按原样贴，也不要让 cmd+V 静默失效。
+     */
+    fun pasteReferenceFromClipboard(): Boolean {
+        val text = clipboardText()?.trimEnd() ?: return false
+        if (text.isBlank()) return false
+        val source = locateClipboardSource(text)
+        if (source == null) {
+            notify("没能在打开的编辑器里找到剪贴板内容的出处，已按纯文本粘贴")
+            return false
+        }
+        insertMention(source.path, source.startLine, source.endLine)
+        return true
+    }
+
+    /**
+     * 剪贴板里那段文字出自哪个文件的哪几行。
+     *
+     * 只看「当前编辑器 + 已打开的文件」：全工程搜文本要走索引，为一次粘贴付这个代价不划算，
+     * 找不到就退回纯文本。文档内容都在内存里，直接在 EDT 上读即可，不必开后台线程。
+     */
+    private fun locateClipboardSource(text: String): ClipboardSource? {
+        // 复制整行时末尾会多一个换行，而文件末尾那一行没有：去掉才能匹配上。
+        val target = text.replace("\r\n", "\n").trimEnd('\n')
+        if (target.isBlank()) return null
+        val manager = FileEditorManager.getInstance(project)
+        val documents = ArrayList<Pair<Document, VirtualFile>>()
+        manager.selectedTextEditor?.let { editor ->
+            editor.virtualFile?.let { documents += editor.document to it }
+        }
+        val documentManager = FileDocumentManager.getInstance()
+        manager.openFiles.forEach { file ->
+            if (documents.none { it.second == file }) {
+                // 只读已经加载过的文档：为一次粘贴去加载大文件不划算。
+                documentManager.getCachedDocument(file)?.let { documents += it to file }
+            }
+        }
+        return runReadAction {
+            for ((document, file) in documents) {
+                val offset = document.text.indexOf(target)
+                if (offset < 0) continue
+                return@runReadAction ClipboardSource(
+                    path = file.path,
+                    startLine = document.getLineNumber(offset) + 1,
+                    endLine = document.getLineNumber(offset + target.length - 1) + 1,
+                )
+            }
+            null
+        }
+    }
+
+    /** 剪贴板里的纯文字；只有图片没有文字时返回 null。 */
+    private fun clipboardText(): String? = runCatching {
+        val clipboard = Toolkit.getDefaultToolkit().systemClipboard
+        if (clipboard.isDataFlavorAvailable(DataFlavor.stringFlavor)) {
+            clipboard.getData(DataFlavor.stringFlavor) as? String
+        } else {
+            null
+        }
+    }.getOrNull()
+
+    /**
      * 润色输入框里的提示词。
      *
      * 用当前模型做一次独立的、非流式请求：把草稿改写成更清晰、具体、可执行的提示词，
@@ -1376,7 +1783,9 @@ private class ChatModel(val project: Project) {
             return
         }
         val draft = inputText.trim()
-        if (draft.isEmpty()) {
+        // 图片块不进润色请求：它是占位而不是文字，模型改写它只会把块拆坏。
+        val draftText = textWithoutImageChips(draft)
+        if (draftText.isEmpty()) {
             notify("请先输入要润色的提示词")
             return
         }
@@ -1400,7 +1809,7 @@ private class ChatModel(val project: Project) {
                         ),
                     )
                     val response = client.chat(
-                        listOf(Message.system(POLISH_SYSTEM_PROMPT), Message.user(draft)),
+                        listOf(Message.system(POLISH_SYSTEM_PROMPT), Message.user(draftText)),
                     )
                     val polished = cleanPolishedText(response.content)
                     uiLater {
@@ -1409,7 +1818,11 @@ private class ChatModel(val project: Project) {
                             polished.isBlank() -> notify("润色失败：模型没有返回内容")
                             // 润色期间用户又改了草稿，就不覆盖，避免丢失正在编辑的内容。
                             inputText.trim() != draft -> notify("输入已修改，本次润色结果已丢弃")
-                            else -> input = TextFieldValue(polished, TextRange(polished.length))
+                            // 润色只改文字：草稿里的图片块要跟着回到新文本里，否则图片会被悄悄丢掉。
+                            else -> {
+                                val text = appendImageChips(polished)
+                                input = TextFieldValue(text, TextRange(text.length))
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -1697,14 +2110,16 @@ private class ChatModel(val project: Project) {
             return false
         }
         // 要发出去的是卡片里那句回答，不是主输入框里的草稿：
-        // 这里把草稿换下来、发完再放回去，写了一半的话（以及它的文件块）不会跟着被清掉。
+        // 这里把草稿换下来、发完再放回去，写了一半的话（以及它的文件块、图片块）不会跟着被清掉。
         val draft = input
         val draftMentions = HashMap(mentionResolution)
+        val draftImages = HashMap(imageChips)
         input = TextFieldValue(answer, TextRange(answer.length))
         send()
         if (inputText.isBlank() && draft.text.isNotBlank()) {
             input = draft
             mentionResolution.putAll(draftMentions)
+            imageChips.putAll(draftImages)
         }
         return true
     }
@@ -1723,10 +2138,19 @@ private class ChatModel(val project: Project) {
     }
 
     fun send() {
-        val text = inputText.trim()
+        // 图片块只是输入框里的占位：发出去的是图片本身，正文里把 `@截图.png` 抹掉，
+        // 否则模型会去找一个不存在的文件（也会被当成文件引用）。
+        val text = textWithoutImageChips(inputText.trim())
         // 只贴图不写字也是合法提问（「这个界面哪里不对」）。
-        val images = attachedImages.toList()
+        val images = imagesIn(inputText)
         if ((text.isEmpty() && images.isEmpty()) || sending) return
+        // 图片随本轮用户消息按多模态 parts 发出（见 BaseOpenAiCompatibleClient.messageToJson）。
+        // 只记张数与体积，不记内容：排查「模型说看不到图」时先看这一行。
+        if (images.isNotEmpty()) {
+            REQUEST_LOG.info(
+                "round request: images=${images.size} base64=${images.sumOf { it.length }} chars=${text.length}",
+            )
+        }
         val settings = LlmSettings.getInstance().settings
         val profile = settings.getActiveModel()
         if (profile.apiKey.isBlank()) {
@@ -1747,8 +2171,8 @@ private class ChatModel(val project: Project) {
         // 上一轮的候选是给上一轮提问准备的，新一轮一开始就作废；在飞的预测也一并失效。
         suggestions = emptyList()
         suggestionGeneration++
-        // 图片已随本轮消息发出：清空待发送列表，避免下一轮重复带上同一张图。
-        attachedImages.clear()
+        // 图片已随本轮消息发出：清空待发送列表（含图片块的数据），避免下一轮重复带上同一张图。
+        imageChips.clear()
         sending = true
         sendingSessionId = session.id
         // 刚发出请求，立刻进入「等待模型响应」；后续由事件流切换。
@@ -1827,16 +2251,28 @@ private class ChatModel(val project: Project) {
                         inputNote = inputNote,
                         images = images,
                     )
+                    // 图片字节先落盘，jsonl 里只留文件名：base64 进会话文件会把整份历史撑大几倍，
+                    // 而启动时每个会话文件都要整体解析一遍。写不进去时得到空串，等同没图。
+                    val imageNames = if (images.isEmpty()) {
+                        emptyList()
+                    } else {
+                        store.saveImages(session.id, images)
+                    }
                     // 请求里用的是带快照的用户消息，历史与落库也用同一条，prefix 才能保持稳定。
                     session.messages += assembled.userMessage
-                    runCatching { store.appendMessages(session.id, listOf(assembled.userMessage.toStored())) }
+                    runCatching {
+                        store.appendMessages(
+                            session.id,
+                            listOf(assembled.userMessage.toStored(imageNames = imageNames)),
+                        )
+                    }
                     if (assembled.turnContext.isNotBlank()) {
                         uiLater { view.user.context = assembled.turnContext }
                     }
                     // 请求发出前先算一遍完整上下文：服务端用量要等响应才有，
                     // 而界面在等待期间就该显示「这一轮要发出去多少」。
                     val modelName = profile.name
-                    val budgetTokens = (settings.contextLength - settings.reserveForAnswer).coerceAtLeast(1)
+                    val budgetTokens = settings.contextLength.coerceAtLeast(1)
                     val encodingLabel = TokenCounter.encodingLabelFor(modelName)
                     // tools 声明每个请求都发：只算 messages 会低估几千 token，用量会显示偏小。
                     val toolSchemaTokens = agent.toolSchemaTokens()
@@ -2122,7 +2558,7 @@ private class ChatModel(val project: Project) {
                             persistUsage(session.id)
                         }
                     }
-                    // agent 补出的图片说明不落盘：图片本身不存，留下文字会让恢复后的历史
+                    // agent 补出的图片说明不落盘：工具读进来的图不存字节，留下文字会让恢复后的历史
                     // 出现「指向不存在图片」的用户消息（详见 HumanMessage.synthetic）。
                     // 本轮 user 消息在发送时已经单独写过一次，这里只补它之后的消息，
                     // 否则重启后会把同一句话读成两轮提问。
@@ -2464,28 +2900,316 @@ private fun ChatScreen(
     styling: MarkdownStyling,
     renderer: MarkdownBlockRenderer,
 ) {
-    Column(Modifier.fillMaxSize().background(panelBackground)) {
-        SessionTabs(model)
-        MessageList(model, Modifier.weight(1f), styling, renderer)
-        // 对话进行中的状态提示：贴在消息区底部，随阶段实时切换，对话结束即移除。
-        // 只对「正在运行的那个会话」显示，切到别的标签页不会串状态。
-        val phase = model.agentPhase?.takeIf { model.runningSessionId == model.activeSession.id }
-        if (phase != null) {
-            AgentStatusRow(phase)
+    Box(Modifier.fillMaxSize().background(panelBackground)) {
+        Column(Modifier.fillMaxSize()) {
+            SessionTabs(model)
+            MessageList(model, Modifier.weight(1f), styling, renderer)
+            // 对话进行中的状态提示：贴在消息区底部，随阶段实时切换，对话结束即移除。
+            // 只对「正在运行的那个会话」显示，切到别的标签页不会串状态。
+            val phase = model.agentPhase?.takeIf { model.runningSessionId == model.activeSession.id }
+            if (phase != null) {
+                AgentStatusRow(phase)
+            }
+            // 两张汇总卡片与消息列同宽（左右内缩 chatContentPadding），宽屏下不会比正文宽出一大截。
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = chatContentPadding),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                // 工具调用改过文件时，汇总本轮改动（带保留/撤销）。
+                FileChangeSummaryCard(model)
+                // 本轮的计划进度：紧贴输入框常驻。
+                TodoSummaryCard(model)
+            }
+            Composer(panel, model)
         }
-        // 两张汇总卡片与消息列同宽（左右内缩 chatContentPadding），宽屏下不会比正文宽出一大截。
+        // 历史会话浮层盖在整个对话页之上：展开时输入区与消息列表都不再接收点击。
+        if (model.historyOpen) {
+            SessionHistoryOverlay(model)
+        }
+    }
+}
+
+/**
+ * 历史会话浮层。
+ *
+ * 结构：遮罩 → 卡片（标题行 + 搜索框 + 会话列表 + 底部提示）。
+ * 视觉沿用输入区弹层：卡片 14dp 圆角 + 1dp 主题边框，列表项 6dp 圆角、悬停 rowHoverColor，
+ * 当前会话用强调色标题，与标签栏的选中态一致。
+ * 删除收在行内做二次确认（点一次换成「删除 / 取消」），不弹二级对话框：
+ * 一按就丢掉一整段对话，值得多问一句，但不值得为它再开一个窗口。
+ */
+@Composable
+private fun SessionHistoryOverlay(model: ChatModel) {
+    var query by remember { mutableStateOf("") }
+    // 正在等二次确认的会话 id；换搜索词或重新展开都会作废。
+    var confirming by remember { mutableStateOf<String?>(null) }
+    val keyword = query.trim()
+    val listed = model.historySessions
+        .filter { keyword.isEmpty() || it.title.contains(keyword, ignoreCase = true) }
+    val activeId = model.activeSession.id
+    // 展开即把焦点交给搜索框：输几个字就能把长列表收窄，不用先点一下输入框。
+    // 等一帧再请求：焦点节点要等布局完成才绑定，过早请求会把按键留给下面的输入框。
+    val searchFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { searchFocus.requestFocus() }
+    }
+    // 遮罩与卡片各持一份 interactionSource：卡片必须自己消费掉点击，
+    // 否则点列表空白处会穿到遮罩上，把浮层关掉。
+    val scrimInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.22f))
+            // 点遮罩关闭：与其它浮层同一套习惯，标题行右侧还留了一个「×」。
+            .clickable(
+                interactionSource = scrimInteraction,
+                indication = null,
+                onClick = model::closeHistory,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
         Column(
             Modifier
+                .padding(24.dp)
                 .fillMaxWidth()
-                .padding(horizontal = chatContentPadding),
-            horizontalAlignment = Alignment.CenterHorizontally,
+                .widthIn(max = 560.dp)
+                .heightIn(max = 620.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .shadow(12.dp, RoundedCornerShape(14.dp))
+                .background(fieldBackground)
+                .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+                .clickable(
+                    interactionSource = cardInteraction,
+                    indication = null,
+                    onClick = {},
+                )
+                // Esc 关闭：与输入区其它浮层一致；焦点在搜索框时事件沿焦点链冒到这里。
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                        model.closeHistory()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .padding(top = 12.dp, bottom = 8.dp),
         ) {
-            // 工具调用改过文件时，汇总本轮改动（带保留/撤销）。
-            FileChangeSummaryCard(model)
-            // 本轮的计划进度：紧贴输入框常驻。
-            TodoSummaryCard(model)
+            Row(
+                Modifier.fillMaxWidth().padding(start = 14.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText(
+                    "历史会话",
+                    style = TextStyle(fontSize = 13.sp, color = textPrimary, fontWeight = FontWeight.SemiBold),
+                )
+                Spacer(Modifier.width(8.dp))
+                BasicText(
+                    "${model.historySessions.size} 个",
+                    style = TextStyle(fontSize = 11.sp, color = textMuted),
+                )
+                Spacer(Modifier.weight(1f))
+                BasicText(
+                    text = "×",
+                    style = TextStyle(fontSize = 14.sp, color = textMuted),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { model.closeHistory() }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(chipBackground)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                if (query.isEmpty()) {
+                    BasicText("按标题搜索", style = TextStyle(fontSize = 12.sp, color = textMuted))
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = {
+                        query = it
+                        // 列表内容一变，行内的「确认删除」就不再指向原来那一行。
+                        confirming = null
+                    },
+                    singleLine = true,
+                    textStyle = TextStyle(fontSize = 12.sp, color = textPrimary),
+                    cursorBrush = SolidColor(textPrimary),
+                    modifier = Modifier.fillMaxWidth().focusRequester(searchFocus),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            if (listed.isEmpty()) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 16.dp)) {
+                    BasicText(
+                        text = if (model.historySessions.isEmpty()) {
+                            "还没有历史会话"
+                        } else {
+                            "没有匹配「$keyword」的会话"
+                        },
+                        style = TextStyle(fontSize = 12.sp, color = textPrimary),
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    BasicText(
+                        text = "每次提问都按会话存在本地，重启后仍能从这里打开。",
+                        style = TextStyle(fontSize = 10.sp, lineHeight = 14.sp, color = textMuted),
+                    )
+                }
+            } else {
+                // fill = false：列表短时卡片只占内容高度，不把浮层掉成满屏空白。
+                LazyColumn(Modifier.weight(1f, fill = false)) {
+                    itemsIndexed(listed, key = { _, meta -> meta.id }) { _, meta ->
+                        SessionHistoryRow(
+                            title = meta.title.ifBlank { ChatSessionStore.DEFAULT_TITLE },
+                            detail = sessionMetaDetail(meta),
+                            active = meta.id == activeId,
+                            confirming = meta.id == confirming,
+                            onOpen = { model.openHistorySession(meta.id) },
+                            onAskDelete = { confirming = meta.id },
+                            onCancelDelete = { confirming = null },
+                            onDelete = {
+                                confirming = null
+                                model.deleteHistorySession(meta.id)
+                            },
+                        )
+                    }
+                }
+            }
+            BasicText(
+                text = "点击切换会话，右侧可删除",
+                style = TextStyle(fontSize = 10.sp, color = textMuted),
+                modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 6.dp),
+            )
         }
-        Composer(panel, model)
+    }
+}
+
+/**
+ * 历史会话列表的一行：标题 + 时间/规模 + 行尾删除。
+ *
+ * [confirming] 为 true 时整行进入二次确认态：底色换成危险色浅底，右侧变成「删除 / 取消」。
+ * 删除按钮平时用弱化文字色，悬停才转危险色——一屏几十行全是红字会让人以为每一行都有问题。
+ */
+@Composable
+private fun SessionHistoryRow(
+    title: String,
+    detail: String,
+    active: Boolean,
+    confirming: Boolean,
+    onOpen: () -> Unit,
+    onAskDelete: () -> Unit,
+    onCancelDelete: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(6.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 1.dp)
+            .clip(shape)
+            .background(
+                when {
+                    confirming -> contextDangerColor.copy(alpha = 0.08f)
+                    hovered -> rowHoverColor
+                    else -> Color.Transparent
+                },
+            )
+            .then(if (active) Modifier.border(1.dp, accentColor.copy(alpha = 0.45f), shape) else Modifier)
+            .hoverable(interaction)
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 8.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            BasicText(
+                text = title,
+                style = TextStyle(
+                    fontSize = 12.sp,
+                    color = if (active) accentColor else textPrimary,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (detail.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                BasicText(
+                    text = detail,
+                    style = TextStyle(fontSize = 10.sp, color = textMuted),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (confirming) {
+            BasicText("删除？", style = TextStyle(fontSize = 11.sp, color = contextDangerColor))
+            Spacer(Modifier.width(8.dp))
+            BasicText(
+                text = "删除",
+                style = TextStyle(fontSize = 11.sp, color = contextDangerColor, fontWeight = FontWeight.Medium),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable(onClick = onDelete)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+            BasicText(
+                text = "取消",
+                style = TextStyle(fontSize = 11.sp, color = textMuted),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable(onClick = onCancelDelete)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        } else {
+            BasicText(
+                text = "删除",
+                style = TextStyle(
+                    fontSize = 11.sp,
+                    color = if (hovered) contextDangerColor else textMuted,
+                ),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable(onClick = onAskDelete)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+    }
+}
+
+/** 历史行的第二行：「14:32 · 12 条记录」；两段都为空时整行不渲染。 */
+private fun sessionMetaDetail(meta: SessionMeta): String = listOf(
+    sessionTimeLabel(meta.updatedAt),
+    if (meta.messageCount > 0) "${meta.messageCount} 条记录" else "",
+).filter { it.isNotEmpty() }.joinToString(" · ")
+
+/**
+ * 会话时间标签：今天只给时刻，昨天带「昨天」，同年给月日，跨年补年份。
+ *
+ * 列表按最近更新倒序，扫一眼就能分出「刚才那轮」与「上季度那条」，
+ * 不必每行都铺一遍完整日期。
+ */
+private fun sessionTimeLabel(millis: Long): String {
+    if (millis <= 0L) return ""
+    val zone = ZoneId.systemDefault()
+    val time = Instant.ofEpochMilli(millis).atZone(zone)
+    val today = LocalDate.now(zone)
+    val date = time.toLocalDate()
+    val clock = "%02d:%02d".format(time.hour, time.minute)
+    return when {
+        date == today -> clock
+        date == today.minusDays(1) -> "昨天 $clock"
+        date.year == today.year -> "${date.monthValue}月${date.dayOfMonth}日"
+        else -> "${date.year}年${date.monthValue}月${date.dayOfMonth}日"
     }
 }
 
@@ -2537,8 +3261,8 @@ private fun SessionTabs(model: ChatModel) {
         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 标签多时只让标签区横向滚动：「+」固定在右侧，不会被挤出面板可视区；
-        // fill = false 让标签少时保持左对齐紧跟内容，而不是把「+」推到最右边。
+        // 标签多时只让标签区横向滚动，且保持左对齐紧跟内容（fill = false），
+        // 标签少时不会把整行撑成两端分布。
         Row(
             Modifier
                 .weight(1f, fill = false)
@@ -2619,18 +3343,6 @@ private fun SessionTabs(model: ChatModel) {
                 }
             }
         }
-        Spacer(Modifier.width(4.dp))
-        BasicText(
-            text = "+",
-            style = TextStyle(fontSize = 14.sp, color = textMuted),
-            modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
-                .clickable {
-                    menuIndex = -1
-                    model.newSession()
-                }
-                .padding(horizontal = 6.dp, vertical = 2.dp),
-        )
     }
 }
 
@@ -2652,7 +3364,8 @@ private fun SessionTabMenu(
         PopupItem(text = "重命名…", onClick = onRename)
         PopupItem(text = "重新生成标题", onClick = onRegenerate)
         PopupDivider()
-        PopupItem(text = "关闭标签页", onClick = onClose)
+        // 标题写「关闭」而不是「删除」：这里只收起标签，会话仍在「历史会话」里，删不删由那边决定。
+        PopupItem(text = "关闭会话", onClick = onClose)
     }
 }
 
@@ -2691,6 +3404,16 @@ private fun MessageList(
         // 参数依次是首个可见项下标与偏移；初始直接指向最后一条，打开即贴底。
         LazyListState((units.size - 1).coerceAtLeast(0), 0)
     }
+    // 贴底的目标下标要跟着内容增长：长生命周期的效果不能捕获一轮之前的 units。
+    val lastUnitIndex by rememberUpdatedState(units.lastIndex)
+    /**
+     * 是否已经完成首次贴底。
+     *
+     * 首帧布局完成前不知道视口高度，先画再滚会看到「停在半空 → 跳到底」；
+     * 所以在贴底前先把消息列隐藏（仍然参与布局与测量），贴好再放出来。
+     * 打开会话、重启恢复、从历史里重新打开，看到的都是「一打开就在底部」。
+     */
+    var pinnedToBottom by remember(listState) { mutableStateOf(false) }
     // 尾条是流式回复时，文本长度变化也要跟随滚动，否则新 token 会跑到视口外。
     val tailLength = (session.items.lastOrNull { it is UiItem.Assistant } as? UiItem.Assistant)?.text?.length ?: 0
     // 是否自动跟随到底部：只有用户停留在底部时才跟随。
@@ -2711,10 +3434,27 @@ private fun MessageList(
     // 贴底：先对齐最后一项再向下滚一屏。最后一项可能高于视口，
     // 只做 scrollToItem 会停在它的顶部而不是对话真正的底部（越界距离会被列表夹住）。
     val scrollToBottom: suspend () -> Unit = {
-        if (units.isNotEmpty()) {
-            listState.scrollToItem(units.lastIndex)
+        if (lastUnitIndex >= 0) {
+            listState.scrollToItem(lastUnitIndex)
             listState.scrollBy(SCROLL_TO_BOTTOM_OVERSCROLL)
         }
+    }
+    // 视口高度是第一帧布局之后才有的值：过早调用 scrollBy 会被当时的测量结果夹成 0，
+    // 于是停在「最后一条的顶部」——最后一条越长，看起来越像「没到底」。
+    // 这里把「视口高度变成非零」当作布局就绪的信号，每次变化（含首次）都重新贴底，
+    // 拖大拖小工具窗时也能继续跟着底部。
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.layoutInfo.viewportSize.height }.collect { height ->
+            if (height <= 0) return@collect
+            if (autoFollow) scrollToBottom()
+            pinnedToBottom = true
+        }
+    }
+    // 兜底：进度环、面板切换等极端情况下视口可能长时间量不到高度，
+    // 宁可显示在当前位置，也不能让消息区一直空白。
+    LaunchedEffect(listState) {
+        delay(PIN_TIMEOUT_MILLIS)
+        pinnedToBottom = true
     }
     LaunchedEffect(session.id, model.scrollToBottomTick) {
         autoFollow = true
@@ -2776,53 +3516,150 @@ private fun MessageList(
             }
         }
     }
-    LazyColumn(
-        state = listState,
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = chatContentPadding, vertical = 8.dp),
-        // 内容不足一屏时整体贴底，消除底部空白；超过一屏时退化为普通顶部对齐。
-        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
-    ) {
-        itemsIndexed(units) { index, unit ->
-            // 折叠组之后的条目要接住组内最后一条的上下文，轮次标题与阶段分隔线才不会错位。
-            val previous = units.getOrNull(index - 1)?.lastItem
-            // 消息列统一收敛到 chatContentMaxWidth 并居中：提问气泡、回答正文、工具/变更卡片
-            // 共用一条列宽，宽屏下不会出现「正文居中、气泡贴面板最右」的错位。
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-                Column(Modifier.widthIn(max = chatContentMaxWidth).fillMaxWidth()) {
-                    when (unit) {
-                        is RenderUnit.Single -> ItemContent(
-                            unit.item,
-                            previous,
-                            model.project,
-                            styling,
-                            renderer,
-                            askUser,
-                        )
-                        is RenderUnit.Process -> ProcessGroupBlock(
-                            unit,
-                            previous,
-                            model.project,
-                            styling,
-                            renderer,
-                            askUser,
-                        ) {
-                            val expand = !unit.owner.processExpanded
-                            unit.owner.processExpanded = expand
-                            if (expand) revealAfterExpand(index)
-                        }
-                        is RenderUnit.RoundChanges -> RoundChangeBlock(unit, model.project) { expand ->
-                            unit.owner.roundChangesExpanded = expand
-                            if (expand) revealAfterExpand(index)
-                        }
-                        is RenderUnit.RoundTodos -> RoundTodoBlock(unit) { expand ->
-                            unit.owner.todosExpanded = expand
-                            if (expand) revealAfterExpand(index)
+    // 向上按钮的目标：本对话最新的一条提问。提问永远是独立的 Single 单元，
+    // 直接复用「历史提问跳转」那套滚动 + 短暂高亮，反馈语言与浮层里点选一致。
+    val latestQuestion = display.filterIsInstance<UiItem.User>().lastOrNull()
+    Box(modifier.fillMaxWidth()) {
+        LazyColumn(
+            state = listState,
+            // 贴底完成前不画内容：写 alpha 而不是跳过组合，列表仍需参与测量才知道真实高度。
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                alpha = if (pinnedToBottom) 1f else 0f
+            },
+            contentPadding = PaddingValues(horizontal = chatContentPadding, vertical = 8.dp),
+            // 内容不足一屏时整体贴底，消除底部空白；超过一屏时退化为普通顶部对齐。
+            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
+        ) {
+            itemsIndexed(units) { index, unit ->
+                // 折叠组之后的条目要接住组内最后一条的上下文，轮次标题与阶段分隔线才不会错位。
+                val previous = units.getOrNull(index - 1)?.lastItem
+                // 消息列统一收敛到 chatContentMaxWidth 并居中：提问气泡、回答正文、工具/变更卡片
+                // 共用一条列宽，宽屏下不会出现「正文居中、气泡贴面板最右」的错位。
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                    Column(Modifier.widthIn(max = chatContentMaxWidth).fillMaxWidth()) {
+                        when (unit) {
+                            is RenderUnit.Single -> ItemContent(
+                                unit.item,
+                                previous,
+                                model.project,
+                                styling,
+                                renderer,
+                                askUser,
+                            )
+                            is RenderUnit.Process -> ProcessGroupBlock(
+                                unit,
+                                previous,
+                                model.project,
+                                styling,
+                                renderer,
+                                askUser,
+                            ) {
+                                val expand = !unit.owner.processExpanded
+                                unit.owner.processExpanded = expand
+                                if (expand) revealAfterExpand(index)
+                            }
+                            is RenderUnit.RoundChanges -> RoundChangeBlock(unit, model.project) { expand ->
+                                unit.owner.roundChangesExpanded = expand
+                                if (expand) revealAfterExpand(index)
+                            }
+                            is RenderUnit.RoundTodos -> RoundTodoBlock(unit) { expand ->
+                                unit.owner.todosExpanded = expand
+                                if (expand) revealAfterExpand(index)
+                            }
                         }
                     }
                 }
             }
         }
+        // 悬浮滚动按钮：不占文档流，长回答回看时始终停在原地。
+        // 右边缘与输入卡片里的用量环对齐（两者共用 chatContentPadding 的内缩），
+        // 贴住消息区底边、在输入区上方，不会盖到输入框。
+        ScrollNavButtons(
+            canJumpUp = latestQuestion != null,
+            canJumpDown = listState.canScrollForward,
+            onJumpUp = { latestQuestion?.let(model::jumpToHistoryQuestion) },
+            onJumpDown = {
+                // 回到底部即恢复自动跟随，流式回答会继续跟着跑。
+                autoFollow = true
+                scope.launch { scrollToBottom() }
+            },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = chatContentPadding, bottom = 10.dp),
+        )
+    }
+}
+
+/**
+ * 消息区右下角的悬浮滚动按钮：上下叠放，向上回最近一次提问，向下回最新内容。
+ *
+ * 为何不排进文档流：消息列表要占满可用高度，按钮一旦参与排版，
+ * 要么挤掉最后一条消息的高度，要么随内容一起滚走；浮着才能随时可点。
+ * 底色用输入卡片同款 fieldBackground + 细描边，压在正文上方依旧能看清；
+ * 右边缘与输入区用量环同一条参考线（两者都按 chatContentPadding 内缩）。
+ */
+@Composable
+private fun ScrollNavButtons(
+    canJumpUp: Boolean,
+    canJumpDown: Boolean,
+    onJumpUp: () -> Unit,
+    onJumpDown: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        ScrollNavButton(ComposerIcons.CHEVRON_UP, "回到最近一次提问", canJumpUp, onJumpUp)
+        ScrollNavButton(ComposerIcons.CHEVRON_DOWN, "回到最新内容", canJumpDown, onJumpDown)
+    }
+}
+
+/**
+ * 单个悬浮按钮：24dp 小方块，与工具行图标按钮同一套状态语言。
+ *
+ * 不可用时只降透明度、照旧占位：两个按钮的位置固定，不会因为「到底了」就少一个，
+ * 鼠标不用重新找目标。
+ */
+@Composable
+private fun ScrollNavButton(
+    svg: String,
+    hint: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(6.dp)
+    Box(
+        Modifier
+            .size(24.dp)
+            .shadow(if (hovered && enabled) 3.dp else 0.dp, shape)
+            .clip(shape)
+            .background(
+                when {
+                    !enabled -> fieldBackground.copy(alpha = 0.55f)
+                    hovered -> rowHoverColor
+                    else -> fieldBackground.copy(alpha = 0.92f)
+                },
+            )
+            .border(1.dp, borderColor, shape)
+            .hoverable(interaction)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                onClickLabel = hint,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        SvgGlyph(
+            svg,
+            12.dp,
+            when {
+                !enabled -> textMuted.copy(alpha = 0.35f)
+                hovered -> textPrimary
+                else -> textMuted
+            },
+        )
     }
 }
 
@@ -2954,14 +3791,19 @@ private fun buildRenderUnits(
 
 private fun UiItem.isFinalAnswer(): Boolean = this is UiItem.Assistant && isFinal
 
-/** 摘要文案：只报有内容的类别，例如「思考 + 3 次工具调用」。 */
+/**
+ * 摘要文案：只报有内容的类别，例如「深度思考 + 3 次模型调用 + 5 次工具调用」。
+ *
+ * 「模型调用」按轮次去重，而不是数中间文本：一轮里可能只思考、只请求工具，
+ * 不产出任何中间文本，但每次都是实打实的一次请求。
+ */
 private fun processSummary(items: List<UiItem>): String {
     val hasThinking = items.any { it is UiItem.Thinking }
-    val notes = items.count { it is UiItem.Assistant }
+    val calls = items.asSequence().map { it.round }.filter { it > 0 }.distinct().count()
     val tools = items.count { it is UiItem.Tool }
     val parts = ArrayList<String>(3)
-    if (hasThinking) parts += "思考"
-    if (notes > 0) parts += "过程说明"
+    if (hasThinking) parts += "深度思考"
+    if (calls > 0) parts += "$calls 次模型调用"
     if (tools > 0) parts += "$tools 次工具调用"
     return if (parts.isEmpty()) "过程内容" else parts.joinToString(" + ")
 }
@@ -2970,7 +3812,7 @@ private fun processSummary(items: List<UiItem>): String {
  * 单个消息条目的渲染（提问、最终回复、思考、工具、过程说明共用）。
  *
  * 从 MessageList 里抽出来，是为了让折叠组展开后复用同一套
- * 「轮次标题 + 阶段分隔线 + 阶段小标题」的排版，不出现两套样式。
+ * 「轮次标题 + 阶段分隔线」的排版，不出现两套样式。
  */
 @Composable
 private fun ItemContent(
@@ -3002,31 +3844,13 @@ private fun ItemContent(
                 )
                 Spacer(Modifier.height(4.dp))
             }
-            // 同一轮内阶段之间补细分隔线；跨轮由轮次标题承担边界。
+            // 阶段之间只靠这条分隔线划界，不再补「过程说明 / 工具调用」小标题：
+            // 两类内容的长相（淡色中间文本、带图标的工具卡）本身就能区分。
             if (!showRoundHeader && previous != null && previousRound == round &&
                 previousStage != null && stage != null && previousStage != stage
             ) {
                 StageDivider()
                 Spacer(Modifier.height(6.dp))
-            }
-            // 「深度思考」和回答块本身自带视觉样式，其余阶段补小标题便于识别边界。
-            when {
-                stage == ReplyStage.Process && previousStage != ReplyStage.Process -> {
-                    BasicText(
-                        text = "过程说明",
-                        style = TextStyle(fontSize = 10.sp, color = textMuted),
-                    )
-                    Spacer(Modifier.height(3.dp))
-                }
-
-                stage == ReplyStage.Tool && previousStage != ReplyStage.Tool &&
-                    !(item is UiItem.Tool && item.name == "ask_user") -> {
-                    BasicText(
-                        text = "工具调用",
-                        style = TextStyle(fontSize = 10.sp, color = textMuted),
-                    )
-                    Spacer(Modifier.height(3.dp))
-                }
             }
             when (item) {
                 is UiItem.User -> UserBubble(item, project)
@@ -5261,15 +6085,16 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
     LaunchedEffect(model.inputFocusTick) {
         if (model.inputFocusTick > 0) runCatching { inputFocus.requestFocus() }
     }
-    // @文件名 文件块样式：强调色文字 + 12% 强调色浅底（与 chip / 列表选中态的用量一致）。
-    // 只有从选择器插入过的文件名才会被渲染成块，主题或插入列表变化时重建。
-    val mentionNames = model.mentionNames
+    // 块样式：强调色文字 + 12% 强调色浅底（与 chip / 列表选中态的用量一致）。
+    // 文件引用与图片块共用同一套：两者都是输入框里的一整块，颜色与整块删除必须完全一致。
+    // 只有从选择器插入过的文件名、以及还留在草稿里的图片块才会被渲染成块。
+    val chipNames = model.mentionNames + model.imageChipNames
     // 内联补全尾巴：只交给 visualTransformation 画在原文之后，input 一个字符都不增。
     val ghost = model.ghostSuffix
-    val mentionHighlight = remember(accentColor, mentionNames, ghost) {
+    val mentionHighlight = remember(accentColor, chipNames, ghost) {
         MentionHighlightTransformation(
             style = mentionSpanStyle(),
-            names = mentionNames,
+            names = chipNames,
             ghost = ghost,
             ghostStyle = SpanStyle(color = textMuted.copy(alpha = 0.65f)),
         )
@@ -5324,6 +6149,8 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
                 }
             }
             ComposerToolButton(ComposerIcons.SCISSORS) { model.notify("暂无可用技能") }
+            // 粘贴模式开关：纯文本 / 行号引用，悬停显示当前模式。
+            PasteModeButton(model)
             Spacer(Modifier.weight(1f))
             // 上下文进度环：常驻在输入卡片右上方，悬停展开明细。
             // 放在工具行右侧而不是底部按钮行：那里空间恒定，不会把发送按钮挤出去。
@@ -5338,31 +6165,6 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
                 .background(fieldBackground)
                 .padding(start = 12.dp, end = 10.dp, top = 10.dp, bottom = 6.dp),
         ) {
-            // 待发送的截图：贴在输入区顶部，带角标删除；发送后随本轮消息一起清空。
-            if (model.attachedImages.isNotEmpty()) {
-                Row(
-                    Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    model.attachedImages.forEach { url ->
-                        Box {
-                            AttachedImageThumb(url, 44.dp)
-                            Box(
-                                Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(1.dp)
-                                    .size(14.dp)
-                                    .clip(RoundedCornerShape(7.dp))
-                                    .background(textPrimary.copy(alpha = 0.55f))
-                                    .clickable { model.removeImage(url) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                BasicText("×", style = TextStyle(fontSize = 10.sp, color = fieldBackground))
-                            }
-                        }
-                    }
-                }
-            }
             // 候选的第 2、3 条：首条已经交给占位符与内联补全，其余几条放在这里，
             // 否则为它们付的 token 就白花了。点击直接填入输入框，光标落到末尾。
             // 一旦开始输入就整行收起：用户在写自己的句子时不需要更多建议。
@@ -5406,9 +6208,13 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
                 }
                 BasicTextField(
                     value = model.input,
-                    onValueChange = { model.input = it },
+                    // 删掉图片块后立即回收它的图片数据：看不见的图不该继续占名额、也不该被发出去。
+                    onValueChange = {
+                        model.input = it
+                        model.pruneImageChips()
+                    },
                     textStyle = TextStyle(fontSize = 13.sp, color = textPrimary),
-                    // 文件块在输入框内以强调色标签呈现，与页面里 chip 的强调色用法一致。
+                    // 文件和图片块在输入框内一律以强调色标签呈现，与页面里 chip 的强调色用法一致。
                     visualTransformation = mentionHighlight,
                     cursorBrush = SolidColor(textPrimary),
                     modifier = Modifier
@@ -5428,19 +6234,28 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
                                 if (event.key == Key.Escape && model.dismissSuggestions()) {
                                     return@onPreviewKeyEvent true
                                 }
-                                // 退格/删除命中文件块时整块移除，不逐字拆开。
+                                // 退格/删除命中文件块、图片块时整块移除，不逐字拆开。
                                 val deleted = when (event.key) {
-                                    Key.Backspace -> backspaceMentionBlock(model.input, mentionNames)
-                                    Key.Delete -> deleteMentionBlock(model.input, mentionNames)
+                                    Key.Backspace -> backspaceMentionBlock(model.input, chipNames)
+                                    Key.Delete -> deleteMentionBlock(model.input, chipNames)
                                     else -> null
                                 }
                                 if (deleted != null) {
                                     model.input = deleted
+                                    model.pruneImageChips()
                                     return@onPreviewKeyEvent true
                                 }
-                                // 剪贴板里是截图时接管粘贴：文字粘贴返回 false，仍走输入框默认行为。
+                                // 剪贴板里是截图（或 Finder 里复制的图片文件）时接管粘贴：
+                                // 与文件引用一样插成 `@名字` 块；文字粘贴返回 false，仍走输入框默认行为。
                                 if ((event.isMetaPressed || event.isCtrlPressed) && event.key == Key.V &&
                                     model.pasteImageFromClipboard()
+                                ) {
+                                    return@onPreviewKeyEvent true
+                                }
+                                // 行号模式下粘贴：换成 @文件#L起-止 引用块；
+                                // 定位不到出处时返回 false，仍走输入框默认的纯文本粘贴。
+                                if ((event.isMetaPressed || event.isCtrlPressed) && event.key == Key.V &&
+                                    model.pasteAsReference && model.pasteReferenceFromClipboard()
                                 ) {
                                     return@onPreviewKeyEvent true
                                 }
@@ -5497,7 +6312,7 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
                     }
                 }
                 Spacer(Modifier.width(6.dp))
-                val active = model.inputText.isNotBlank() || model.attachedImages.isNotEmpty() || model.sending
+                val active = model.inputText.isNotBlank() || model.hasImages || model.sending
                 ComposerSquareButton(
                     svg = if (model.sending) ComposerIcons.STOP else ComposerIcons.SEND,
                     tint = if (active) Color.White else textPrimary,
@@ -5705,9 +6520,16 @@ private fun formatTokens(tokens: Int): String = when {
 
 /** 顶部工具行的一个图标按钮。 */
 @Composable
-private fun ComposerToolButton(svg: String, selected: Boolean = false, onClick: () -> Unit) {
+private fun ComposerToolButton(
+    svg: String,
+    selected: Boolean = false,
+    onHoverChange: ((Boolean) -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    // 需要悬停卡片时把状态交出去：按钮自身只负责画背景。
+    LaunchedEffect(hovered) { onHoverChange?.invoke(hovered) }
     val shape = RoundedCornerShape(6.dp)
     // 悬停用 chip 底色、选中用强调色浅底 + 描边，和模式 chip / 列表项保持同一套状态语言。
     Box(
@@ -5726,6 +6548,89 @@ private fun ComposerToolButton(svg: String, selected: Boolean = false, onClick: 
             .padding(horizontal = 5.dp, vertical = 4.dp),
     ) {
         SvgGlyph(svg, 16.dp, if (selected) accentColor else textPrimary)
+    }
+}
+
+/** 剪贴板内容在编辑器里的出处：文件绝对路径 + 起止行（1-based，含两端）。 */
+private data class ClipboardSource(val path: String, val startLine: Int, val endLine: Int)
+
+/**
+ * 粘贴模式开关：纯文本 ⇄ 行号引用。
+ *
+ * 纯文本把剪贴板原样贴进来；行号引用把复制到的代码换成 `@文件#L起-止` 块，
+ * 正文里只留一条引用，模型按行号自己去读原文。
+ *
+ * 按钮本身只有一个图标，模式文字放在悬停卡片里：工具行宽度紧张，
+ * 常驻文字会把后面按钮挤走；强调色选中态只告诉人「开着」，具体含义靠悬停查看。
+ */
+@Composable
+private fun PasteModeButton(model: ChatModel) {
+    var buttonHovered by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(false) }
+    val cardInteraction = remember { MutableInteractionSource() }
+    val cardHovered by cardInteraction.collectIsHoveredAsState()
+    val density = LocalDensity.current
+    val gapPx = with(density) { 6.dp.roundToPx() }
+    val positionProvider = remember(gapPx) { HoverCardPositionProvider(gapPx) }
+
+    // 鼠标从按钮移到卡片上时会瞬间失去 hover；留一小段宽限期，卡片不会闪断。
+    LaunchedEffect(buttonHovered, cardHovered) {
+        if (buttonHovered || cardHovered) {
+            expanded = true
+        } else {
+            delay(140)
+            expanded = false
+        }
+    }
+
+    Box {
+        ComposerToolButton(
+            svg = ComposerIcons.LINE_REFERENCE,
+            selected = model.pasteAsReference,
+            onHoverChange = { buttonHovered = it },
+        ) {
+            model.pasteAsReference = !model.pasteAsReference
+        }
+        if (expanded) {
+            SelectionIsolatedPopup(
+                popupPositionProvider = positionProvider,
+                onDismissRequest = {
+                    buttonHovered = false
+                    expanded = false
+                },
+            ) {
+                val shape = RoundedCornerShape(10.dp)
+                Column(
+                    Modifier
+                        .widthIn(min = 190.dp, max = 240.dp)
+                        .shadow(8.dp, shape)
+                        .clip(shape)
+                        .background(fieldBackground)
+                        .border(1.dp, borderColor, shape)
+                        .hoverable(cardInteraction)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    BasicText(
+                        text = "粘贴模式",
+                        style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, color = textMuted),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    BasicText(
+                        text = if (model.pasteAsReference) "行号引用" else "纯文本",
+                        style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    BasicText(
+                        text = if (model.pasteAsReference) {
+                            "粘贴时把复制的代码换成 @文件#L起-止 引用块"
+                        } else {
+                            "粘贴时原样贴入剪贴板里的文字"
+                        },
+                        style = TextStyle(fontSize = 11.sp, lineHeight = 16.sp, color = textMuted),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -5807,6 +6712,14 @@ private const val QUESTION_HIGHLIGHT_MILLIS = 1500L
 /** 贴底时额外下滚的距离：越界会被 LazyList 夹住，用于让高于视口的最后一项真正露到底部。 */
 private const val SCROLL_TO_BOTTOM_OVERSCROLL = 100_000f
 
+/**
+ * 首次贴底的兜底等待时长。
+ *
+ * 正常情况下视口高度在第一帧布局后就变成非零，贴底随即完成；只有面板还没真正显示
+ * （例如工具窗仍收起）时才走这条超时：宁可先露出当前位置，也不能让消息区一直空白。
+ */
+private const val PIN_TIMEOUT_MILLIS = 400L
+
 /** 标题生成用的低温度：同一个问题每次都收敛到相近的概括，而不是随机发挥。 */
 private const val TITLE_TEMPERATURE = 0.2
 
@@ -5885,6 +6798,9 @@ private const val SUGGEST_TIMEOUT_SECONDS = 30L
 
 /** 预测请求的日志：前缀逐条对比与 usage 只在这里可见，排查缓存先看它。 */
 private val PREDICT_LOG = Logger.getInstance("Praxis.PredictInput")
+
+/** 主请求的日志：每轮一行，记图片张数与体积，用于排查「模型看不到图」。 */
+private val REQUEST_LOG = Logger.getInstance("Praxis.Request")
 
 private const val SUGGEST_SYSTEM_PROMPT = """你是输入补全器。读上面的对话，写出提问者接下来最可能输入的三句话。
 规则：
@@ -6875,7 +7791,12 @@ internal object ComposerIcons {
 
     const val SCISSORS = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><circle cx="6" cy="6" r="2.6"/><circle cx="6" cy="18" r="2.6"/><path d="M20 4 8.3 15.7"/><path d="m14.6 14.6 5.4 5.4"/><path d="M8.3 8.3 12 12"/></svg>"""
 
+    /** 行号引用：左侧行号列 + 右侧文本行。 */
+    const val LINE_REFERENCE = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M9.8 6.5h9.7"/><path d="M9.8 12h9.7"/><path d="M9.8 17.5h9.7"/><path d="M4.6 6.5h1.9"/><path d="M4.6 12h1.9"/><path d="M4.6 17.5h1.9"/></svg>"""
+
     const val CHEVRON_DOWN = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="m6 9.5 6 6 6-6"/></svg>"""
+
+    const val CHEVRON_UP = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="m6 14.5 6-6 6 6"/></svg>"""
 
     const val CHEVRON_RIGHT = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="m9.5 6 6 6-6 6"/></svg>"""
 
@@ -7097,6 +8018,7 @@ private object ToolPresentation {
         "run_command" -> "运行"
         "start_process" -> "启动"
         "read_log" -> "日志"
+        "send_input" -> "输入"
         "stop_process" -> "停止"
         "write_file" -> "写入"
         "delete_path" -> "删除"
@@ -7104,6 +8026,7 @@ private object ToolPresentation {
         "apply_edit" -> "编辑"
         "apply_patch" -> "编辑"
         "read_file" -> "读取"
+        "read_image" -> "图片"
         "list_directory" -> "目录"
         "web_search" -> "搜索"
         "search_code" -> "搜索"
@@ -7111,14 +8034,20 @@ private object ToolPresentation {
         "find_symbol" -> "符号"
         "file_outline" -> "结构"
         "find_references" -> "引用"
+        "call_hierarchy" -> "调用链"
         "read_diagnostics" -> "诊断"
         "run_tests" -> "测试"
+        "list_tests" -> "测试清单"
+        "run_configuration" -> "运行配置"
+        "list_run_configurations" -> "运行配置"
         "git_info" -> "Git"
         "fetch_url" -> "抓取"
         "rename_symbol" -> "重命名"
         "library_api" -> "库 API"
+        "project_dependencies" -> "依赖"
         "ask_user" -> "提问"
         "todo_write" -> "计划"
+        "memory_write" -> "记忆"
         else -> name
     }
 
@@ -7126,10 +8055,12 @@ private object ToolPresentation {
     fun svg(name: String): String = when (name) {
         "start_process" -> ToolIcons.START_PROCESS
         "read_log" -> ToolIcons.PROCESS_LOG
+        "send_input" -> ToolIcons.SEND_INPUT
         "stop_process" -> ToolIcons.STOP_PROCESS
         "web_search" -> ToolIcons.WEB_SEARCH
         "search_code" -> ToolIcons.SEARCH_CODE
         "read_file" -> ToolIcons.READ_FILE
+        "read_image" -> ToolIcons.IMAGE
         "write_file" -> ToolIcons.WRITE_FILE
         "apply_edit" -> ToolIcons.APPLY_EDIT
         "apply_patch" -> ToolIcons.APPLY_PATCH
@@ -7139,14 +8070,20 @@ private object ToolPresentation {
         "run_command" -> ToolIcons.RUN_COMMAND
         "file_outline" -> ToolIcons.FILE_OUTLINE
         "find_references" -> ToolIcons.FIND_REFERENCES
+        "call_hierarchy" -> ToolIcons.CALL_HIERARCHY
         "read_diagnostics" -> ToolIcons.READ_DIAGNOSTICS
         "run_tests" -> ToolIcons.RUN_TESTS
+        "list_tests" -> ToolIcons.LIST_TESTS
+        "run_configuration" -> ToolIcons.RUN_CONFIGURATION
+        "list_run_configurations" -> ToolIcons.RUN_CONFIGURATION
         "git_info" -> ToolIcons.GIT
         "fetch_url" -> ToolIcons.FETCH_URL
         "rename_symbol" -> ToolIcons.RENAME
         "library_api" -> ToolIcons.LIBRARY
+        "project_dependencies" -> ToolIcons.DEPENDENCIES
         "ask_user" -> ToolIcons.ASK_USER
         "todo_write" -> ToolIcons.TODO
+        "memory_write" -> ToolIcons.MEMORY
         else -> ""
     }
 
@@ -7164,7 +8101,13 @@ private object ToolPresentation {
         return when (name) {
             "read_file" -> {
                 val file = path.substringAfterLast('/').substringAfterLast('\\')
-                if (file.isBlank()) "" else "$file " + if (range.isBlank()) "L1-End" else "L$range"
+                // 带 pattern 是「搜串」而不是「读行段」：卡片上要能看出问的是哪个关键字。
+                val pattern = str("pattern")
+                when {
+                    file.isBlank() -> ""
+                    pattern.isNotBlank() -> "$file · \"${pattern.take(40)}\""
+                    else -> "$file " + if (range.isBlank()) "L1-End" else "L$range"
+                }
             }
             "list_directory" -> path.trimEnd('/', '\\').substringAfterLast('/').ifBlank { path }
             "run_command" -> str("command").replace('\n', ' ')
@@ -7184,6 +8127,16 @@ private object ToolPresentation {
                 str("jar").substringAfterLast('/'),
                 str("class").ifBlank { str("filter") },
             ).filter { it.isNotBlank() }.joinToString(" · ").take(70)
+            // 依赖清单：默认是全部模块，带过滤词/模块名时直接把限定条件写出来。
+            "project_dependencies" -> listOf(
+                str("module"),
+                str("filter"),
+            ).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "全部模块" }
+            "call_hierarchy" -> str("symbol") + str("depth").let { if (it.isBlank()) "" else " · $it 层" }
+            "run_configuration" -> str("name")
+            "memory_write" -> str("title").take(24)
+            "read_image" -> path.substringAfterLast('/').substringAfterLast('\\')
+            "send_input" -> str("id") + " ← " + str("text").replace('\n', ' ').ifBlank { "回车" }
             "ask_user" -> str("question")
             // 计划：直接报进度，比把整份清单塞进一行更有用。
             "todo_write" -> {

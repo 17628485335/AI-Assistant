@@ -95,6 +95,15 @@ object TurnContextBuilder {
     private const val CLOSE = "</turn_context>"
     private const val MAX_DIRTY_FILES = 8
 
+    /**
+     * 「找不到符号」类报错的识别词：中文/英文两套诊断文案都要能命中。
+     *
+     * 这类报错只有两种根因：代码本身写错，或项目模型没同步（依赖没进 classpath）。
+     */
+    private val UNRESOLVED_MARKERS = listOf(
+        "cannot resolve", "unresolved reference", "找不到符号", "无法解析",
+    )
+
     /** 扫描子模块构建文件时跳过的构建产物/缓存目录。 */
     private val BUILD_SCAN_SKIP = setOf("build", "out", "target", "node_modules", "gradle")
 
@@ -131,6 +140,8 @@ object TurnContextBuilder {
             // Open Tabs 已移除：标签页列表对定位问题的帮助有限，还会挤占上下文预算。
             // appendList(sb, "Open Tabs", editor.openTabs)
             appendList(sb, "Diagnostics in Active File", editor.diagnostics)
+            // 诊断类型直接决定首步该用哪个工具：这一步不写，模型就会去读生成物拼证据。
+            appendField(sb, "First Step Strategy", unresolvedStrategy(editor.diagnostics))
             // 多段选区时每段补上文件路径：此时 Active File 未必是选中代码所在的文件。
             val multiple = editor.selections.size > 1
             editor.selections.take(options.maxSelections).forEach { selection ->
@@ -212,6 +223,21 @@ object TurnContextBuilder {
     private fun appendField(sb: StringBuilder, label: String, value: String?) {
         if (value.isNullOrBlank()) return
         sb.append("\n- ").append(label).append(": ").append(value)
+    }
+
+    /**
+     * 「找不到符号」类报错的首步策略。
+     *
+     * 实测这类问题里模型会先读 .iml、`ls ~/.m2`、grep jar 路径反复拼证据（同一件事验了七遍，
+     * 十几轮里只有前两轮在推进）。而 `project_dependencies` 一次调用就能分开两种根因，
+     * 所以把判断顺序写进现场快照，第一步就不用猜。
+     */
+    private fun unresolvedStrategy(diagnostics: List<String>): String? {
+        val hit = diagnostics.any { line -> UNRESOLVED_MARKERS.any { line.contains(it, true) } }
+        if (!hit) return null
+        return "当前文件有「无法解析符号」类报错。先调 project_dependencies 查这个包/库是否在模块 classpath 里：" +
+            "在 → 是代码问题，直接看引用处怎么改；不在 → 是项目模型没同步，" +
+            "请用户在 Maven/Gradle 面板点 Reload；不要读 .iml、也不要去 ~/.m2 找 jar 拼证据。"
     }
 
     private fun appendList(sb: StringBuilder, label: String, values: List<String>) {

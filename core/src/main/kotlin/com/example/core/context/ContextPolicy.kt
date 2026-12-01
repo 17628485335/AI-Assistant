@@ -13,13 +13,18 @@ object ContextPolicy {
 
     data class Budget(
         val maxTokens: Int,
-        val reserveForAnswer: Int = 1024,
         /** 仅在 tiktoken 词表不可用时的降级比例；正常路径不读它。 */
         val charsPerToken: Int = 4,
         /** 用于选择 tiktoken 编码；为空时按 cl100k_base 估算。 */
         val model: String = "",
     ) {
-        /** 输入侧的 token 预算：总预算扣除给回复预留的部分。 */
-        val tokenLimit: Int get() = (maxTokens - reserveForAnswer).coerceAtLeast(0)
+        /**
+         * 输入侧的 token 预算。
+         *
+         * 曾经在这里扣掉「给回复预留的 1024 token」：那个设置项已从界面移除，
+         * 主请求也不传 `max_tokens`，再留一份预留只会让进度环与真实窗口对不上，
+         * 所以预算直接等于窗口；真正防超长的是实测用量越过 90% 即摘要那条路径。
+         */
+        val tokenLimit: Int get() = maxTokens.coerceAtLeast(0)
     }
 }

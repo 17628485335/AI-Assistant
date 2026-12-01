@@ -16,6 +16,14 @@ data class StoredMessage(
     var content: String? = null,
     var toolCalls: List<StoredToolCall> = emptyList(),
     var toolCallId: String? = null,
+    /**
+     * 本条提问附带的图片文件名（存于 `images/<sessionId>/` 下），空表示纯文本消息。
+     *
+     * 只存文件名、不存 data URL：一张截图的 base64 就有上百 KB，写进 jsonl 会让会话文件
+     * 成倍变大，而启动时要把全部会话文件整体解析一遍。字节由会话存储单独管理，
+     * 读取时再用 [ChatSessionStore.loadImages] 换回 data URL。
+     */
+    var images: List<String> = emptyList(),
     var createdAt: Long = 0L,
     var kind: String = KIND_MESSAGE,
     var ok: Boolean? = null,
@@ -150,12 +158,22 @@ fun StoredMessage.dedupeKey(): String? = when {
 }
 
 
-fun Message.toStored(createdAt: Long = System.currentTimeMillis()): StoredMessage = StoredMessage(
+/**
+ * 消息 → 落盘记录。
+ *
+ * @param imageNames 用户消息附带的图片文件名（由 [ChatSessionStore.saveImages] 先写字节再换来），
+ *   图片本体不进 jsonl，见 [StoredMessage.images]。
+ */
+fun Message.toStored(
+    createdAt: Long = System.currentTimeMillis(),
+    imageNames: List<String> = emptyList(),
+): StoredMessage = StoredMessage(
     id = UUID.randomUUID().toString(),
     role = role,
     content = content,
     toolCalls = toolCalls.map { StoredToolCall(it.id, it.name, it.arguments) },
     toolCallId = toolCallId,
+    images = imageNames,
     createdAt = createdAt,
     kind = StoredMessage.KIND_MESSAGE,
 )

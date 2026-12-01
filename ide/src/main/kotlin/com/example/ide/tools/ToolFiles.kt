@@ -50,4 +50,40 @@ object ToolFiles {
         val ext = name.substringAfterLast('.', "").lowercase()
         return ext !in BINARY_EXTENSIONS
     }
+
+    /**
+     * 目标是不是「IDE 或构建工具生成的文件」。命中时返回一句告警，否则返回 null。
+     *
+     * 为什么要告警：实测一次「Cannot resolve symbol」的修法是往 `demo-api.iml` 里插 jar 路径。
+     * 那样确实能让红波浪线消失，但 `.iml` 是 Maven 导入的产物，下一次 Reload 就被整份覆盖，
+     * 问题原样复发；真正该动的是项目模型同步。工具不拦（改与不改由模型定），
+     * 但必须把「这样改会在什么时候失效、正确做法是什么」写进结果，否则它下次还会这么干。
+     */
+    fun generatedNote(root: Path, target: Path): String? {
+        val name = target.fileName?.toString().orEmpty()
+        val relative = runCatching { root.relativize(target).toString() }.getOrNull() ?: name
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext == "iml") {
+            return "[$relative 是 IntelliJ 模块文件（$name）：内容由 Maven/Gradle 导入生成，" +
+                "下次 Reload 会被整份覆盖。要永久生效请同步项目模型（或用 project_dependencies " +
+                "先确认依赖是否已在 classpath 上）。]"
+        }
+        // 用路径段而不是切字符串：子模块的 `sub/.idea` 同样算配置目录。
+        val segments = runCatching {
+            root.relativize(target).map { it.toString().lowercase() }
+        }.getOrDefault(emptyList())
+        if (".idea" in segments) {
+            return "[$relative 属于 .idea 配置目录（IDE 生成，改完可能被覆盖或引发工作区冲突）；" +
+                "属于项目设置时请提醒用户手动改。]"
+        }
+        val dir = segments.firstOrNull { it in BUILD_OUTPUT_DIRS }
+        if (dir != null) {
+            return "[$relative 在构建产物目录 $dir/ 下：重新构建即被覆盖，改动不会保留。" +
+                "要改的是 src 下的源文件。]"
+        }
+        return null
+    }
+
+    /** 构建/依赖目录：写进去的改动活不过一次构建。 */
+    private val BUILD_OUTPUT_DIRS = setOf("build", "target", "out", "dist", ".gradle", "node_modules")
 }

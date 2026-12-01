@@ -123,7 +123,6 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
         var activeModelName: String = ""
         var temperature: Double = 0.7
         var contextLength: Int = 256000
-        var reserveForAnswer: Int = 1024
         var charsPerToken: Int = 4
         var tavilyApiKey: String = ""
 

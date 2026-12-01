@@ -75,10 +75,13 @@ class ApplyEditTool(private val project: Project) {
 
         val line = lineOf(text, hits.first())
         val relative = ToolPaths.relative(ToolPaths.root(project), target)
+        // 改在 .iml / .idea / build 目录里的内容会被重新导入或重新构建覆盖：
+        // 不提醒的话，模型会把「波浪线消失了」当成问题已修好（实测正是如此）。
+        val generated = ToolFiles.generatedNote(ToolPaths.root(project), target)?.let { "\n$it" }.orEmpty()
         return if (replaceAll) {
-            "已更新 $relative：替换 ${hits.size} 处（首个在第 $line 行）" + position(relative, line)
+            "已更新 $relative：替换 ${hits.size} 处（首个在第 $line 行）" + position(relative, line) + generated
         } else {
-            "已更新 $relative（第 $line 行）" + position(relative, line)
+            "已更新 $relative（第 $line 行）" + position(relative, line) + generated
         }
     }
 }
@@ -133,7 +136,8 @@ class EditLinesTool(private val project: Project) {
         val replaced = end - start + 1
         val inserted = if (body.isEmpty()) 0 else body.count { it == '\n' }
         val relative = ToolPaths.relative(ToolPaths.root(project), target)
-        return "已更新 $relative：第 $start-$end 行（$replaced 行）→ $inserted 行" + position(relative, start)
+        val generated = ToolFiles.generatedNote(ToolPaths.root(project), target)?.let { "\n$it" }.orEmpty()
+        return "已更新 $relative：第 $start-$end 行（$replaced 行）→ $inserted 行" + position(relative, start) + generated
     }
 }
 

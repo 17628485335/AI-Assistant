@@ -55,7 +55,15 @@ class ListDirectoryTool(private val project: Project) {
         if (lines.isEmpty()) return "(空目录)"
         val shown = lines.take(MAX_ENTRIES)
         val more = if (lines.size > MAX_ENTRIES) "\n... [只显示前 $MAX_ENTRIES 项，用 glob / max_depth 缩小范围]" else ""
-        return ToolText.truncate(shown.joinToString("\n") + more, ToolText.LIST_MAX_CHARS)
+        // 递归列表超过一页时，其中绝大多数是无关子树（实测列 tools/ 深度 3 吐出 4KB Maven 安装目录）。
+        // 提示一句「找具体文件用 glob」，比让它逐条读完再猜更省上下文。
+        val deep = if (maxDepth > 1 && shown.size >= DEEP_LIST_HINT_AT) {
+            val dirs = shown.count { it.endsWith("/") }
+            "\n[递归列出 ${shown.size} 项（目录 $dirs 个）；找具体文件请用 glob_files（如 **/*.java），比逐层列目录更短]"
+        } else {
+            ""
+        }
+        return ToolText.truncate(shown.joinToString("\n") + more + deep, ToolText.LIST_MAX_CHARS)
     }
 
     private companion object {
@@ -67,5 +75,8 @@ class ListDirectoryTool(private val project: Project) {
 
         /** 深度上限：再深基本是在遍历构建产物。 */
         const val MAX_DEPTH = 20
+
+        /** 递归结果超过该条目数时，额外提示改用 glob：一页清单对定位帮助很有限。 */
+        const val DEEP_LIST_HINT_AT = 40
     }
 }

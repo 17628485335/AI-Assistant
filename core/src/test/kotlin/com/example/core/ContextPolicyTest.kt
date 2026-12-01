@@ -7,13 +7,12 @@ import org.junit.jupiter.api.Test
 class ContextPolicyTest {
 
     @Test
-    fun `input budget subtracts the reserved answer tokens`() {
-        val budget = ContextPolicy.Budget(maxTokens = 4096, reserveForAnswer = 1024)
-        assertEquals(3072, budget.tokenLimit)
+    fun `input budget equals the whole window`() {
+        assertEquals(4096, ContextPolicy.Budget(maxTokens = 4096).tokenLimit)
     }
 
     @Test
     fun `token limit never goes negative`() {
-        assertEquals(0, ContextPolicy.Budget(maxTokens = 100, reserveForAnswer = 4096).tokenLimit)
+        assertEquals(0, ContextPolicy.Budget(maxTokens = -1).tokenLimit)
     }
 }

@@ -63,6 +63,18 @@ interface ChatSessionStore : AutoCloseable {
     fun getActiveSessionId(): String?
     fun setActiveSessionId(sessionId: String?)
 
+    /**
+     * 标签栏上处于打开状态的会话 id（顺序即标签顺序）；null 表示从未记录过。
+     *
+     * 关闭标签只是「收起」，会话还在历史里，重启后要恢复哪些标签就靠这份清单。
+     * null 与空列表的区别必须保留：老数据没有这份清单，只能按「全部打开」处理；
+     * 空列表表示用户确实一个都不留（实际上至少会留一个空会话，不会真的读到空）。
+     */
+    fun readOpenSessionIds(): List<String>?
+
+    /** 覆写打开清单：每次增删标签整份覆盖，内容只有几十个 id。 */
+    fun writeOpenSessionIds(ids: List<String>)
+
     fun loadMessages(sessionId: String): List<StoredMessage>
     fun createSession(title: String): SessionMeta
 
@@ -76,6 +88,22 @@ interface ChatSessionStore : AutoCloseable {
     fun replaceMessages(sessionId: String, messages: List<StoredMessage>)
     fun clearMessages(sessionId: String)
     fun deleteSession(sessionId: String)
+
+    /**
+     * 把本轮图片写进会话的图片目录，返回落盘文件名（与 [dataUrls] 一一对应）。
+     *
+     * 图片不写进 jsonl：一张截图的 base64 就有上百 KB，会话文件会被撑大几倍，
+     * 而启动时要把全部会话文件整体解析。文件名取内容指纹，同一张图不会存两份。
+     * 写不进去时对应位置为空串，读回时跳过。
+     */
+    fun saveImages(sessionId: String, dataUrls: List<String>): List<String>
+
+    /**
+     * 按 [names] 读回 data URL；文件缺失或认不出的后缀直接跳过。
+     *
+     * 返回列表可能比入参短：宁可在气泡上少一张图，也不能因为一张坏图把整段历史读不出来。
+     */
+    fun loadImages(sessionId: String, names: List<String>): List<String>
 
     /** 读取会话摘要；文件缺失或从未摘要时返回 null。 */
     fun readSummary(sessionId: String): SessionSummary?

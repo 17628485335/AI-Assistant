@@ -93,7 +93,7 @@ class ReActAgentStreamTest {
         val agent = ReActAgent(
             client,
             ToolRegistry(),
-            ContextPolicy.Budget(maxTokens = 400, reserveForAnswer = 0),
+            ContextPolicy.Budget(maxTokens = 400),
         )
         // 历史早已超出 400 token：现在不做裁剪，预算只用于判断是否要摘图片。
         agent.runStream(
@@ -135,7 +135,7 @@ class ReActAgentStreamTest {
         val agent = ReActAgent(
             client,
             ToolRegistry(),
-            ContextPolicy.Budget(maxTokens = 1_000, reserveForAnswer = 0),
+            ContextPolicy.Budget(maxTokens = 1_000),
         )
 
         val events = agent.runStream(
@@ -183,7 +183,7 @@ class ReActAgentStreamTest {
         val agent = ReActAgent(
             client,
             ToolRegistry(),
-            ContextPolicy.Budget(maxTokens = 1_000, reserveForAnswer = 0),
+            ContextPolicy.Budget(maxTokens = 1_000),
         )
 
         val events = agent.runStream(

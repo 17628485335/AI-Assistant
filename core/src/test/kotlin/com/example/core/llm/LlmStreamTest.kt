@@ -31,6 +31,39 @@ class LlmStreamTest {
     }
 
     @Test
+    fun `user message with images is sent as multimodal parts`() = runBlocking {
+        // 回归闸门：有图必须走 parts 数组（text + image_url），纯字符串 content 会被网关忽略图片。
+        val sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+        val bodies = mutableListOf<String>()
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        server.createContext("/v1/chat/completions") { exchange ->
+            bodies += exchange.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.use { it.write(sse.toByteArray(StandardCharsets.UTF_8)) }
+        }
+        server.start()
+
+        try {
+            val client = OpenAiLlmClient(
+                LlmConfig("http://localhost:${server.address.port}/v1", "test-key", "test-model"),
+            )
+            val image = "data:image/png;base64,AAAA"
+            client.chatStream(listOf(Message.user("看这张图", listOf(image)))).toList()
+
+            val content = JsonParser.parseString(bodies.single())
+                .asJsonObject.getAsJsonArray("messages")[0]
+                .asJsonObject.getAsJsonArray("content")
+            assertEquals("text", content[0].asJsonObject.get("type").asString)
+            assertEquals("看这张图", content[0].asJsonObject.get("text").asString)
+            assertEquals("image_url", content[1].asJsonObject.get("type").asString)
+            assertEquals(image, content[1].asJsonObject.getAsJsonObject("image_url").get("url").asString)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun `chatStream emits SSE tokens and final response with tool calls`() = runBlocking {
         val sse = listOf(
             """data: {"choices":[{"delta":{"content":"你"},"finish_reason":null}]}""",

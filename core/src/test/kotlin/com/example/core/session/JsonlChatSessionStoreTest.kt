@@ -1,7 +1,9 @@
 package com.example.core.session
 
+import com.example.core.message.HumanMessage
 import com.example.core.message.Role
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -11,6 +13,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 class JsonlChatSessionStoreTest {
+
+    /** 1×1 透明 PNG：只验证字节往返，不需要能看的图。 */
+    private val IMAGE_DATA_URL =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
     @Test
     fun `persists sessions and messages across reopen`(@TempDir dir: Path) {
@@ -467,5 +473,97 @@ class JsonlChatSessionStoreTest {
         assertEquals(1L, Files.list(dir.resolve("usage")).use { it.count() })
         reopened.deleteSession(meta.id)
         assertEquals(0L, Files.list(dir.resolve("usage")).use { it.count() })
+    }
+
+    @Test
+    fun `open session ids survive a restart and drop deleted sessions`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        // 旧索引里没有这份清单：null 与空列表含义不同，界面靠 null 走「全部打开」的老口径。
+        assertNull(store.readOpenSessionIds())
+
+        val first = store.createSession("Chat 1")
+        val second = store.createSession("Chat 2")
+        store.writeOpenSessionIds(listOf(second.id, first.id))
+        store.close()
+
+        val reopened = JsonlChatSessionStore(dir)
+        // 读取顺序即标签顺序：不能被索引里会话的建库顺序改写。
+        assertEquals(listOf(second.id, first.id), reopened.readOpenSessionIds())
+
+        // 删除会话时清单里也要移除，否则重启会去恢复一个不存在的标签。
+        reopened.deleteSession(second.id)
+        assertEquals(listOf(first.id), reopened.readOpenSessionIds())
+    }
+
+    @Test
+    fun `open session ids drop unknown entries`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        // 索引被手改或会话被外部删掉时，残留的 id 不能带进标签栏。
+        store.writeOpenSessionIds(listOf(meta.id, "missing"))
+        assertEquals(listOf(meta.id), store.readOpenSessionIds())
+    }
+
+    @Test
+    fun `paste images are stored as files and survive a restart`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        val names = store.saveImages(meta.id, listOf(IMAGE_DATA_URL))
+        store.appendMessages(
+            meta.id,
+            listOf(StoredMessage(role = Role.USER, content = "这是什么问题？", images = names)),
+        )
+        store.close()
+
+        // 图片字节不进 jsonl：文件里只有文件名，否则启动时整体解析会话文件会被 base64 拖慢。
+        val line = Files.readAllLines(dir.resolve("sessions").resolve("${meta.id}.jsonl"), UTF_8)[1]
+        assertTrue(line.contains(names.single()))
+        assertFalse(line.contains("base64"))
+        assertTrue(Files.exists(dir.resolve("images").resolve(meta.id).resolve(names.single())))
+
+        val reopened = JsonlChatSessionStore(dir)
+        val record = reopened.loadMessages(meta.id).single()
+        assertEquals(names, record.images)
+        // 读回来的 data URL 要能直接拼回请求：多模态消息靠它带图。
+        assertEquals(listOf(IMAGE_DATA_URL), reopened.loadImages(meta.id, record.images))
+        val message = record.toMessage(reopened.loadImages(meta.id, record.images))
+        assertEquals(listOf(IMAGE_DATA_URL), (message as HumanMessage).images)
+    }
+
+    @Test
+    fun `same image is stored once`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        val first = store.saveImages(meta.id, listOf(IMAGE_DATA_URL, IMAGE_DATA_URL))
+        // 文件名就是内容指纹：同一张图重贴不占第二份空间，也不产生两个文件。
+        assertEquals(first[0], first[1])
+        val files = dir.resolve("images").resolve(meta.id).toFile().listFiles().orEmpty()
+        assertEquals(1, files.size)
+    }
+
+    @Test
+    fun `missing image files are skipped`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        val names = store.saveImages(meta.id, listOf(IMAGE_DATA_URL))
+        Files.delete(dir.resolve("images").resolve(meta.id).resolve(names.single()))
+
+        // 一张坏图不能把整段历史读不出来：跳过它，其余照旧。
+        assertTrue(store.loadImages(meta.id, names + "gone.png" + "../escape.png").isEmpty())
+    }
+
+    @Test
+    fun `clearing and deleting sessions removes image files`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val first = store.createSession("Chat 1")
+        val second = store.createSession("Chat 2")
+        store.saveImages(first.id, listOf(IMAGE_DATA_URL))
+        store.saveImages(second.id, listOf(IMAGE_DATA_URL))
+
+        store.clearMessages(first.id)
+        assertFalse(Files.exists(dir.resolve("images").resolve(first.id)))
+
+        store.deleteSession(second.id)
+        assertFalse(Files.exists(dir.resolve("images").resolve(second.id)))
     }
 }

@@ -103,7 +103,10 @@ object ToolPaths {
         }
 
         require(target.startsWith(root) || target.startsWith(spillDirectory)) {
-            "路径超出项目范围: $target"
+            // 只说「超出范围」模型只能反复碰壁：run_command 能把东西写到任何地方（-DoutputFile=/tmp/x），
+            // 而读又被拦下来，下一步它只能再猜。这里直接给出能走通的那条路。
+            "路径超出项目范围: $target。只能访问项目内文件，或工具输出目录 $spillDirectory；" +
+                "项目外的内容请用 run_command 读取（例如 cat $target）。"
         }
         return target
     }

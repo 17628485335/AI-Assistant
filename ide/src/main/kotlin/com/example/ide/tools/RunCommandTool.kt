@@ -7,6 +7,7 @@ import com.example.core.tool.ToolParam
 import com.example.core.tool.ToolParamType
 import com.example.core.tool.ToolParams
 import com.intellij.openapi.project.Project
+import java.nio.file.Path
 
 @ToolMeta(
     name = "run_command",
@@ -17,7 +18,8 @@ import com.intellij.openapi.project.Project
         "用于构建、测试、lint 等；mvn / gradle / npm 不在 PATH 时{为自动定位 wrapper 或 tools/**/bin}；" +
             "常驻服务请用 start_process 配合 read_log。" +
         "构建/测试类命令只返回结论摘要（省略编译与启动过程）；" +
-        "输出过大时只保留开头与结尾，请缩小命令范围而不是原样重跑。",
+        "输出过大时只保留开头与结尾，请缩小命令范围而不是原样重跑。" +
+        "带 -q/--quiet/--silent 的命令不会输出任何内容，需要看结果时不要加它。",
     icon = ToolIcons.RUN_COMMAND,
     params = [
         ToolParam(name = ToolParams.CWD, description = ToolParams.CWD_DESCRIPTION),
@@ -82,10 +84,61 @@ class RunCommandTool(private val project: Project) {
         val content = when {
             result.exitCode != 0 -> "exitCode=${result.exitCode}\n$body"
             body.isNotBlank() -> body
-            else -> "命令执行成功（exit=0，无输出）。"
+            else -> emptyOutputMessage(tokens)
         }
         if (result.exitCode != 0 && !allowNonZero) throw ToolFailure(content)
         return content
+    }
+
+    /**
+     * 「成功但一个字也没有」的解释。
+     *
+     * `mvn -q compile` 这类命令按设计就是静默的：只说「无输出」模型拿不到任何信息。
+     * 但也不能让它去「去掉 -q 重跑」——exit=0 已经说明通过，重跑一遍仍然是静默成功，
+     * 只是白花一层往返（实测就是这么连着空转的）。这里把「静默即成功」说死，
+     * 只留一条真要细节时的收敛路径。
+     */
+    private fun emptyOutputMessage(tokens: List<String>): String = buildString {
+        append("命令执行成功（exit=0，无输出）。")
+        quietFlagOf(tokens)?.let { flag ->
+            append("\n输出被 $flag 关掉了：exit=0 已经说明这一步通过，不要为了「看看输出」再用相近参数重跑。")
+            append("\n确实需要过程细节时，改成范围更小的命令（如只跑单个测试类）并去掉 $flag。")
+        }
+        outsidePathHint(tokens)?.let { append('\n').append(it) }
+    }
+
+    /**
+     * 命令里主动关掉输出的开关；没有则返回 null。
+     *
+     * 不收录 `-s`：它在 Gradle 里是 `--stacktrace`、在 Maven 里是 `--settings`，
+     * 随便推断会把「真的没输出」误报成「你把输出关了」。
+     */
+    private fun quietFlagOf(tokens: List<String>): String? = tokens.firstOrNull {
+        it == "-q" || it == "--quiet" || it == "--silent"
+    }
+
+    /**
+     * 参数里出现项目外路径时的提醒。
+     *
+     * run_command 能往任何地方写（`-DoutputFile=/tmp/deps.txt`），但 read_file 只认项目内文件：
+     * 模型下一步读它必然失败，只能再用 cat 补一遍。结论要写进这次结果里，而不是留给下一次调用去撞墙。
+     */
+    private fun outsidePathHint(tokens: List<String>): String? {
+        val root = ToolPaths.root(project)
+        val outside = tokens
+            // 第一个 token 是命令本身（`/usr/local/bin/mvn` 很常见）：它不在项目内是正常的，
+            // 报出来只会让模型去改一个不存在的错误。
+            .drop(1)
+            .flatMap { token -> token.split('=') }
+            .map { it.trim() }
+            .filter { it.startsWith("/") || it.startsWith("~/") }
+            .map { if (it.startsWith("~/")) System.getProperty("user.home") + it.drop(1) else it }
+            .filterNot { runCatching { Path.of(it).normalize().startsWith(root) }.getOrDefault(false) }
+            .distinct()
+            .take(3)
+        if (outside.isEmpty()) return null
+        return "参数里的 ${outside.joinToString("、")} 在项目之外：read_file 读不到它，" +
+            "要查看内容请用 run_command 执行 cat，或把输出写到项目内。"
     }
 
     /**

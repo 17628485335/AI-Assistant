@@ -24,7 +24,7 @@ class AgentPoolService(private val project: Project) : Disposable {
         val key = listOf(
             profile.displayName, profile.name, profile.baseUrl, profile.apiKey, profile.reasoningEffort,
             settings.temperature.toString(), settings.contextLength.toString(),
-            settings.reserveForAnswer.toString(), settings.charsPerToken.toString(),
+            settings.charsPerToken.toString(),
             settings.tavilyApiKey, readOnly.toString(),
         ).joinToString("|")
 
@@ -47,7 +47,6 @@ class AgentPoolService(private val project: Project) : Disposable {
                 client, registry,
                 ContextPolicy.Budget(
                     maxTokens = settings.contextLength,
-                    reserveForAnswer = settings.reserveForAnswer,
                     charsPerToken = settings.charsPerToken,
                     // 预算按 tiktoken 计数：编码要跟当前模型对齐，否则中文会话会估小一半。
                     model = profile.name,

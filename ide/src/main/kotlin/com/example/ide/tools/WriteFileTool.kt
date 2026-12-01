@@ -34,6 +34,9 @@ class WriteFileTool(private val project: Project) {
 
         // path 已在本轮参数里，回显一次白付一次 token；失败分支才需要给路径定位。
         var result = "已写入"
+        // 写进 .iml / .idea / build 目录的内容会被重新导入或重新构建覆盖，
+        // 成功时就要说清楚，不能让模型以为问题已永久修复。
+        val generated = ToolFiles.generatedNote(ToolPaths.root(project), target)
         ApplicationManager.getApplication().invokeAndWait {
             WriteCommandAction.runWriteCommandAction(project) {
                 val parent = VfsUtil.createDirectoryIfMissing(target.parent.toString())
@@ -46,7 +49,7 @@ class WriteFileTool(private val project: Project) {
                 }
             }
         }
-        return result
+        return if (generated == null) result else "$result\n$generated"
     }
 
     /**

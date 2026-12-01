@@ -94,8 +94,8 @@ object TokenCounter {
     /**
      * 一次请求的输入总量：消息封装开销 + 各条正文 + tool_calls 的 name/arguments。
      *
-     * 只算输入侧（system + 历史 + 本轮提问），不含模型将要生成的回复——
-     * 后者才是 [com.example.core.context.ContextPolicy.Budget.reserveForAnswer] 预留的那部分。
+     * 只算输入侧（system + 历史 + 本轮提问），不含模型将要生成的回复：
+     * 服务端返回的 usage 把输入与输出分开计，估算只需与输入口径对齐。
      */
     fun estimate(messages: List<Message>, model: String = ""): Int {
         if (messages.isEmpty()) return 0

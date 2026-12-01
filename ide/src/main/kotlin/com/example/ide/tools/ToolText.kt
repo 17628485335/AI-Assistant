@@ -83,11 +83,14 @@ object ToolText {
      *
      * [range] 支持 `120-180`、`120-`、`-180`、`42` 四种写法；为空时从第 1 行开始。
      * 单次最多返回 [maxLines] 行，被截断时在末尾提示后续范围，引导模型分段读取而不是整文件灌入。
+     * [note] 是附在头部的补充说明（如符号链接指向），计入同一份字符预算——
+     * 若由调用方在外面拼接，多出的字符会把尾部的 range 提示挤出预算。
      */
     fun readFileRange(
         path: Path,
         range: String?,
         maxLines: Int = DEFAULT_MAX_LINES,
+        note: String? = null,
     ): String {
         if (!Files.isRegularFile(path)) return "[$path] 文件不存在或不是普通文件"
         // class/jar/图片解成 UTF-8 只会得到一堆乱码，发送给模型没有任何意义。
@@ -110,7 +113,8 @@ object ToolText {
 
         // 按字符预算切行：agent 对单条结果还有 12k 上限，超了会把尾部的
         //「继续读取用 range=…」一并截掉，模型就再也拿不到下一段范围，只能从头重读。
-        val budget = (DEFAULT_MAX_CHARS - HEADER_RESERVE - (outline?.length ?: 0) - TAIL_RESERVE)
+        val noteText = note?.let { if (it.endsWith("\n")) it else it + "\n" }.orEmpty()
+        val budget = (DEFAULT_MAX_CHARS - HEADER_RESERVE - noteText.length - (outline?.length ?: 0) - TAIL_RESERVE)
             .coerceAtLeast(MIN_BODY_CHARS)
         val body = StringBuilder()
         var end = start - 1
@@ -126,7 +130,11 @@ object ToolText {
         // 而模型正是拿这个数字推进下一次 range（于是重复读同一段或漏掉中间）。
         // 不重复 path：它已经在本轮 tool_calls.arguments 里，回显一次等于白付一次 token。
         val header = "Lines $start-$end of $total"
-        val prefix = if (outline != null) "$header\n$outline\n" else "$header\n"
+        val prefix = buildString {
+            append(header).append('\n')
+            append(noteText)
+            if (outline != null) append(outline).append('\n')
+        }
 
         if (end >= total) return prefix + body
         val nextStart = end + 1
@@ -135,6 +143,50 @@ object ToolText {
         val trimmed = if (end < requestedEnd) "，已达单次字符上限" else ""
         return prefix + body + "\n\n[共 $total 行，本次返回 $start-$end$trimmed；" +
             "继续读取用 range=\"$nextStart-$nextEnd\"]"
+    }
+
+    /**
+     * 在单个文件内按行搜串：只返回命中的行（带行号）。
+     *
+     * 为什么需要：模型手里只有整份读时，为了确认一个类名/坐标在不在往往把整个文件读完
+     *（实测一次 105 行的 pom 占掉了本轮 62% 的工具输出）。搜串把「有没有」这类问题
+     * 压成一行结果；[range] 仍可把搜索限在某个行段。
+     *
+     * 命中过多时只列前 [MAX_HITS] 处并报总数：继续缩小 pattern 比翻页省得多。
+     * 零命中要说得足够死（「全文都没有」），否则模型会以为搜错地方而再整份读一遍。
+     */
+    fun searchFile(path: Path, pattern: String, range: String? = null): String {
+        if (!Files.isRegularFile(path)) return "[$path] 文件不存在或不是普通文件"
+        if (!ToolFiles.isProbablyText(path)) {
+            return "[$path] 是二进制文件，不能按文本读取。查 jar 里的类与方法请用 library_api（只传完整类名即可自动定位 jar）。"
+        }
+        if (Files.size(path) > MAX_FILE_BYTES) return "[文件过大，已跳过: $path]"
+        val lines = readText(path).lines()
+        val total = lines.size
+        if (total == 0) return "[$path] 空文件"
+
+        val parsed = parseRange(range, total)
+        val start = parsed.first.coerceIn(1, total)
+        val end = parsed.second.coerceIn(start, total)
+        val hits = ArrayList<String>()
+        var matched = 0
+        for (lineNo in start..end) {
+            val line = clampLine(lines[lineNo - 1])
+            if (!line.contains(pattern, ignoreCase = true)) continue
+            matched++
+            if (hits.size < MAX_HITS) hits += "L$lineNo: $line"
+        }
+        val scope = if (start == 1 && end == total) "全文 $total 行" else "第 $start-$end 行"
+        if (matched == 0) {
+            return "没有匹配：$scope 里没有出现「$pattern」（不区分大小写）。" +
+                "这就是结论——需要确认的是「不存在」，不必再整份读这个文件。"
+        }
+        return buildString {
+            append("匹配 $matched 处（$scope，不区分大小写）")
+            if (matched > hits.size) append("，只列前 ${hits.size} 处，可缩小 pattern")
+            append("：\n")
+            hits.forEach { append(it).append('\n') }
+        }.trimEnd()
     }
 
     /**
@@ -191,6 +243,9 @@ object ToolText {
 
     /** 超过该行数才附结构导读：小文件直接读完更省事。 */
     private const val OUTLINE_THRESHOLD = 800
+
+    /** 文件内搜串最多列出的命中行数：再多就该缩小 pattern 了。 */
+    private const val MAX_HITS = 40
 
     /** 单行超过这个长度就截断：压缩过的 JS/CSS 一行几十万字符，一条就吃光预算。 */
     private const val LINE_MAX_CHARS = 2_000

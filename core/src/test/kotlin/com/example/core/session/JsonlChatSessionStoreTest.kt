@@ -139,6 +139,47 @@ class JsonlChatSessionStoreTest {
         reopened.close()
     }
 
+    /**
+     * 计划状态（正文 + 审批 + 进度）随会话落盘：重建 agent 后闸门接着上次的位置。
+     *
+     * 清空历史时计划一起作废：没有历史可依的计划就只是上一段对话的残留，
+     * 留着它只会让新任务一开始就卡在「待确认」。
+     */
+    @Test
+    fun `plan state survives a restart and dies with the history`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        // 从未写过计划：读出来是 null，不能拿空快照去锁闸门。
+        assertNull(store.readPlan(meta.id))
+        store.writePlan(
+            meta.id,
+            SessionPlan(
+                items = "[x] 读代码\n[~] 改实现\n[ ] 跑测试",
+                approval = "approved",
+                exploredSincePlan = false,
+            ),
+        )
+        store.close()
+
+        val reopened = JsonlChatSessionStore(dir)
+        val plan = reopened.readPlan(meta.id)!!
+        assertEquals("[x] 读代码\n[~] 改实现\n[ ] 跑测试", plan.items)
+        assertEquals("approved", plan.approval)
+        assertFalse(plan.exploredSincePlan)
+
+        // 清空历史：计划写成空快照，读回来等同于「没有计划」。
+        reopened.clearMessages(meta.id)
+        assertNull(reopened.readPlan(meta.id))
+
+        // 只探索、没写计划也要存：探索标记本身就足以拦下 executor。
+        reopened.writePlan(meta.id, SessionPlan(approval = "none", exploredSincePlan = true))
+        assertTrue(reopened.readPlan(meta.id)!!.exploredSincePlan)
+
+        reopened.deleteSession(meta.id)
+        assertNull(reopened.readPlan(meta.id))
+        reopened.close()
+    }
+
     @Test
     fun `clear and delete update persisted index`(@TempDir dir: Path) {
         val store = JsonlChatSessionStore(dir)

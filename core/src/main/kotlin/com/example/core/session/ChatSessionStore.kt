@@ -57,6 +57,36 @@ data class SessionChangeState(
     val isEmpty: Boolean get() = settled.isEmpty()
 }
 
+/**
+ * 编排器（主 agent）最近一次的计划状态，只服务「确认前不许改工作区」那道闸门。
+ *
+ * 计划卡片本身能从历史里的 `todo_write` 工具调用重建，这里存的是闸门要的事实：
+ * 当前计划是哪一份、用户确认到哪一步、探索完有没有重新规划。它们一旦只留在内存，
+ * 改设置或重启后 agent 重建，闸门就彻底失效——轻则刚确认的计划又被要求确认一次，
+ * 重则待确认的计划被当成没有计划，模型直接开干。
+ *
+ * step 进度由 [items] 自带的 `[ ] / [~] / [x]` 承载，不另存一份：两份数据一旦
+ * 对不上，恢复后的闸门就会判错。
+ */
+data class SessionPlan(
+    /** `todo_write` 的原始 items（每行一项，含状态标记）；空串 = 没有计划。 */
+    val items: String = "",
+    /** 审批状态，取值与 `com.example.core.agent.PlanApproval.id` 一致：none / pending / approved。 */
+    val approval: String = APPROVAL_NONE,
+    /** explorer 已返回、结论还没写成计划。 */
+    val exploredSincePlan: Boolean = false,
+    val updatedAt: Long = 0L,
+) {
+    /** 三样都空：与「从未写过计划」同义（清空历史时写入它）。 */
+    val isEmpty: Boolean
+        get() = items.isBlank() && approval == APPROVAL_NONE && !exploredSincePlan
+
+    companion object {
+        /** 「没有计划」的固定取值；会话层不引 agent 包，只认这个字面量。 */
+        const val APPROVAL_NONE: String = "none"
+    }
+}
+
 /** 会话存储：消息历史、摘要、用量与界面侧结论各一份，生命周期跟会话走。 */
 interface ChatSessionStore : AutoCloseable {
     fun listSessions(): List<SessionMeta>
@@ -122,6 +152,12 @@ interface ChatSessionStore : AutoCloseable {
 
     /** 覆写变更处理结论：每个会话只留最近一轮，重启后卡片的行状态靠它恢复。 */
     fun writeChangeState(sessionId: String, state: SessionChangeState)
+
+    /** 读取编排器的计划状态；从未写过计划（或历史已清空）时返回 null。 */
+    fun readPlan(sessionId: String): SessionPlan?
+
+    /** 覆写计划状态：每个会话只留最近一份，重启后闸门与 step 进度靠它恢复。 */
+    fun writePlan(sessionId: String, plan: SessionPlan)
 
     override fun close() = Unit
 

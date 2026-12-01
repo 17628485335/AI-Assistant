@@ -44,8 +44,11 @@ class ApplyPatchTool(private val project: Project) {
                 is UpdateFile -> {
                     val target = ToolPaths.resolveFile(project, cwd, op.path)
                     val original = ToolText.readLines(target)
+                    // 上下文可能直接从 read_file 输出复制（正文带 `L12: ` 行号）：
+                    // 先原样匹配，不成再把行号剥掉重试，否则模型只能反复重写同一份补丁。
                     val updated = applyHunks(original, op.hunks)
-                        ?: return "补丁上下文不匹配: ${op.path}"
+                        ?: applyHunks(original, stripLineNumberPrefixes(op.hunks))
+                        ?: return "补丁上下文不匹配: ${op.path}（若上下文是从 read_file 复制的，记得去掉每行开头的 `L12: ` 行号）"
                     pending += Pending(target, updated.joinToString("\n", postfix = "\n"))
                 }
             }
@@ -187,6 +190,13 @@ class ApplyPatchTool(private val project: Project) {
             if (source.subList(i, i + target.size) == target) return i
         }
         return null
+    }
+
+    /** 把补丁上下文行里的 `L12: ` 前缀剥掉：有的块本来就不带行号，剥不动时原样返回。 */
+    private fun stripLineNumberPrefixes(hunks: List<PatchHunk>): List<PatchHunk> {
+        fun strip(lines: List<String>): List<String> =
+            ToolText.stripLineNumbers(lines.joinToString("\n"), minLines = 2)?.lines() ?: lines
+        return hunks.map { it.copy(oldLines = strip(it.oldLines), newLines = strip(it.newLines)) }
     }
 
     private fun cleanDiffPath(raw: String): String {

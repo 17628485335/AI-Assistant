@@ -1,7 +1,8 @@
 package com.example.ide.context
 
+import com.example.core.llm.LlmClients
 import com.example.core.llm.LlmConfig
-import com.example.core.llm.OpenAiLlmClient
+import com.example.core.llm.LlmProtocol
 import com.example.core.message.Message
 import com.example.ide.settings.LlmSettings
 import com.example.ide.settings.MemoryItem
@@ -88,13 +89,14 @@ object MemoryExtractor {
      * 独立成可调用函数，便于单测与手动触发；[extractAsync] 只负责线程与开关。
      */
     fun extract(projectBasePath: String?, summary: String, profile: LlmSettings.ModelProfile): Int {
-        val client = OpenAiLlmClient(
+        val client = LlmClients.create(
             LlmConfig(
                 baseUrl = profile.baseUrl,
                 apiKey = profile.apiKey,
                 model = profile.name,
                 temperature = EXTRACT_TEMPERATURE,
                 maxTokens = MAX_TOKENS,
+                protocol = LlmProtocol.fromId(profile.protocol),
             ),
         )
         val reply = client.chat(

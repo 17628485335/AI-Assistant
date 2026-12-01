@@ -48,7 +48,7 @@ class FindSymbolTool(private val project: Project) {
         Files.walk(base).use { stream: Stream<Path> ->
             stream
                 .filter { Files.isRegularFile(it) }
-                .filter { !ToolFiles.isSkipped(it) }
+                .filter { !ToolFiles.isSkippedBelow(base, it) }
                 .filter { it.fileName.toString().endsWith(".kt") || it.fileName.toString().endsWith(".java") }
                 .forEach { file ->
                     if (hits >= maxResults) return@forEach

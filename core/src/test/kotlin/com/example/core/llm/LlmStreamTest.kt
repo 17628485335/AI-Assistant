@@ -201,6 +201,105 @@ class LlmStreamTest {
         assertTrue(second.startsWith(first.dropLast(1)), "prefix drifted: $second")
     }
 
+    @Test
+    fun `base url already ending with chat completions is not appended twice`() = runBlocking {
+        // 网关文档有时直接给完整端点（如 https://api.deepseek.com/chat/completions）：
+        // 再补一次路径就变成 /chat/completions/chat/completions，服务端只回 404。
+        val paths = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        server.createContext("/chat/completions") { exchange ->
+            paths += exchange.requestURI.path
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.use { it.write("data: [DONE]\n\n".toByteArray(StandardCharsets.UTF_8)) }
+        }
+        server.start()
+
+        try {
+            val client = OpenAiLlmClient(
+                LlmConfig("http://localhost:${server.address.port}/chat/completions", "k", "m"),
+            )
+            client.chatStream(listOf(Message.user("hi"))).toList()
+
+            assertEquals(listOf("/chat/completions"), paths)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `full endpoint in base url is not doubled`() = runBlocking {
+        // 实测有人把 https://api.deepseek.com/chat/completions 直接当 baseUrl 填：
+        // 再拼一次会变成 .../chat/completions/chat/completions，服务端只回 404。
+        val hits = java.util.concurrent.atomic.AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        server.createContext("/chat/completions") { exchange ->
+            hits.incrementAndGet()
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.use { it.write("data: [DONE]\n\n".toByteArray(StandardCharsets.UTF_8)) }
+        }
+        server.start()
+        try {
+            val base = "http://localhost:${server.address.port}/chat/completions"
+            OpenAiLlmClient(LlmConfig(base, "k", "m")).chat(listOf(Message.user("hi")))
+            assertEquals(1, hits.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `reasoning off is sent explicitly as reasoning_effort none`() = runBlocking {
+        // 「不发字段」≠「关掉思考」：官方 DeepSeek 不传任何思考字段时仍返回 reasoning_content，
+        // 传 reasoning_effort=none 才是思考为 0。
+        val bodies = requestBodies { url ->
+            OpenAiLlmClient(LlmConfig(url, "k", "m", reasoningEffort = "off"))
+                .chat(listOf(Message.user("hi")))
+        }
+
+        val body = JsonParser.parseString(bodies.single()).asJsonObject
+        assertEquals("none", body.get("reasoning_effort").asString)
+        assertTrue(!body.has("reasoning"))
+    }
+
+    @Test
+    fun `rejected reasoning_effort is dropped and remembered`() = runBlocking {
+        // 不认识这个字段的网关会 400；退化后不应每轮都再撞一次。
+        val bodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        server.createContext("/v1/chat/completions") { exchange ->
+            val request = exchange.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            bodies += request
+            if (JsonParser.parseString(request).asJsonObject.has("reasoning_effort")) {
+                val error = """{"error":{"message":"Unsupported parameter: reasoning_effort"}}"""
+                val bytes = error.toByteArray(StandardCharsets.UTF_8)
+                exchange.sendResponseHeaders(400, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+                return@createContext
+            }
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.use { it.write("data: [DONE]\n\n".toByteArray(StandardCharsets.UTF_8)) }
+        }
+        server.start()
+        try {
+            val client = OpenAiLlmClient(
+                LlmConfig("http://localhost:${server.address.port}/v1", "k", "m", reasoningEffort = "off"),
+            )
+            client.chat(listOf(Message.user("hi")))
+            client.chat(listOf(Message.user("hi")))
+
+            // 第一轮：带上被拒 → 摘掉重试；第二轮直接不带。
+            assertEquals(3, bodies.size)
+            assertTrue(JsonParser.parseString(bodies[0]).asJsonObject.has("reasoning_effort"))
+            assertTrue(!JsonParser.parseString(bodies[1]).asJsonObject.has("reasoning_effort"))
+            assertTrue(!JsonParser.parseString(bodies[2]).asJsonObject.has("reasoning_effort"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
     /** 起一个本地网关，按顺序收集每个请求的请求体，再用 [calls] 发请求。 */
     private fun requestBodies(calls: (String) -> Unit): List<String> {
         val bodies = java.util.concurrent.CopyOnWriteArrayList<String>()

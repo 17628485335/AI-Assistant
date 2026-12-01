@@ -4,6 +4,7 @@ import com.example.core.session.ChatSessionStore
 import com.example.core.session.JsonlChatSessionStore
 import com.example.core.session.SessionChangeState
 import com.example.core.session.SessionMeta
+import com.example.core.session.SessionPlan
 import com.example.core.session.SessionSummary
 import com.example.core.session.SessionUsage
 import com.example.core.session.StoredMessage
@@ -47,6 +48,8 @@ class ChatSessionStoreService(private val project: Project) : ChatSessionStore, 
     override fun readChangeState(sessionId: String): SessionChangeState? = store().readChangeState(sessionId)
     override fun writeChangeState(sessionId: String, state: SessionChangeState) =
         store().writeChangeState(sessionId, state)
+    override fun readPlan(sessionId: String): SessionPlan? = store().readPlan(sessionId)
+    override fun writePlan(sessionId: String, plan: SessionPlan) = store().writePlan(sessionId, plan)
 
     override fun dispose() {
         delegate?.close()

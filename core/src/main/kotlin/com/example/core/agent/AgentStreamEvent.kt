@@ -1,6 +1,7 @@
 package com.example.core.agent
 
 import com.example.core.llm.LlmUsage
+import com.example.core.tool.ToolFileChange
 
 sealed interface AgentStreamEvent {
     data class LlmCallStarted(val round: Int) : AgentStreamEvent
@@ -25,6 +26,13 @@ sealed interface AgentStreamEvent {
         val ok: Boolean,
         val arguments: String = "",
         val callId: String = "",
+        /**
+         * 这次调用造成的文件变更（绝对路径 + 前后全文）。
+         *
+         * 为什么不走 [content]：它们是给界面画 diff、给撤销用的全文，进历史会把上下文撑爆。
+         * 子代理的写操作也是靠这条通道汇总回主对话的（见 `dispatch_subagent`）。
+         */
+        val changes: List<ToolFileChange> = emptyList(),
     ) : AgentStreamEvent
     data class Complete(val result: AgentResult) : AgentStreamEvent
 

@@ -4,6 +4,7 @@ import com.example.core.agent.ReActAgent
 import com.example.core.context.ContextPolicy
 import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmConfig
+import com.example.core.llm.LlmProtocol
 import com.example.core.message.Message
 import com.example.core.llm.OpenAiLlmClient
 import com.example.core.message.Role
@@ -116,6 +117,14 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
          * 并在本次会话里记住，不会因为默认值而把不支持思考的模型弄成报错。
          */
         var reasoningEffort: String = "high"
+
+        /**
+         * 接口协议：`openai`（默认，兼容 `/chat/completions`）或 `anthropic`（`/v1/messages`）。
+         *
+         * 存字符串而不是枚举：写到 XML 里是稳定的标识，改动枚举不会把旧配置读坏；
+         * 解析统一走 [LlmProtocol.fromId]，未知值回落到 OpenAI。
+         */
+        var protocol: String = LlmProtocol.OPENAI.id
     }
 
     class State {
@@ -188,6 +197,7 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 - **Clean Up Through Tools**: Remove probes and change package paths with `delete_path` / `move_path`, not `rm` / `mv` - they stay inside the project, keep the IDE in sync, and refuse ambiguous targets.
                 - **Plan, Confirm, Then Execute**: For work with three or more steps, write the plan with `todo_write` first, then confirm it with `ask_user` (question "按这个计划执行吗？", options `开始执行|先调整计划`) before touching any file; confirm once per task, not per step. Approval must come from the user - never assume it from a vague "go ahead" or from your own reading of the risk. Once confirmed, execute the steps and update `todo_write` as each one finishes: it is your only progress anchor once earlier tool results scroll out of context. When a decision genuinely belongs to the user (ambiguous requirement, several valid designs, a destructive operation), call `ask_user`; it ends the turn and waits for the answer instead of guessing. Screenshots and mockups can be read with `read_image`.
                 - **Remember With the Tool**: When a conclusion will still matter next session - a project convention, a design decision and its reason, a pitfall that cost a debugging round, a stable preference, an environment fact - save it with `memory_write` instead of hoping it survives the context window. One entry per fact, conclusion only, the same `title` for the same topic. Never store secrets, one-off task progress, temporary files, guesses, or anything the user asked to forget, and do not restate what `Long-term Memory` already says.
+                - **Delegate Whole Steps, Keep the Decisions**: `dispatch_subagent` runs `explorer` (read-only reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed plan step: read locally, edit, then verify) in its own context and returns only the conclusion, so source dumps and build logs never enter this conversation. Start a refactor or a cross-module change with one `explorer` call instead of reading files yourself, then run the confirmed plan step by step with `executor` and update `todo_write` from what it reports. A sub-agent cannot see this conversation or ask the user anything: pass the facts it needs in `context`, and keep every user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` report is input to planning, not permission to act: turn it into a step-by-step `todo_write` plan and have the user approve that plan with `ask_user` before dispatching the first `executor`. Delegate one step at a time.
             """.trimIndent()
 
             /** 上一版编码规则（查库 API 还没写明「只传类名、不要反编译」），仅用于迁移未编辑过的配置。 */
@@ -391,6 +401,40 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                     "asked to forget, and do not restate what `Long-term Memory` already says."
 
             /**
+             * 编排规则：整步交给子代理。
+             *
+             * 工具说明只讲「能做什么」，不讲「什么时候该派」：不写这条，模型会把探索与执行
+             * 全揉在同一轮里自己做，子代理就成了摆设，主对话照样被源码与构建日志撑满。
+             */
+            private val DELEGATE_RULE: String =
+                "- **Delegate Whole Steps, Keep the Decisions**: `dispatch_subagent` runs `explorer` (read-only " +
+                    "reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed " +
+                    "plan step: read locally, edit, then verify) in its own context and returns only the conclusion, " +
+                    "so source dumps and build logs never enter this conversation. Start a refactor or a cross-module " +
+                    "change with one `explorer` call instead of reading files yourself, then run the confirmed plan " +
+                    "step by step with `executor` and update `todo_write` from what it reports. A sub-agent cannot see " +
+                    "this conversation or ask the user anything: pass the facts it needs in `context`, and keep every " +
+                    "user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` " +
+                    "report is input to planning, not permission to act: turn it into a step-by-step " +
+                    "`todo_write` plan and have the user approve that plan with `ask_user` before dispatching the " +
+                    "first `executor`. Delegate one step at a time."
+
+            /**
+             * 编排规则新增「探索结果必须先变成计划、再让用户确认」：旧版只说了「先探索、再按已确认计划
+             * 逐步执行」，模型会把探索报告直接当成可以开干的许可，用户看到计划时文件已经改完。
+             * 以旧版结尾为锚点追加，用户自己改写过的段落不动。
+             */
+            private const val DELEGATE_RULE_TAIL: String = "Delegate one step at a time."
+
+            private const val EXPLORE_THEN_PLAN_RULE: String =
+                "An `explorer` report is input to planning, not permission to act: turn it into a " +
+                    "step-by-step `todo_write` plan and have the user approve that plan with `ask_user` " +
+                    "before dispatching the first `executor`."
+
+            /** 默认记忆规则的结尾：新增编排规则时以它为锚点追加，用户改写过的段落不动。 */
+            private const val MEMORY_RULE_TAIL: String = "do not restate what `Long-term Memory` already says."
+
+            /**
              * 「先列计划、确认后再执行」：旧默认那句 `**Plan and Ask**` 只要求写计划，没有审批环节，
              * 模型会边写计划边动手，用户第一次看到计划时文件已经改完了。
              *
@@ -493,6 +537,9 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
             }
             models.forEach { if (it.displayName.isBlank()) it.displayName = it.name }
 
+            // 接口协议：历史配置没有这个字段（空串）或写入了未知值，一律当作 OpenAI 兼容。
+            models.forEach { it.protocol = LlmProtocol.fromId(it.protocol).id }
+
             // 推理强度默认值从「空串 = 关闭」改为「没配过 = high」：旧配置里的空串都是没开通这项功能时
             // 存下的默认值，统一升级为 high；用户真想要关时选「关闭」（存为 off），不会再被改回来。
             models.forEach {
@@ -557,6 +604,29 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 promptCodingAndToolRules = promptCodingAndToolRules.replace(
                     MEMORY_RULE_ANCHOR,
                     MEMORY_RULE_ANCHOR + "\n" + MEMORY_RULE,
+                )
+            }
+
+            // 编码规则新增「整步交给子代理」：以默认记忆规则的结尾为锚点追在它后面，
+            // 用户改写过的段落（锚点不在）保持原样。
+            if (!promptCodingAndToolRules.contains("dispatch_subagent") &&
+                promptCodingAndToolRules.contains(MEMORY_RULE_TAIL)
+            ) {
+                promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                    MEMORY_RULE_TAIL,
+                    MEMORY_RULE_TAIL + "\n" + DELEGATE_RULE,
+                )
+            }
+
+            // 编排规则新增「探索报告是规划的输入、不是开干的许可」：旧版的结尾句还在、但还没有这句，
+            // 说明是旧默认或用户没改过这一句，按锚点补上；已经升级过或用户重写过的不动。
+            if (promptCodingAndToolRules.contains("dispatch_subagent") &&
+                !promptCodingAndToolRules.contains("permission to act") &&
+                promptCodingAndToolRules.contains(DELEGATE_RULE_TAIL)
+            ) {
+                promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                    DELEGATE_RULE_TAIL,
+                    EXPLORE_THEN_PLAN_RULE + " " + DELEGATE_RULE_TAIL,
                 )
             }
 

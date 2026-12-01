@@ -14,7 +14,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import java.io.InputStream
 import java.net.URI
-import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
@@ -23,12 +22,18 @@ abstract class BaseOpenAiCompatibleClient(
     protected val config: LlmConfig,
 ) : LlmClient {
 
-    private val httpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(10))
-        .build()
-
+    /**
+     * 实际请求地址。
+     *
+     * 设置页填的是「根地址」，但不少网关文档直接给完整端点
+     * （如 `https://api.deepseek.com/chat/completions`）。已经写到 `/chat/completions`
+     * 的原样使用，否则会拼成 `.../chat/completions/chat/completions`，服务端只回 404。
+     */
     protected open val chatEndpoint: String
-        get() = config.baseUrl.trimEnd('/') + "/chat/completions"
+        get() {
+            val base = config.baseUrl.trim().trimEnd('/')
+            return if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+        }
 
     /**
      * 网关是否接受 `reasoning` 字段：null = 还没试过，true = 接受过，false = 拒过。
@@ -38,6 +43,15 @@ abstract class BaseOpenAiCompatibleClient(
      */
     @Volatile
     private var reasoningAccepted: Boolean? = null
+
+    /**
+     * 网关是否接受 `reasoning_effort: none`：false = 被拒过，关闭档退回「不发送」。
+     *
+     * 与 [reasoningAccepted] 分开记：这是两个不同的字段（`reasoning` 对象 vs 顶层字符串），
+     * 一个被拒不代表另一个也被拒。
+     */
+    @Volatile
+    private var reasoningOffSupported: Boolean = true
 
     override fun chat(
         messages: List<Message>,
@@ -172,8 +186,14 @@ abstract class BaseOpenAiCompatibleClient(
             }
             // 推理强度：混合思考模型只在带上这个字段时才流式返回 reasoning_content，
             // 不带就只能拿到正文（界面上的「深度思考」也就永远不出现）。
-            resolveReasoningEffort()?.let { effort ->
+            val effort = resolveReasoningEffort()
+            if (effort != null) {
                 add("reasoning", JsonObject().apply { addProperty("effort", effort) })
+            } else if (shouldDisableReasoning()) {
+                // 「关闭」必须显式声明，不能靠「不发字段」：不传等于让服务端按自己的默认来，
+                // 推理模型照样思考。实测官方 DeepSeek：不带任何思考字段时仍返回 reasoning_content；
+                // 带 reasoning_effort=none 时思考为 0。网关不认这个字段时由 [send] 退化。
+                addProperty("reasoning_effort", "none")
             }
         }
 
@@ -188,6 +208,10 @@ abstract class BaseOpenAiCompatibleClient(
         if (configured == "off") return null
         return if (reasoningAccepted == false) null else configured
     }
+
+    /** 设置里的「关闭」是否应当显式发 `reasoning_effort: none`（网关拒过就不再发）。 */
+    private fun shouldDisableReasoning(): Boolean =
+        reasoningOffSupported && config.reasoningEffort?.trim()?.lowercase() == "off"
 
     private fun send(body: JsonObject): HttpResponse<InputStream> {
         var response = post(body)
@@ -208,6 +232,9 @@ abstract class BaseOpenAiCompatibleClient(
             // 盲摘后仍然失败说明问题在别的字段，不能把推理永久关掉。
             if (optional == "reasoning" && (named != null || response.statusCode() in 200..299)) {
                 reasoningAccepted = false
+            }
+            if (optional == "reasoning_effort" && (named != null || response.statusCode() in 200..299)) {
+                reasoningOffSupported = false
             }
         }
         return response
@@ -233,7 +260,7 @@ abstract class BaseOpenAiCompatibleClient(
             .timeout(Duration.ofSeconds(config.timeoutSeconds))
             .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
             .build()
-        return httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream())
+        return LlmHttp.send(request)
     }
 
     protected open fun messageToJson(message: Message): JsonObject = JsonObject().apply {
@@ -338,8 +365,8 @@ abstract class BaseOpenAiCompatibleClient(
     }
 
     private companion object {
-        /** 可退化的可选字段：网关报错时按此顺序逐个舍弃后重试（先保思考内容，再保用量）。 */
-        val OPTIONAL_FIELDS = listOf("reasoning", "stream_options")
+        /** 可退化的可选字段：网关报错时按此顺序逐个舍弃后重试（先保显式关思考，再保思考内容，最后保用量）。 */
+        val OPTIONAL_FIELDS = listOf("reasoning_effort", "reasoning", "stream_options")
 
         /** 视为「不认识这个字段」的状态码：400 是标准用法，422 见于把校验失败当语义错误的网关。 */
         val REJECTED_FIELD_STATUS = setOf(400, 422)

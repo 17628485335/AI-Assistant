@@ -1,0 +1,74 @@
+package com.example.core.agent.subagent
+
+/**
+ * 子代理类型：一次派发能拿到哪些工具、能跑多少步、能不能改文件、要交回什么产出。
+ *
+ * 选型即策略：编排器只传一个 `type`，具体行为由 [SubAgentDispatcher] 里的映射表决定。
+ * 新增一类子代理（如 planner）只需在这里加一个枚举项并登记对应策略，工具表与提示词一并就位。
+ *
+ * 各类型工具名单的共同取舍：
+ * - 不含 `dispatch_subagent`：子代理不能再派子代理，否则一次派发就能递归出无限工作；
+ * - 不含 `ask_user`：子代理看不到用户，提问必须由编排器发起——它结束的是编排器的那一轮；
+ * - 不含 `todo_write`：计划是编排器的进度锚点，子代理改它会让两边的计划互相覆盖；
+ * - 不含 `memory_write`：值不值得写进长期记忆要看跨会话上下文，子代理只看到一步。
+ */
+enum class SubAgentType(
+    val id: String,
+    val label: String,
+    /** 一句话说明，拼进 `dispatch_subagent` 的 type 参数说明里，供编排器选型。 */
+    val hint: String,
+    val allowedTools: Set<String>,
+    /** 硬上限：子代理只做一段被切好的工作，步数给太多只会让它顺手扩大范围。 */
+    val maxSteps: Int,
+    val softSteps: Int,
+    /** true = 只读：即使工具名单被配置改宽，[com.example.core.agent.ReActAgent] 也会在工具层拒掉写操作。 */
+    val readOnly: Boolean,
+) {
+
+    /** 只读探索：摸清现状，不做任何修改。 */
+    EXPLORER(
+        id = "explorer",
+        label = "探索",
+        hint = "只读探索：关键路径、核心类/方法、依赖关系与摘要",
+        allowedTools = setOf(
+            "read_file", "list_directory", "glob_files", "search_code",
+            "find_symbol", "file_outline", "find_references", "call_hierarchy",
+            "read_diagnostics", "list_tests", "project_dependencies", "library_api",
+            "git_info", "read_log", "read_image", "web_search", "fetch_url",
+        ),
+        maxSteps = 12,
+        softSteps = 8,
+        readOnly = true,
+    ),
+
+    /** 单步执行：读局部代码 → 应用改动 → 跑这一步相关的编译/测试。 */
+    EXECUTOR(
+        id = "executor",
+        label = "执行",
+        hint = "单步执行：读局部代码 → 应用改动 → 验证，返回改动摘要/修改文件/验证结果",
+        allowedTools = setOf(
+            "read_file", "list_directory", "glob_files", "search_code",
+            "find_symbol", "file_outline", "find_references", "call_hierarchy",
+            "read_diagnostics", "list_tests", "project_dependencies", "library_api",
+            "apply_edit", "edit_lines", "write_file", "apply_patch",
+            "delete_path", "move_path", "rename_symbol",
+            "run_command", "run_tests", "list_run_configurations", "run_configuration",
+        ),
+        maxSteps = 16,
+        softSteps = 12,
+        readOnly = false,
+    ),
+    ;
+
+    companion object {
+        /** 参数里的 type 值：大小写不敏感、忽略前后空白；认不出时返回 null，由调用方给可选值。 */
+        fun fromId(raw: String?): SubAgentType? =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) }
+
+        /** 报错/说明文案里的可选值，如 `explorer|executor`。 */
+        val ids: String get() = entries.joinToString("|") { it.id }
+
+        /** 拼进工具说明的选型提示。 */
+        fun describe(): String = entries.joinToString("；") { "${it.id}：${it.hint}" }
+    }
+}

@@ -12,6 +12,8 @@ package com.example.ide.chat
  * - 只加粗 [LABELS] 里的词，避免误伤普通句子；
  * - 已经写成 `**文件**：` 的行会被正则跳过，不会重复加粗；
  * - ``` 围栏里的代码一律不动。
+ *
+ * 加粗标记取自 [ChatInline]：它只管「在哪里插标记」，不关心标记长什么样。
  */
 object MarkdownLabelBolder {
 
@@ -39,7 +41,7 @@ object MarkdownLabelBolder {
         val lines = text.split('\n')
         var inFence = false
         return lines.joinToString("\n") { line ->
-            if (line.trimStart().startsWith("```")) {
+            if (line.trimStart().startsWith(ChatInline.FENCE)) {
                 inFence = !inFence
                 line
             } else if (inFence) {
@@ -56,6 +58,7 @@ object MarkdownLabelBolder {
         val label = match.groupValues[2]
         val colon = match.groupValues[3]
         val rest = line.substring(match.range.last + 1)
-        return "$marker**$label**$colon$rest"
+        val mark = ChatInline.BOLD
+        return "$marker$mark$label$mark$colon$rest"
     }
 }

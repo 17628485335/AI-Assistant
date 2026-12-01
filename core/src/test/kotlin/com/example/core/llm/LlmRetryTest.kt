@@ -1,0 +1,147 @@
+package com.example.core.llm
+
+import com.example.core.message.Message
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+
+/**
+ * 指数退避重试的闸门。
+ *
+ * 退避基数在用例里压到 1ms：这里验的是「该不该重试、重试几次」，不是「真的等了多久」。
+ */
+class LlmRetryTest {
+
+    @Test
+    fun `server error is retried then succeeds`() = withFastRetry {
+        val hits = AtomicInteger()
+        withServer { server ->
+            server.createContext("/v1/chat/completions") { exchange ->
+                exchange.requestBody.close()
+                if (hits.incrementAndGet() == 1) {
+                    exchange.sendResponseHeaders(503, -1)
+                    exchange.close()
+                } else {
+                    exchange.reply(200, OK_SSE)
+                }
+            }
+            val client = clientFor(server)
+
+            val response = client.chat(listOf(Message.user("hi")))
+
+            assertEquals("ok", response.content)
+            assertEquals(2, hits.get())
+        }
+    }
+
+    @Test
+    fun `rate limit is retried`() = withFastRetry {
+        val hits = AtomicInteger()
+        withServer { server ->
+            server.createContext("/v1/chat/completions") { exchange ->
+                exchange.requestBody.close()
+                if (hits.incrementAndGet() == 1) {
+                    // 秒数形式的 Retry-After 会被直接采用，所以给 0 让它回落到指数退避。
+                    exchange.responseHeaders.add("Retry-After", "0")
+                    exchange.sendResponseHeaders(429, -1)
+                    exchange.close()
+                } else {
+                    exchange.reply(200, OK_SSE)
+                }
+            }
+            val client = clientFor(server)
+
+            assertEquals("ok", client.chat(listOf(Message.user("hi"))).content)
+            assertEquals(2, hits.get())
+        }
+    }
+
+    @Test
+    fun `client error is not retried`() = withFastRetry {
+        val hits = AtomicInteger()
+        withServer { server ->
+            server.createContext("/v1/chat/completions") { exchange ->
+                exchange.requestBody.close()
+                hits.incrementAndGet()
+                exchange.reply(401, """{"error":{"message":"invalid api key"}}""")
+            }
+            val client = clientFor(server)
+
+            val error = assertThrows<RuntimeException> { client.chat(listOf(Message.user("hi"))) }
+
+            // 鉴权写错时重发一百次也是一样的结果，只会让用户多等十几秒。
+            assertEquals(1, hits.get())
+            assertTrue(error.message.orEmpty().contains("401"), error.message)
+        }
+    }
+
+    @Test
+    fun `network failure exhausts the retry budget`() = withFastRetry(maxRetries = 2) {
+        // 连上来就把 socket 关掉：客户端拿到的是「一个字节都没收到」的 EOF，正是重试该覆盖的场景，
+        // 又不用干等 120s 的连接超时（用一个不存在的端口在 macOS 上会挂住）。
+        val server = ServerSocket(0)
+        val attempts = AtomicInteger()
+        thread(isDaemon = true, name = "dropping-server") {
+            while (!server.isClosed) {
+                runCatching { server.accept().use { attempts.incrementAndGet() } }
+            }
+        }
+        try {
+            val client = OpenAiLlmClient(
+                LlmConfig("http://localhost:${server.localPort}/v1", "k", "m", timeoutSeconds = 5),
+            )
+
+            val error = assertThrows<IllegalStateException> { client.chat(listOf(Message.user("hi"))) }
+
+            assertEquals(3, attempts.get())
+            assertTrue(error.message.orEmpty().contains("已重试 2 次"), error.message)
+        } finally {
+            server.close()
+        }
+    }
+
+    private fun clientFor(server: HttpServer) =
+        OpenAiLlmClient(LlmConfig("http://localhost:${server.address.port}/v1", "k", "m"))
+
+    private fun withServer(block: (HttpServer) -> Unit) {
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        server.start()
+        try {
+            block(server)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    private fun HttpExchange.reply(status: Int, body: String) {
+        val bytes = body.toByteArray(StandardCharsets.UTF_8)
+        if (status == 200) responseHeaders.add("Content-Type", "text/event-stream")
+        sendResponseHeaders(status, bytes.size.toLong())
+        responseBody.use { it.write(bytes) }
+    }
+
+    private fun withFastRetry(maxRetries: Int = 4, block: () -> Unit) {
+        val previousRetries = LlmHttp.maxRetries
+        val previousBaseDelay = LlmHttp.baseDelayMillis
+        LlmHttp.maxRetries = maxRetries
+        LlmHttp.baseDelayMillis = 1
+        try {
+            block()
+        } finally {
+            LlmHttp.maxRetries = previousRetries
+            LlmHttp.baseDelayMillis = previousBaseDelay
+        }
+    }
+
+    private companion object {
+        const val OK_SSE = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+    }
+}

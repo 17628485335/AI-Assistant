@@ -354,15 +354,26 @@ class LibraryApiTool(private val project: Project) {
         // 默认只给签名：查 API 时要的是「有哪些成员」，源码里大量是 license、import 与实现细节，
         // 一段 12k 的源码常常连类体都没开始就被截断。只有明确要求才看实现。
         // member 只能靠签名过滤：源码按成员切不可靠（泛型、注解、多行声明）。
+        // 源码只取一次：后面判定「要了源码却拿不到」也用这一份结果。
+        val source = sourceOf(located.sources, binaryName)
         if (includeSource && member.isEmpty()) {
-            sourceOf(located.sources, binaryName)?.let { return renderSource(binaryName, it) }
+            source?.let { return renderSource(binaryName, it) }
         }
 
         val javap = javapExecutable()
         if (javap == null) {
             // 没有 javap 时源码就是唯一来源：总比回一句「查不了」有用。
-            sourceOf(located.sources, binaryName)?.let { return renderSource(binaryName, it) }
+            source?.let { return renderSource(binaryName, it) }
             return "当前运行环境找不到 javap，也没有可用的源码；可改用 filter 列出类名。"
+        }
+        // 要了源码却拿不到（没挂 sources jar，或 sources 里没有这个类）：必须写在结果最前面。
+        // 要求 include_source 却被静默降级时，模型会把自己推断的行为当成源码事实写进答案
+        //（实测在最终回答里断言了 HttpSessionRequestCache 的内部行为，而工具从未返回过方法体）。
+        val noSourceNote = if (includeSource && source == null) {
+            "[没有可用源码：$binaryName 只有二进制签名，看不到方法体。" +
+                "不要据此断言方法内部的实现或默认行为；需要行为证据请查项目内的调用方（search_code）或官方文档。]\n\n"
+        } else {
+            ""
         }
         val result = ProcessRunner.run(
             dir = ToolPaths.root(project),
@@ -381,7 +392,7 @@ class LibraryApiTool(private val project: Project) {
             filtered
         }
         // 写明「无方法体」：模型知道看不到实现就不会转头去 javap -c / 反编译。
-        return "class: $binaryName（公开签名，无方法体）\n\n$clipped"
+        return noSourceNote + "class: $binaryName（公开签名，无方法体）\n\n$clipped"
     }
 
     /**

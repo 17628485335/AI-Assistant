@@ -1,14 +1,25 @@
 package com.example.ide.tools
 
+import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.PathMatcher
 
 object ToolFiles {
+    /**
+     * 第三方依赖的落地目录：几乎全部是别人写的代码，搜到也没用。
+     *
+     * 刻意不收 `tools/`：不少仓库把真正要维护的脚本/子模块放在那里，一律跳过会把代码隐起来。
+     * 这类目录里的安装脚本噪声改由 search_code 的「命中来自脚本文件」提示与
+     * list_directory 的产物过滤处理。
+     */
+    private val VENDORED_DIRS = setOf("vendor", "third_party", "thirdparty", "3rdparty", "external")
+
     private val SKIP_DIRS = setOf(
         ".git", ".idea", ".gradle", ".intellijplatform",
         "build", "out", "node_modules", "dist", "target", "coverage",
         ".venv", "venv", "__pycache__", ".tox",
-    )
+    ) + VENDORED_DIRS
 
     private val BINARY_EXTENSIONS = setOf(
         // svg 是文本（XML），不列入；其余按扩展名直接判二进制。
@@ -49,6 +60,22 @@ object ToolFiles {
         val name = path.fileName.toString()
         val ext = name.substringAfterLast('.', "").lowercase()
         return ext !in BINARY_EXTENSIONS
+    }
+
+    /**
+     * 编译 glob，并让开头的双星前缀也能匹配零层目录。
+     *
+     * Java 的 PathMatcher 在模式以「双星 + 斜杠」开头时，要求路径里至少还有一层目录，
+     * 所以根目录下的 `Demo.kt` 匹配不到（这里不能把那个写法原样写出来，斜杠会让文档注释提前结束）。
+     * 而工具说明、模型和 rg/git 都按「任意深度、含当前层」理解——实测这类模式因此对根目录的
+     * README 报零命中，还被直接写成了「项目里没有这类文件」的结论。
+     */
+    fun globMatcher(pattern: String): PathMatcher {
+        val fs = FileSystems.getDefault()
+        val anyDepth = fs.getPathMatcher("glob:$pattern")
+        val shallow = pattern.removePrefix("**/").takeIf { it != pattern }
+            ?.let { fs.getPathMatcher("glob:$it") }
+        return PathMatcher { path -> anyDepth.matches(path) || shallow?.matches(path) == true }
     }
 
     /**

@@ -7,6 +7,8 @@ import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmResponse
 import com.example.core.llm.LlmStreamEvent
 import com.example.core.llm.LlmUsage
+import com.example.core.agent.subagent.DISPATCH_SUBAGENT_TOOL
+import com.example.core.agent.subagent.SubAgentType
 import com.example.core.message.AiMessage
 import com.example.core.message.HumanMessage
 import com.example.core.message.Message
@@ -37,6 +39,20 @@ class ReActAgent(
     softSteps: Int? = null,
     /** true = Chat 模式：只读工具可用，写入/执行类工具直接拒绝，而不是靠提示词自觉。 */
     private val readOnlyTools: Boolean = false,
+    /**
+     * 上次会话结束时的编排状态，由会话层落盘、重建 agent 时传回。
+     *
+     * 少了它，「计划待确认」只活到 `AgentPoolService.invalidate()` 为止：
+     * 改一次设置或重启一次 IDE，闸门就当从来没有过计划，模型可以直接开干。
+     */
+    initialPlan: PlanSnapshot? = null,
+    /**
+     * 编排状态变化后的回调，由调用方负责落盘。
+     *
+     * 在 agent 自己的线程上同步调用：实现必须足够快（一次几十字节的覆写），
+     * 并且不能抛异常——落盘失败不该让整轮对话挂掉。
+     */
+    private val onPlanChanged: (PlanSnapshot) -> Unit = {},
 ) : BaseAgent(client, registry.all(), contextBudget, maxSteps ?: Int.MAX_VALUE) {
 
     private val stepLimit: Int? = maxSteps
@@ -64,6 +80,42 @@ class ReActAgent(
      * 当成旧计划而少拦一次，不会反过来误拦正在推进的已确认计划。
      */
     private var plannedItemCount = 0
+
+    /**
+     * 当前计划的审批状态，跨请求保留（取值见 [PlanApproval]）。
+     *
+     * 为什么必须跨请求：确认发生在下一轮用户消息里（`ask_user` 结束本轮），
+     * 而闸门要在用户回应之前拦住写操作——只看当前请求永远遇不到那个时点。
+     * 同一条理由让它必须落盘：重建 agent 不等于用户回应过。
+     */
+    private var planApproval = PlanApproval.NONE
+
+    /**
+     * 当前计划的原文（含 `[ ] / [~] / [x] / [-]` 状态标记）。
+     *
+     * step 进度就是它，落盘时原样带走：恢复后既知道做到第几步，也让审批闸门认得出
+     * 「这份计划用户已经看过」。派生值（条目数、去掉标记的正文）一律从它现算，不单独存。
+     */
+    private var planItems = ""
+
+    /** 上一次写出的计划正文（已去掉状态标记），用来识别「计划被改写了」。 */
+    private var lastPlanBody = ""
+
+    /**
+     * explorer 返回后还没有据此重新写计划。
+     *
+     * 探索的结论是「规划」的输入，不是「可以动手」的许可：探索完直接派 executor，
+     * 等于拿用户没看过的现状去改文件。计划已确认时不置位——那时探索只是给
+     * 已批准的计划补细节，不必再走一次确认。
+     */
+    private var exploredSincePlan = false
+
+    init {
+        // 必须放在上面几个字段的声明之后：初始化语句按书写顺序执行，
+        // 写在字段前面会被它们自己的初值（NONE / 空串）覆盖掉。
+        // 恢复出来的状态与「本进程一路跑下来」完全等价：闸门与推进只看这几处字段。
+        initialPlan?.takeUnless { it.isEmpty }?.let { restore(it) }
+    }
 
     override fun run(
         userInput: String,
@@ -95,6 +147,14 @@ class ReActAgent(
 
     /** 直接消费完整消息序列，不再追加任何消息；最后一条由调用方保证是 user。 */
     override fun runStream(messages: List<Message>): Flow<AgentStreamEvent> = flow {
+        // 上一轮以「计划待确认」收尾时，用户这条消息就是对计划的回应：解锁写操作。
+        // 框架读不出「同意/不同意」的语义，只保证「用户开口之前不许动工作区」；
+        // 不同意时用户的话会作为新输入被模型读到，它据此改写计划，状态又回到待确认。
+        if (planApproval == PlanApproval.PENDING) {
+            planApproval = PlanApproval.APPROVED
+            // 解锁同样要落盘：否则下一轮重启又退回「待确认」，用户已经回应过的事实丢了。
+            publishPlan()
+        }
         val conversation = messages.toMutableList()
         var steps = 0
         var answer = ""
@@ -114,10 +174,11 @@ class ReActAgent(
         var stopWith: String? = null
         // 本轮已附带的图片张数：图片每轮都随历史重发，不设上限时多次读图能把预算吃穿。
         var attachedImages = 0
-        // 工具是否已经给出过结论（如 project_dependencies 零命中 = 项目模型没同步）。
-        // 一旦有结论，本请求内后续的同类取证直接拦掉，不再白付一轮请求。
-        // 只记「有没有」，不存结论原文：原文已经在那条 tool 消息里，回贴一遍等于同一份证据付两次。
-        var conclusionReached = false
+        // 工具是否刚给出过结论（如 project_dependencies 零命中 = 项目模型没同步），记的是步号。
+        // 有结论时，紧接的同类取证直接拦掉，不再白付一轮请求；但只拦几步（CONCLUSION_WINDOW）：
+        // 永久封死等于把结论当成不可撤销的事实，用户中途重新导入了项目模型也再查不出新结果。
+        // 只存步号不存原文：原文已经在那条 tool 消息里，回贴一遍等于同一份证据付两次。
+        var conclusionStep = -1
         // 「同一目标」被取证的次数（见 targetKeyOf）：换个行范围/开关重查同一件事也算。
         val targetHits = HashMap<String, Int>()
         // 上一轮出现「同一目标反复查」：下一轮请求里注入换目标的提示。
@@ -202,7 +263,10 @@ class ReActAgent(
                 val times = (identicalCalls[key] ?: 0) + 1
                 identicalCalls[key] = times
                 // 结论短路：这条线索已经查到底，换个参数再查只是同一份证据的第二份拷贝。
-                val concluded = if (times >= REPEAT_SKIP_AT || !conclusionReached) {
+                // 超出窗口（CONCLUSION_WINDOW）后放行：模型已被告知一次，再坚持就走正常执行。
+                val concluded = if (times >= REPEAT_SKIP_AT || conclusionStep < 0 ||
+                    steps - conclusionStep > CONCLUSION_WINDOW
+                ) {
                     null
                 } else {
                     replyAfterConclusion(call)
@@ -227,6 +291,9 @@ class ReActAgent(
 
             // 计划闸门：本轮 todo_write 写出了更大的计划时，丢掉同一批里的写类调用。
             enforcePlanGate(toolCalls, pending, results)
+
+            // 审批闸门：计划还没被用户确认（或刚探索完、还没有计划）时，写操作一律不执行。
+            enforceApprovalGate(toolCalls, pending, results)
 
             // 同一目标的重复取证：`read_file` 分两次读同一个 .iml、`mvn -q` 换成 `mvn -o -q`
             // 重跑同一条命令——参数确实不同，逐字节判重兜不住，但拿到的仍是同一件事实。
@@ -253,12 +320,32 @@ class ReActAgent(
                 pending.forEachIndexed { k, i -> results[i] = computed[k] }
             }
 
-            // 记下本轮「线索已经查到底」：后续同类取证不再执行，直接告诉模型去回答，
-            // 而不是「再查一遍确认」。
-            if (!conclusionReached) {
-                toolCalls.forEachIndexed { index, _ ->
-                    if (results[index]?.conclusive == true) conclusionReached = true
+            // 计划、探索的状态在这里统一推进：结果回来了才知道它们是否真的落地。
+            advanceOrchestration(toolCalls, results)
+
+            // 探索结果后直接给出下一步：结论是规划的输入，不是开干许可（抢跑由审批闸门拦）。
+            toolCalls.forEachIndexed { index, call ->
+                val result = results[index] ?: return@forEachIndexed
+                if (result.ok && isExplorerDispatch(call) && planApproval != PlanApproval.APPROVED) {
+                    results[index] = result.copy(content = result.content + "\n\n" + EXPLORER_PLAN_NOTE)
                 }
+            }
+
+            // 结论刚出（窗口内）时跑编译/测试：补一句「这不能反证」的提醒。
+            // 实测模型为自证「代码没有 bug」把 57 个用例全跑一遍，换来的是一模一样的结论；
+            // 不拦（改动后确实需要验证），但必须说清它与 IDE 索引不是同一套。
+            if (conclusionStep >= 0 && steps - conclusionStep <= CONCLUSION_WINDOW) {
+                toolCalls.forEachIndexed { index, call ->
+                    val result = results[index] ?: return@forEachIndexed
+                    if (result.ok && isBuildSelfCheck(call)) {
+                        results[index] = result.copy(content = result.content + "\n\n" + SELF_CHECK_NOTE)
+                    }
+                }
+            }
+
+            // 记下「线索刚查到底」及其发生的步号：下一次结论会重置窗口，旧的自动过期。
+            toolCalls.forEachIndexed { index, _ ->
+                if (results[index]?.conclusive == true) conclusionStep = steps
             }
 
             // 结果指纹：参数微调后输出仍然一模一样（换端口重启、反复 404、同一份编译日志），
@@ -273,6 +360,10 @@ class ReActAgent(
                     anyNewInfo = true
                     return@forEachIndexed
                 }
+                // 工具自己声明过「零命中 / 零输出」：它确定但毫无新信息，既不算进展也不算指纹重复。
+                // 实测这个口子曾经让「搜不到 → 换个词再搜 → 仍搜不到」的来回每次都算一步进展，
+                // 停滞计数永远归零，于是白跑了六轮。
+                if (result.noNewInfo) return@forEachIndexed
                 val signature = call.name + '|' + normalizeFingerprint(result.content)
                 // 输出太短（空白、`done`、一句「命令执行成功（exit=0，无输出）」）同样算无信息：
                 // 这类结果无法证明有进展，却常常是整轮唯一的「收获」。
@@ -336,6 +427,8 @@ class ReActAgent(
                         ok = toolResult.ok,
                         arguments = call.arguments,
                         callId = call.id,
+                        // 改动前后全文只往界面上走：子代理的写操作也靠这里汇回主对话的变更卡片。
+                        changes = toolResult.changes,
                     ),
                 )
                 if (!toolResult.ok) {
@@ -451,16 +544,17 @@ class ReActAgent(
         conversation.takeWhile { it.role == Role.SYSTEM }.size
 
     /**
-     * 计划闸门：`todo_write` 写出更大的计划时，同一批工具调用里的写操作一律不执行。
+     * 同批闸门：`todo_write` 写出新计划（条目变多或正文改写）时，同一批工具调用里的写操作一律不执行。
      *
      * 为什么需要：提示词只是倾向，模型经常把 `todo_write` 和第一个 `apply_edit` 塞进同一批，
      * 计划还没等用户点头，文件已经改完——用户看到的「先列计划」只剩一句过程说明。
      *
-     * 为什么按「条目变多」而不是「出现 todo_write」：确认之后每一步都会在同一批里
-     * 勾掉一步再继续改文件，那属于已确认计划内的动作，拦下来只会白多一轮。
+     * 为什么按「计划变了」而不是「出现 todo_write」：确认之后每一步都会在同一批里
+     * 勾掉一步再继续改文件，那属于已确认计划内的动作，拦下来只会白多一轮；
+     * 但正文被改写成另一份计划时必须重新确认。
      *
-     * 只拦本轮、不设跨轮锁：真要拦住后续轮次，就得在计划未确认时一律拒写，
-     * 而模型不调 `ask_user` 时用户说「直接改」也无法解锁，会变成死锁。
+     * 这里只管「同一批」；跨批与跨轮的拦截在 [enforceApprovalGate]，
+     * 阈值与状态推进在 [advanceOrchestration]。
      */
     private fun enforcePlanGate(
         toolCalls: List<ToolCall>,
@@ -469,16 +563,21 @@ class ReActAgent(
     ) {
         val planCalls = toolCalls.filter { it.name == PLAN_TOOL }
         if (planCalls.isEmpty()) return
-        val itemCount = planCalls.maxOf { planItemCountOf(it.arguments) }
-        if (itemCount <= plannedItemCount) return
-        plannedItemCount = itemCount
+        val summary = planCalls.map { planSummaryOf(it.arguments) }.maxByOrNull { it.count } ?: return
+        // 与 [advanceOrchestration] 同一口径：条目变多或正文被改写都算「新计划」。
+        // 已跑完的计划是在收尾，同批的清理动作不该被拦。
+        val fresh = !summary.finished &&
+            (summary.count > plannedItemCount || summary.body != lastPlanBody)
+        if (!fresh) return
 
         val iterator = pending.iterator()
         while (iterator.hasNext()) {
             val index = iterator.next()
             val name = toolCalls[index].name
             // 白名单里的工具（含 todo_write / ask_user）照常执行：前者是闸门本身，后者正是解锁动作。
-            if (name in READ_ONLY_TOOLS) continue
+            // 例外是派发写类子代理：派发本身不改工作区，但 executor 的第一步就是改文件，
+            // 在这里放行等于让「先列计划、等用户确认」被一次 dispatch 绕过去。
+            if (name in READ_ONLY_TOOLS && !delegatesWrites(toolCalls[index])) continue
             iterator.remove()
             results[index] = ToolResult(
                 false,
@@ -488,19 +587,184 @@ class ReActAgent(
     }
 
     /**
-     * `todo_write` 参数里的计划条目数。
+     * 一次派发会不会真的改文件。
      *
-     * 只数、不解析内容：这里要判断的是「计划是不是变大了」，条目正文怎么改无关。
-     * 参数解不出就按 0 处理——拿不到计划就不设闸，宁可放过也不误拦。
+     * 只看子代理类型是否只读（[SubAgentType.readOnly]），不放行则交给计划闸门按写类处理：
+     * 新增写类子代理时不必再回来改这里的名单。
      */
-    private fun planItemCountOf(argumentsJson: String): Int = runCatching {
-        JsonParser.parseString(argumentsJson)
-            .asJsonObject.get("items")
-            ?.asString
-            .orEmpty()
-            .lineSequence()
-            .count { it.isNotBlank() }
-    }.getOrDefault(0)
+    private fun delegatesWrites(call: ToolCall): Boolean {
+        if (call.name != DISPATCH_SUBAGENT_TOOL) return false
+        return SubAgentType.fromId(argString(call.arguments, "type"))?.readOnly == false
+    }
+
+    /**
+     * 审批闸门：计划还没被用户确认时，写操作一律不执行。
+     *
+     * 与 [enforcePlanGate] 的分工：那道只管「同一批里刚出了新计划」，先拦住抢跑的写；
+     * 这道管「跨批、跨轮的整个待确认期」——explorer 返回后模型可以直接派 executor，
+     * 用户第一次看到计划时文件已经改完，只有把状态记住才拦得住。
+     *
+     * 为什么以「用户回应」解冻而不是解析「同意/不同意」：语义只有模型能判断，
+     * 框架只保证「用户开口之前不许动工作区」；这样也不会死锁——用户说「直接改」，
+     * 下一条消息就会解冻。
+     */
+    private fun enforceApprovalGate(
+        toolCalls: List<ToolCall>,
+        pending: MutableList<Int>,
+        results: Array<ToolResult?>,
+    ) {
+        val reason = when (planApproval) {
+            PlanApproval.PENDING -> APPROVAL_PENDING_NOTE
+            PlanApproval.NONE -> if (exploredSincePlan) EXPLORED_NOTE else return
+            PlanApproval.APPROVED -> return
+        }
+        val iterator = pending.iterator()
+        while (iterator.hasNext()) {
+            val index = iterator.next()
+            val call = toolCalls[index]
+            if (!writesWorkspace(call)) continue
+            iterator.remove()
+            results[index] = ToolResult(false, "本轮不执行 ${call.name}：$reason")
+        }
+    }
+
+    /**
+     * 这一步会不会改工作区。
+     *
+     * 用 [PROGRESS_TOOLS] 而不是「不在 [READ_ONLY_TOOLS] 里」：`run_command` / `run_tests`
+     * 在计划待确认阶段还要能跑（验证前提、看编译错误），它们不在白名单里，但并不改文件。
+     * `memory_write` 不碰工作区，且与计划审批无关：拦下来只会让模型把该记的结论丢掉。
+     */
+    private fun writesWorkspace(call: ToolCall): Boolean =
+        delegatesWrites(call) || (call.name in PROGRESS_TOOLS && call.name != MEMORY_TOOL)
+
+    /**
+     * 推进编排状态：新计划出来了没有、用户确认了没有、探索的结论用掉了没有。
+     *
+     * 只看成功的结果：`todo_write` 参数不合法时计划并没有落地，把它当成「已出新计划」
+     * 会让闸门永久停在待确认。
+     */
+    private fun advanceOrchestration(
+        toolCalls: List<ToolCall>,
+        results: Array<ToolResult?>,
+    ) {
+        var plan: PlanSummary? = null
+        var explored = false
+        toolCalls.forEachIndexed { index, call ->
+            val result = results[index] ?: return@forEachIndexed
+            if (!result.ok) return@forEachIndexed
+            when {
+                call.name == PLAN_TOOL -> plan = planSummaryOf(call.arguments)
+                isExplorerDispatch(call) -> explored = true
+            }
+        }
+        // 先记探索、再看计划：同一批里既有探索又有计划时，那份计划是在探索结果之前写下的，
+        // 不算「据此重新规划」；不过它紧接着会把状态置成待确认，仍然拦得住抢跑。
+        if (explored && planApproval != PlanApproval.APPROVED) exploredSincePlan = true
+        val summary = plan
+        if (summary == null) {
+            // 只探索、没写计划：这个标记单独就能让审批闸门拦下 executor，同样要落盘。
+            if (explored) publishPlan()
+            return
+        }
+        exploredSincePlan = false
+        if (summary.finished) {
+            // 计划全部勾完（或清空）＝这项任务收尾：下一个任务重新走「探索 → 计划 → 确认」。
+            planApproval = PlanApproval.NONE
+            plannedItemCount = 0
+            lastPlanBody = ""
+            planItems = ""
+        } else if (summary.count > plannedItemCount || summary.body != lastPlanBody) {
+            // 条目变多，或计划正文被改写：用户确认的是具体内容，改了就得重新确认。
+            // 只勾状态不触发——那属于同一份已确认计划内的推进，否则每执行一步都要问一次。
+            planApproval = PlanApproval.PENDING
+            plannedItemCount = summary.count
+            lastPlanBody = summary.body
+            planItems = summary.raw
+        } else {
+            plannedItemCount = summary.count
+            planItems = summary.raw
+        }
+        // 勾进度也算状态变化：[planItems] 就是 step 进度，重启后要能接着往下走。
+        publishPlan()
+    }
+
+    /**
+     * 从快照恢复编排状态。
+     *
+     * [plannedItemCount] 取当前计划的条目数：它原本表示「见过的最多条目数」，
+     * 而峰值没有落盘。偏小只会让下一份计划更容易被判成「新计划」，也就是多确认一次；
+     * 反过来偏大则会放过真正的抢跑——恢复只能往「多问」的方向错。
+     */
+    private fun restore(snapshot: PlanSnapshot) {
+        planItems = snapshot.items
+        planApproval = snapshot.approval
+        exploredSincePlan = snapshot.exploredSincePlan
+        val summary = summaryOfItems(snapshot.items)
+        plannedItemCount = summary.count
+        lastPlanBody = summary.body
+    }
+
+    /**
+     * 把当前状态交给调用方落盘。
+     *
+     * 吞掉异常：磁盘满、目录只读时也不能让一轮对话失败——宁可丢一次保存
+     * （退化成「重启后多问一遍」），不能把用户的请求打成错误。
+     */
+    private fun publishPlan() {
+        val snapshot = PlanSnapshot(planItems, planApproval, exploredSincePlan)
+        runCatching { onPlanChanged(snapshot) }
+    }
+
+    /** 这次派发是不是只读探索。 */
+    private fun isExplorerDispatch(call: ToolCall): Boolean =
+        call.name == DISPATCH_SUBAGENT_TOOL &&
+            SubAgentType.fromId(argString(call.arguments, "type")) == SubAgentType.EXPLORER
+
+    /** 一份计划的摘要。 */
+    private data class PlanSummary(
+        val count: Int,
+        val finished: Boolean,
+        /** 去掉状态标记后的正文，用来判断「计划是不是被改写了」。 */
+        val body: String,
+        /** 原始 items：落盘与恢复都靠它，进度就在标记里。 */
+        val raw: String,
+    )
+
+    /**
+     * `todo_write` 参数 → 计划摘要。
+     *
+     * 参数解不出就按空计划处理：拿不到计划就不设闸，宁可放过也不误拦。
+     */
+    private fun planSummaryOf(argumentsJson: String): PlanSummary = runCatching {
+        summaryOfItems(
+            JsonParser.parseString(argumentsJson)
+                .asJsonObject.get("items")
+                ?.asString
+                .orEmpty(),
+        )
+    }.getOrDefault(EMPTY_PLAN)
+
+    /**
+     * 计划原文 → 计划摘要。
+     *
+     * 条目数只看行数；[PlanSummary.finished] 只看行首状态标记（全部完成/取消或清空）。
+     * 恢复时走这里：磁盘上只有原文，没有派生值。
+     */
+    private fun summaryOfItems(items: String): PlanSummary {
+        val lines = items.lineSequence()
+            .map { it.trim().trimStart('-', '*', '•', ' ').trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        return PlanSummary(
+            count = lines.size,
+            finished = lines.all { line ->
+                line.startsWith("[x]", true) || line.startsWith("[✓]") || line.startsWith("[-]")
+            },
+            body = lines.joinToString("\n") { it.substringAfter(']', it).trim() },
+            raw = items,
+        )
+    }
 
     private fun runTool(call: ToolCall): ToolResult {
         if (readOnlyTools && call.name !in READ_ONLY_TOOLS) {
@@ -549,7 +813,9 @@ class ReActAgent(
         if (!isDependencyProbing(call)) return null
         return "这一步不必执行：$DEPENDENCY_TOOL 已经就这件事给出结论（见上文它的输出），" +
             "同类取证不会改变答案。请直接回答或动手改；需要用户在 IDE 里操作（如重新导入 Maven/Gradle）就说清；" +
-            "不要再读 .iml、不要去 ~/.m2 找 jar，也不要换过滤词再查。"
+            "不要再读 .iml、pom.xml、build.gradle，不要去 ~/.m2 找 jar，也不要换过滤词再查。" +
+            "（确实要改构建脚本就直接用 apply_edit，不必先整份读它。）" +
+            "例外：用户已重新导入项目模型时，重新调用一次 $DEPENDENCY_TOOL 才有意义。"
     }
 
     /**
@@ -563,9 +829,35 @@ class ReActAgent(
         val arguments = call.arguments.lowercase()
         return when (call.name) {
             "read_file", "search_code", "glob_files", "list_directory", "run_command" ->
-                DEPENDENCY_PROBE_MARKERS.any { it in arguments }
+                DEPENDENCY_PROBE_MARKERS.any { it in arguments } || isBulkBuildScriptRead(call, arguments)
             else -> false
         }
+    }
+
+    /**
+     * 是否在「整份读构建脚本」。
+     *
+     * `project_dependencies` 在 classpath 为空时已经把构建脚本里匹配到的声明附在结果末尾，
+     * 所以再整份读一遍 pom/build.gradle 是同一份证据的第二份拷贝（实测多付了 4.3k 字符）。
+     * 但带 `range`/`pattern` 的读、或在构建脚本里按关键字搜，问的是另一段具体内容
+     * （常见于准备改动它），这类放行——否则会把「改依赖」这类正常任务一起掐死。
+     */
+    private fun isBulkBuildScriptRead(call: ToolCall, arguments: String): Boolean =
+        call.name == "read_file" &&
+            BUILD_SCRIPT_MARKERS.any { it in arguments } &&
+            argString(call.arguments, "range") == null &&
+            argString(call.arguments, "pattern") == null
+
+    /**
+     * 是否属于「用编译/跑测试来证明代码没问题」的自证动作。
+     *
+     * 只用于在结论刚出时补提醒，不拦执行：改动后确实该跑一遍。
+     */
+    private fun isBuildSelfCheck(call: ToolCall): Boolean {
+        if (call.name == "run_tests") return true
+        if (call.name != "run_command") return false
+        val command = call.arguments.lowercase()
+        return BUILD_COMMAND_MARKERS.any { it in command }
     }
 
     /**
@@ -575,15 +867,20 @@ class ReActAgent(
      * - `read_file` 分两次读同一个文件（同一份 `.iml` 两次共 20k 字符），行范围不同；
      * - `run_command` 把 `mvn -o -q compile` 换成 `mvn -q compile` 重跑，参数不同、结论相同。
      *
-     * 只收「同一目标重复调用必然拿不到新信息」的读类与命令类工具。
-     * `search_code`、`glob_files` 的查询词本身就是不同的问题，不算同一目标；
-     * `read_file` 带 pattern 的读取同理——它问的是「这个关键字在不在」，与整份读不是同一件事。
+     * `read_file` 的目标只取路径、**不把 pattern 算进去**：整份读与「关键字在不在」
+     * 是同一文件的同一份证据，只是取的切面不同。实测把它们当成两个目标后，
+     * 同一份 89 行的配置类被读了三次仍判为「没重复」，第三次还把零命中当成了新发现。
+     * `search_code`、`glob_files` 的查询词本身就是不同的问题，不计入同一目标。
      */
     private fun targetKeyOf(call: ToolCall): String? = when (call.name) {
         "read_file", "read_image", "read_diagnostics", "file_outline" -> {
             val path = argString(call.arguments, "path")?.trim()?.replace('\\', '/')?.takeIf { it.isNotEmpty() }
-            val pattern = argString(call.arguments, "pattern")?.trim().orEmpty()
-            path?.let { call.name + '\u0001' + it + if (pattern.isEmpty()) "" else "\u0002" + pattern }
+            path?.let { call.name + '\u0001' + it }
+        }
+        "run_tests" -> {
+            // 全量与单类是两个目标；但同一个 target 连跑三遍必然是绕圈。
+            val target = argString(call.arguments, "target")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            call.name + '\u0001' + (target ?: TARGET_ALL)
         }
         "run_command" -> commandTargetOf(call.arguments)?.let { call.name + '\u0001' + it }
         else -> null
@@ -681,6 +978,27 @@ class ReActAgent(
         /** 第 N 次完全相同的调用判定为死循环，本轮结束后补一轮总结。 */
         private const val REPEAT_STOP_AT = 5
 
+        /**
+         * 工具给出结论后，结论短路只在这个步数窗口内生效。
+         *
+         * 取 3 而不是无限：窗口给「用户中途重新导入项目模型、需要再查一次」留出口——
+         * 永久封死会让这个请求彻底查不到新结果；而取 1 实测偏短：结论往往与一批
+         * 「再确认一下」的读取排在同一批，只拦紧接的一步时，后面照样把 pom / 测试 /
+         * 配置文件读满（实测一个「有什么 bug」花了 17 次工具调用）。
+         */
+        private const val CONCLUSION_WINDOW = 3
+
+        /** 结论刚出时跑编译/测试的提醒：构建工具通过与否与 IDE 索引无关。 */
+        private const val SELF_CHECK_NOTE =
+            "（提醒：这条结果不改变上文 project_dependencies 的结论——编译/测试走的是构建工具自己的依赖解析，" +
+                "与 IDE 索引是否同步无关。改过代码需要验证就继续；只为自证「代码没 bug」则不必再跑其它全量命令。）"
+
+        /** 识别构建/测试命令的关键词，用于给自证结果补提醒。 */
+        private val BUILD_COMMAND_MARKERS = listOf(
+            "mvn", "mvnw", "gradle", "javac", "go test", "npm test", "pnpm test", "yarn test",
+            "pytest", "dotnet test",
+        )
+
         /** 同一份结果指纹出现 N 次：先提示「没有新信息」。 */
         private const val RESULT_REPEAT_HINT_AT = 3
 
@@ -699,6 +1017,9 @@ class ReActAgent(
         /** 同一目标第 N 次取证：判定停滞，本轮结束后补一轮总结。 */
         private const val TARGET_REPEAT_STOP_AT = 5
 
+        /** `run_tests` 不带 target 时的目标名：全量测试与单类测试是两个不同的目标。 */
+        private const val TARGET_ALL = "all"
+
         /** 依赖清单工具名，与 `ProjectDependenciesTool` 的 `@ToolMeta(name)` 保持一致。 */
         private const val DEPENDENCY_TOOL = "project_dependencies"
 
@@ -709,6 +1030,16 @@ class ReActAgent(
          */
         private val DEPENDENCY_PROBE_MARKERS = listOf(
             "~/.m2", "/.m2", ".iml", "dependency:tree", "dependency:list", "jar tf", "unzip -l",
+        )
+
+        /**
+         * 构建脚本文件名：只看「整份读」这类取证（见 [isBulkBuildScriptRead]）。
+         *
+         * 实测漏了这一类，`project_dependencies` 报零依赖后紧接的一步就是整份读 pom，
+         * 而它要的那几条声明其实已经在工具输出里。
+         */
+        private val BUILD_SCRIPT_MARKERS = listOf(
+            "pom.xml", "build.gradle", "settings.gradle", "gradle.properties",
         )
 
         /**
@@ -745,6 +1076,26 @@ class ReActAgent(
         /** 计划工具名，与 `TodoWriteTool` 的 `@ToolMeta(name)` 保持一致。 */
         private const val PLAN_TOOL = "todo_write"
 
+        /** 空计划：解析失败或 items 为空时的统一哨兵。 */
+        private val EMPTY_PLAN = PlanSummary(0, false, "", "")
+
+        /** 长期记忆工具名，与 `MemoryWriteTool` 的 `@ToolMeta(name)` 保持一致。 */
+        private const val MEMORY_TOOL = "memory_write"
+
+        /** 计划刚写出、用户还没回应时，写操作的统一回执。 */
+        private const val APPROVAL_PENDING_NOTE =
+            "计划刚写出，用户还没有确认。先用 ask_user 把这份计划交给用户确认" +
+                "（问题如「按这个计划执行吗？」，选项「开始执行|先调整计划」），用户回应后才能动手。"
+
+        /** explorer 刚返回、还没有据此写计划时，写操作的统一回执。 */
+        private const val EXPLORED_NOTE =
+            "explorer 已经把现状查清，但还没有据此写计划。先用 todo_write 按探索结论写出分步计划，" +
+                "再用 ask_user 让用户确认，确认后才能动手。"
+
+        /** 探索结果后面的提醒：把「下一步是规划而不是开干」放在模型刚读完结论的位置。 */
+        private const val EXPLORER_PLAN_NOTE =
+            "（下一步：按这份结论用 todo_write 写出分步计划，再用 ask_user 让用户确认；确认之前不要改文件。）"
+
         /** 工具失败占位前缀：只用于识别并剔除，不进最终文案。 */
         private const val FAILURE_PREFIX = "工具执行失败: "
 
@@ -754,13 +1105,15 @@ class ReActAgent(
          * 判据是「不改动工作区」，而不是「完全不产生状态」：`todo_write` 只写计划、
          * `ask_user` 只问一句就结束本轮，两者都不碰文件，所以 Chat 模式下也应该可用
          * ——否则「先列计划、等用户确认」这条流程在只读模式里第一步就断了。
+         * `dispatch_subagent` 同理：派发本身不动文件，能不能改由子代理类型与 dispatch 侧
+         * 的 allowWrites 决定（Chat 模式只能派只读子代理）。
          */
         private val READ_ONLY_TOOLS = setOf(
             "read_file", "list_directory", "glob_files", "search_code",
             "find_symbol", "file_outline", "find_references", "read_diagnostics",
             "web_search", "fetch_url", "git_info", "library_api", "read_log",
             "read_image", "call_hierarchy", "list_tests", "list_run_configurations",
-            "project_dependencies", "todo_write", "ask_user",
+            "project_dependencies", "todo_write", "ask_user", DISPATCH_SUBAGENT_TOOL,
         )
 
         /**
@@ -783,7 +1136,9 @@ class ReActAgent(
          * 与 [READ_ONLY_TOOLS] 分开：只读只是「不改文件」，不代表并发安全。
          * `todo_write` 整份覆盖计划，同一轮并发两次谁最后落地不确定；
          * `ask_user` 本就要结束本轮，并发没有意义。两者一律串行。
+         * `dispatch_subagent` 也要串行：一个子代理自己要跑十几轮请求，
+         * 并发派三个只会让总耗时、token 和改文件的碰撞概率一起翻倍。
          */
-        private val PARALLEL_SAFE_TOOLS = READ_ONLY_TOOLS - setOf("todo_write", "ask_user")
+        private val PARALLEL_SAFE_TOOLS = READ_ONLY_TOOLS - setOf("todo_write", "ask_user", DISPATCH_SUBAGENT_TOOL)
     }
 }

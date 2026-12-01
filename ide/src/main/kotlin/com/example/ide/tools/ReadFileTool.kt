@@ -13,6 +13,7 @@ import java.nio.file.Path
     description = "读取文件内容。先定位再读取：大文件先用 search_code / find_symbol / list_directory 找到目标，" +
         "再用 range 只读需要的行（如 range=\"120-180\"）。不带 range 且文件超过 400 行时只返回前 400 行，" +
         "并提示下一段该用哪个 range。只想知道某个类名/坐标/关键字在不在时，用 pattern 搜串，不要整份读。" +
+        "正文每行都带 `L12: ` 行号，引用位置可直接照抄；整段复制给 apply_edit/edit_lines 也行，行号会自动去掉。" +
         "符号链接会在结果头注明指向，不用再读一遍目标文件。",
     icon = ToolIcons.READ_FILE,
     params = [
@@ -20,13 +21,14 @@ import java.nio.file.Path
         ToolParam(name = "path", description = "文件路径", required = true),
         ToolParam(
             name = "range",
-            description = "行范围，支持 \"120-180\"、\"120-\"、\"-180\"、\"42\"；省略表示从第 1 行开始读（超长会截断）",
+            description = "行范围，支持 \"120-180\"、\"120-\"、\"-180\"、\"42\"；省略表示从第 1 行开始读（超长会截断）；" +
+                "只给单行时会自动带上前后 40 行上下文，不用担心只拿到一行",
             required = false,
         ),
         ToolParam(
             name = "pattern",
-            description = "只返回包含该字符串的行（不区分大小写，可配 range 限定行段）。" +
-                "确认某个类名/坐标/关键字在不在文件里时用它，一行就够了，不要整份读",
+            description = "只返回包含该字符串的行（不区分大小写，可配 range 限定行段）；" +
+                "多个关键字用 | 连接表示「或」。确认某个类名/坐标/关键字在不在文件里时用它，一行就够了，不要整份读",
             required = false,
         ),
     ],

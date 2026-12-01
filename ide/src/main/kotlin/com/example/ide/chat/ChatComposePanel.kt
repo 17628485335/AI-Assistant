@@ -59,7 +59,9 @@ import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -73,6 +75,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
@@ -104,6 +107,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -115,8 +119,6 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.TransformedText
@@ -128,6 +130,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -136,12 +139,15 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.agent.AgentStreamEvent
+import com.example.core.agent.subagent.SubAgentType
+import com.example.core.llm.LlmClients
 import com.example.core.llm.LlmConfig
 import com.example.core.llm.LlmUsage
-import com.example.core.llm.OpenAiLlmClient
+import com.example.core.llm.LlmProtocol
 import com.example.core.message.HumanMessage
 import com.example.core.message.Message
 import com.example.core.message.Role
+import com.example.core.tool.ToolFileChange
 import com.example.core.tool.ToolIcons
 import com.example.core.tool.ToolSpec
 import com.example.core.session.ChatSessionStore
@@ -166,8 +172,9 @@ import com.example.ide.session.ChatSessionStoreService
 import com.example.ide.tools.AskUserTool
 import com.example.ide.tools.ImageSupport
 import com.example.ide.tools.TodoWriteTool
-import com.example.ide.tools.ToolPaths
-import com.example.ide.tools.ToolText
+import com.example.ide.tools.isThrowawayProbe
+import com.example.ide.tools.readFileText
+import com.example.ide.tools.writableFiles
 import com.example.ide.ui.SvgIcon
 import com.example.ide.ui.themeColor
 import com.example.ide.settings.LlmConfigurable
@@ -212,6 +219,7 @@ import org.jetbrains.jewel.intui.markdown.bridge.create
 import org.jetbrains.jewel.intui.markdown.bridge.styling.create
 import org.jetbrains.jewel.markdown.InlineMarkdown
 import org.jetbrains.jewel.markdown.Markdown
+import org.jetbrains.jewel.markdown.MarkdownBlock
 import org.jetbrains.jewel.markdown.rendering.DefaultInlineMarkdownRenderer
 import org.jetbrains.jewel.markdown.rendering.InlinesStyling
 import org.jetbrains.jewel.markdown.rendering.MarkdownBlockRenderer
@@ -444,8 +452,12 @@ class ChatComposePanel(private val project: Project) {
         // 不提供会在首帧渲染时抛 "No MarkdownStyling defined"。
         val styling = remember { buildMarkdownStyling() }
         // 只换行内渲染器：让行内代码带左右内边距，其余块级/行内行为保持默认。
+        // 外面再套一层「加入输入框」：最终回答里的每一段都能整段搬进输入框继续追问。
         val blockRenderer = remember(styling) {
-            MarkdownBlockRenderer.create(styling, emptyList(), InlineCodeChipRenderer())
+            AddableBlockRenderer(
+                delegate = MarkdownBlockRenderer.create(styling, emptyList(), InlineCodeChipRenderer()),
+                onAdd = model::addAnswerText,
+            )
         }
         ProvideMarkdownStyling(project, styling, markdownBlockRenderer = blockRenderer) {
             ChatScreen(this@ChatComposePanel, model, styling, blockRenderer)
@@ -574,6 +586,72 @@ private class UiSession(val id: String) {
      * 只留一行结论，所以除了待确认列表还要记住每处改动的处理结果。
      */
     val settledChanges = mutableStateMapOf<String, Boolean>()
+
+    // -----------------------------------------------------------------------
+    // 运行状态：每个会话各持一份
+    // -----------------------------------------------------------------------
+    // 以前这些是 ChatModel 上的全局字段（sending / sendingSessionId / agentPhase），
+    // 一次只允许一个会话跑。要支持并发后必须按会话分开：否则切到别的标签页
+    // 既看不见自己那轮的状态，也会把自己的状态写到别人的页面上。
+
+    /** 本会话是否有一轮正在执行（流式输出中）。 */
+    var generating by mutableStateOf(false)
+
+    /** 排队等待执行的提问：同一会话可以连续发多条，前一轮结束后自动接上下一条。 */
+    val queue = mutableStateListOf<QueuedTurn>()
+
+    /** 当前所处阶段（仅生成中有值）；消息列表底部与状态行据此显示进度。 */
+    var phase by mutableStateOf<AgentPhase?>(null)
+
+    /** 正在执行那一轮的取消句柄；null 表示当前还没有可取消的请求。 */
+    var indicator: ProgressIndicator? = null
+
+    /**
+     * 用户已经点了停止，但那一轮的任务还没拿到 indicator（启动初期或还在排队）。
+     *
+     * 不记下来的话，发送后立刻点停止会让取消落空，请求照跑不误。
+     */
+    var stopRequested: Boolean = false
+
+    /** 是否还有活：生成中或还有排队的提问。发送按钮、关闭/删除拦截都看这个。 */
+    val busy: Boolean get() = generating || queue.isNotEmpty()
+}
+
+/**
+ * 一条待发送的提问。
+ *
+ * 点击发送那一刻就把「输入框里的现场」全部快照下来（模式、引用路径、编辑器选区、图片），
+ * 而对话历史要等到真正轮到时才读（见 `startNextTurn`）：排在前面的那条回答会进入上下文，
+ * 语义与逐条手动发送完全一致。
+ */
+private class QueuedTurn(
+    val text: String,
+    val images: List<String>,
+    val mode: String,
+    /** 引用名 → 真实路径（发送时快照）：输入框随后会被清空，解析只能靠这份副本。 */
+    val mentionResolution: Map<String, String>,
+    /** 输入框里还留着的文件块名字（气泡高亮用），与 [mentionResolution] 同一时刻快照。 */
+    val mentionNames: List<String>,
+    /** 编辑器现场（当前文件 / 选区 / 诊断），同样只在点击那一刻可靠。 */
+    val editorSnapshot: TurnContextBuilder.EditorSnapshot?,
+)
+
+/**
+ * 一轮提问的展示引用。
+ *
+ * 每个 ReAct 轮次（LlmCallStarted）都会重置 [thinking] / [text]，
+ * 使新一轮的思考与文本追加到上一轮工具调用之后，严格保持
+ * 「深度思考 → 工具调用 → 最终返回」的先后顺序。
+ */
+private class RoundView(
+    val user: UiItem.User,
+    val startAt: Long,
+) {
+    /** 当前轮次的思考块；每轮独立，不跨轮合并。 */
+    var thinking: UiItem.Thinking? = null
+
+    /** 当前轮次的文本块：有工具调用时是过程说明，最后一轮是最终返回。 */
+    var text: UiItem.Assistant? = null
 }
 
 /** 消息流里的一个可视条目。工具/思考条目自带折叠状态。 */
@@ -639,6 +717,14 @@ private sealed interface UiItem {
          * 组件内状态会丢，历史恢复时新建 User 也天然回到折叠态。
          */
         var roundChangesExpanded by mutableStateOf(false)
+
+        /**
+         * 输入框上方「子代理」卡片的展开态；默认展开。
+         *
+         * 与 [todosExpanded] 同理挂在提问上：胶囊通常只有一两行，收起后反而要多点一次，
+         * 但用户手动收起的选择要能扛住离屏回收与切会话。
+         */
+        var subAgentsExpanded by mutableStateOf(true)
     }
 
     class Assistant(text: String, override val round: Int = 0) : UiItem {
@@ -679,6 +765,14 @@ private sealed interface UiItem {
 
         /** 写文件类工具的变更摘要（apply_patch 可能涉及多个文件）；执行完成后填充。 */
         var changes by mutableStateOf<List<FileChangeUi>>(emptyList())
+
+        /**
+         * 子代理改动清单的展开态；默认展开。
+         *
+         * 挂在工具卡上而不是组件内：LazyColumn 会回收离屏条目，
+         * 组件内状态会丢，用户刚点开的清单重建后又收起了。
+         */
+        var changesExpanded by mutableStateOf(true)
 
         /** 执行前记录的「绝对路径 → 旧内容」，只在后台线程读写。 */
         var pendingFiles: Map<String, String?> = emptyMap()
@@ -783,7 +877,6 @@ private class ChatModel(val project: Project) {
     var input by mutableStateOf(TextFieldValue(""))
     /** 输入框的纯文本，供发送/润色/占位符判断使用。 */
     val inputText: String get() = input.text
-    var sending by mutableStateOf(false)
 
     /**
      * 待发送的图片：输入框里的图片块名字 → data URL。
@@ -1019,16 +1112,6 @@ private class ChatModel(val project: Project) {
     var inputFocusTick by mutableStateOf(0)
         private set
 
-    /**
-     * 当前对话走到哪一步：等待模型 / 执行工具。
-     * null 表示没有进行中的对话，消息列表底部的状态提示随之隐藏。
-     */
-    var agentPhase by mutableStateOf<AgentPhase?>(null)
-        private set
-
-    /** 正在运行的会话 id；切换标签页后据此判断状态提示该不该显示。 */
-    val runningSessionId: String? get() = sendingSessionId
-
     /** 提示词润色请求进行中（按钮显示转圈、禁止重复触发）。 */
     var polishing by mutableStateOf(false)
 
@@ -1063,6 +1146,46 @@ private class ChatModel(val project: Project) {
     fun applySuggestion(text: String) {
         if (text.isEmpty()) return
         input = TextFieldValue(text, TextRange(text.length))
+    }
+
+    /**
+     * 把回答里的一段原文加进输入框。
+     *
+     * 落点是光标处（有选区时替换选区），前后按需补空行：搬过来的多半是一整段话或代码，
+     * 和上下文黏在同一行就会被当成同一段。加完把焦点交回输入框，接着补问题即可。
+     *
+     * 正文用 [QUOTED_ANSWER_OPEN] 包起来：这段话是模型上一轮说的，不是用户写的。
+     * 标签随消息原样进入 `<user_input>`，是模型区分两者的唯一依据；光标落在闭合标签之后，
+     * 用户接着打的就是自己的问题。
+     *
+     * @param asNewSession true 时先新开一个会话再放进去。草稿是全局一份，不清空的话
+     *   原来没写完的问句会被一起带到新会话里，看起来像「新对话继承了上一个话题」。
+     */
+    fun addAnswerText(text: String, asNewSession: Boolean) {
+        val snippet = text.trim()
+        if (snippet.isEmpty()) return
+        if (asNewSession) {
+            newSession()
+            input = TextFieldValue("")
+        }
+        val value = input
+        val raw = value.text
+        val start = value.selection.min.coerceIn(0, raw.length)
+        val end = value.selection.max.coerceIn(0, raw.length)
+        val before = raw.substring(0, start)
+        val after = raw.substring(end)
+        val lead = when {
+            before.isEmpty() -> ""
+            before.endsWith("\n\n") -> ""
+            before.endsWith("\n") -> "\n"
+            else -> "\n\n"
+        }
+        // 引用块后面固定留两行：光标停在那里，用户的提问天然与引用分开，不会混进标签里。
+        val tail = if (after.startsWith("\n")) "" else "\n\n"
+        val block = lead + quotedAnswerBlock(snippet) + tail
+        input = TextFieldValue(before + block + after, TextRange(before.length + block.length))
+        // 焦点交回输入框：光标停在引用块之后，不需要再点一下才能接着写。
+        inputFocusTick++
     }
 
     /**
@@ -1219,16 +1342,6 @@ private class ChatModel(val project: Project) {
     /** 当前运行模式：Craft（可改代码）/ Chat（只对话），同时作为 turn_context 的 Mode 字段。 */
     var mode by mutableStateOf("Craft")
 
-    private var indicator: ProgressIndicator? = null
-    /**
-     * 正在生成的会话 id（null = 空闲）。
-     *
-     * 必须是 Compose 状态：消息列表据此判断「这一轮是否还在流式」，
-     * 从而决定过程内容是保持展开还是收起。普通字段变化不触发重组，
-     * 收起时机会被拖到下一次无关重绘，看起来就是「没有自动折叠」。
-     */
-    private var sendingSessionId by mutableStateOf<String?>(null)
-
     /** 已经请求过自动标题的会话 id：每个标签页最多自动生成一次，避免多轮重复请求。 */
     private val autoTitleRequested = HashSet<String>()
 
@@ -1354,10 +1467,7 @@ private class ChatModel(val project: Project) {
         // 已选项依然高亮、其余选项依然禁用，而不是又变回一张待回答的卡片。
         restoreAskUserAnswers(session.items)
         // 完整历史（含 assistant/tool 消息）单独维护，供下一轮请求使用。
-        // 图片一并拼回：重启后的下一轮仍能「看到」之前那张图，不必让用户重贴。
-        session.messages += stored
-            .filter { it.kind == StoredMessage.KIND_MESSAGE }
-            .map { item -> item.toMessage(imagesByRecord[item].orEmpty()) }
+        session.messages += rebuildHistory(stored, imagesByRecord)
     }
 
     fun newSession() {
@@ -1382,8 +1492,8 @@ private class ChatModel(val project: Project) {
      */
     fun closeSession(index: Int) {
         val session = sessions.getOrNull(index) ?: return
-        if (session.id == sendingSessionId) {
-            notify("当前会话正在生成回复，请稍后再关闭")
+        if (session.busy) {
+            notify("该会话正在生成回复或还有排队消息，请先停止再关闭")
             return
         }
         val untouched = session.items.isEmpty() && session.messages.isEmpty() &&
@@ -1512,12 +1622,13 @@ private class ChatModel(val project: Project) {
      * 标签页必须跟着关：会话已不在索引里，[ChatSessionStore.appendMessages] 会直接丢弃后续写入，
      * 留着它只会得到一段「界面上还能聊、重启后全部消失」的对话。
      *
-     * 正在生成的那个会被拒绝：agent 还在往这个会话追加事件，文件删了之后
+     * 正在生成或还有排队消息的会话会被拒绝：agent 还在往这个会话追加事件，文件删了之后
      * 后续写入会落到空处，界面则停在一条已经不存在的话题上。
      */
     fun deleteHistorySession(sessionId: String) {
-        if (sessionId == sendingSessionId) {
-            notify("当前会话正在生成回复，请稍后再删除")
+        val target = sessions.firstOrNull { it.id == sessionId }
+        if (target != null && target.busy) {
+            notify("该会话正在生成回复或还有排队消息，请先停止再删除")
             return
         }
         val openIndex = sessions.indexOfFirst { it.id == sessionId }
@@ -1526,8 +1637,25 @@ private class ChatModel(val project: Project) {
         refreshHistory()
     }
 
+    /**
+     * 停止当前会话的生成。
+     *
+     * 停止也意味着「排队的也不要了」：只取消当前一轮、把队列留着的话，
+     * 取消后立刻又发下一条，看起来就是停不住。排队中的提问还没上屏
+     * （见 [startNextTurn]），丢掉它们不会在消息流里留下无人回答的气泡。
+     */
     fun stop() {
-        indicator?.cancel()
+        val session = activeSession
+        // 取消句柄可能还没就位（发送后立刻点停止）：先记下意图，任务启动时自己取消。
+        val indicator = session.indicator
+        if (indicator != null) {
+            indicator.cancel()
+        } else if (session.generating) {
+            session.stopRequested = true
+        }
+        val dropped = session.queue.size
+        session.queue.clear()
+        if (dropped > 0) notify("已取消当前轮次，并清掉 $dropped 条排队消息")
     }
 
     // -----------------------------------------------------------------------
@@ -1778,8 +1906,10 @@ private class ChatModel(val project: Project) {
      */
     fun polishPrompt() {
         if (polishing) return
-        if (sending) {
-            notify("正在生成回复，请稍后再润色")
+        // 只拦当前会话：别的标签页正在生成不影响这里润色草稿，
+        // 否则开着一个长任务就永远没法改下一句。
+        if (activeSession.generating) {
+            notify("当前会话正在生成回复，请稍后再润色")
             return
         }
         val draft = inputText.trim()
@@ -1800,12 +1930,13 @@ private class ChatModel(val project: Project) {
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, "润色提示词", true) {
             override fun run(indicator: ProgressIndicator) {
                 try {
-                    val client = OpenAiLlmClient(
+                    val client = LlmClients.create(
                         LlmConfig(
                             baseUrl = profile.baseUrl,
                             apiKey = profile.apiKey,
                             model = profile.name,
                             temperature = POLISH_TEMPERATURE,
+                            protocol = LlmProtocol.fromId(profile.protocol),
                         ),
                     )
                     val response = client.chat(
@@ -1860,6 +1991,8 @@ private class ChatModel(val project: Project) {
     ) {
         // 用户已经在写自己的下一句了，再猜一遍既无用也打扰。
         if (inputText.isNotBlank()) return
+        // 队列里还有下一条：用户已经决定了下一句是什么，不必猜。
+        if (session.queue.isNotEmpty()) return
         // 已经切到别的会话：这次结果注定会被丢弃，不必为没人看的对话付钱。
         if (session.id != activeSession.id) return
         val generation = ++suggestionGeneration
@@ -1876,7 +2009,7 @@ private class ChatModel(val project: Project) {
                     "tools=${TokenCounter.estimateTools(tools, profile.name)}",
             )
             val response = runCatching {
-                OpenAiLlmClient(
+                LlmClients.create(
                     LlmConfig(
                         baseUrl = profile.baseUrl,
                         apiKey = profile.apiKey,
@@ -1884,6 +2017,7 @@ private class ChatModel(val project: Project) {
                         temperature = SUGGEST_TEMPERATURE,
                         timeoutSeconds = SUGGEST_TIMEOUT_SECONDS,
                         maxTokens = SUGGEST_MAX_TOKENS,
+                        protocol = LlmProtocol.fromId(profile.protocol),
                     ),
                 ).chat(messages, tools)
             }.getOrNull()
@@ -1911,7 +2045,7 @@ private class ChatModel(val project: Project) {
      * 首次提问后为当前标签页自动生成标题（不超过 15 字）。
      *
      * 只针对「标题仍是默认值 + 本会话只有一条用户消息」的情况，并且每个会话只请求一次。
-     * 请求走独立后台线程、不占用 [sending]；失败或缺 API Key 时静默保留默认标题，
+     * 请求走独立后台线程、不占用 [UiSession.generating]；失败或缺 API Key 时静默保留默认标题，
      * 不影响正在进行的对话。结果回来时若标题已被改动（用户手动切换会话等），不再覆盖。
      */
     private fun generateSessionTitle(session: UiSession, firstUserText: String) {
@@ -1979,19 +2113,24 @@ private class ChatModel(val project: Project) {
         }
         ApplicationManager.getApplication().executeOnPooledThread {
             val title = runCatching {
-                val client = OpenAiLlmClient(
+                val client = LlmClients.create(
                     LlmConfig(
                         baseUrl = profile.baseUrl,
                         apiKey = profile.apiKey,
                         model = profile.name,
                         temperature = TITLE_TEMPERATURE,
+                        protocol = LlmProtocol.fromId(profile.protocol),
                     ),
                 )
                 cleanSessionTitle(
                     client.chat(
                         listOf(
                             Message.system(TITLE_SYSTEM_PROMPT),
-                            Message.user(firstUserText.take(TITLE_INPUT_CHARS)),
+                            // 引用块是上一轮的原文：标题要概括的是用户问的什么，别把标签带进去。
+                            Message.user(
+                                splitQuotedAnswers(firstUserText).first.take(TITLE_INPUT_CHARS)
+                                    .ifBlank { firstUserText.take(TITLE_INPUT_CHARS) },
+                            ),
                         ),
                     ).content,
                 )
@@ -2018,10 +2157,6 @@ private class ChatModel(val project: Project) {
      * 气泡保持简短，模型仍能同时看到文件路径与行号。
      */
     fun submitSelection(snippet: CodeSelection, prompt: String?, editMode: Boolean) {
-        if (sending) {
-            notify("正在生成回复，请稍后再试")
-            return
-        }
         // 先登记选区：用户随后点进输入框时编辑器选区会消失，这一轮仍要带上这段代码。
         // 同一文件同一区间重复添加时只保留最新一份（内容以本次采集为准）。
         pendingSelections.removeAll {
@@ -2082,7 +2217,6 @@ private class ChatModel(val project: Project) {
      *         卡片不应进入「已选择」状态。
      */
     fun answerQuestion(option: String): Boolean {
-        if (sending) return false
         if (inputText.isNotBlank()) {
             val text = input.text
             val prefix = if (text.isNotEmpty() && !text.last().isWhitespace()) " " else ""
@@ -2101,7 +2235,6 @@ private class ChatModel(val project: Project) {
      * 否则主输入框里残留的半句话会把刚写好的答案挡在外面。
      */
     fun submitAnswer(text: String): Boolean {
-        if (sending) return false
         val answer = text.trim()
         if (answer.isEmpty()) return false
         // 与 send() 同一道门栏：缺 Key 时什么也没发生，卡片不能因此锁死。
@@ -2137,13 +2270,25 @@ private class ChatModel(val project: Project) {
         tool.answer = askUserAnswerOf(tool, answer.trim())
     }
 
+    /**
+     * 发送当前输入框里的提问。
+     *
+     * 不再等上一轮结束：提问先入本会话的队列，会话空闲时立刻开始，
+     * 否则按顺序等前一轮收尾后自动接上（见 [startNextTurn]）。
+     * 于是不同标签页可以同时跑，同一标签页也能连发多条。
+     */
     fun send() {
         // 图片块只是输入框里的占位：发出去的是图片本身，正文里把 `@截图.png` 抹掉，
         // 否则模型会去找一个不存在的文件（也会被当成文件引用）。
         val text = textWithoutImageChips(inputText.trim())
         // 只贴图不写字也是合法提问（「这个界面哪里不对」）。
         val images = imagesIn(inputText)
-        if ((text.isEmpty() && images.isEmpty()) || sending) return
+        if (text.isEmpty() && images.isEmpty()) return
+        val settings = LlmSettings.getInstance().settings
+        if (settings.getActiveModel().apiKey.isBlank()) {
+            notify("请先在设置中配置模型 API Key")
+            return
+        }
         // 图片随本轮用户消息按多模态 parts 发出（见 BaseOpenAiCompatibleClient.messageToJson）。
         // 只记张数与体积，不记内容：排查「模型说看不到图」时先看这一行。
         if (images.isNotEmpty()) {
@@ -2151,39 +2296,81 @@ private class ChatModel(val project: Project) {
                 "round request: images=${images.size} base64=${images.sumOf { it.length }} chars=${text.length}",
             )
         }
-        val settings = LlmSettings.getInstance().settings
-        val profile = settings.getActiveModel()
-        if (profile.apiKey.isBlank()) {
-            notify("请先在设置中配置模型 API Key")
-            return
-        }
 
         val session = activeSession
-        // 这一句同样是上一条 ask_user 的答案（包括手动输入的自由回答）：
-        // 不标记的话，卡片会一直停在「等你回答」，选项还能再点一次。
-        settlePendingAskUser(session, text)
-        // 新一轮开始：上一轮留在输入框上方的计划/变更卡片到此为止（上一轮成为「非最后一段」，
-        // 它的变更会在本轮落盘时归档成消息流里的折叠块），清空待确认列表与本轮处理结果后重新累积。
-        session.pendingChanges.clear()
-        session.settledChanges.clear()
-        val view = addRound(session, text, images)
+        // 输入框的现场全部先快照：入队后输入框立刻清空，轮到这一条时这些值早已不在。
+        // 编辑器快照同样只在此刻可靠：用户点进输入框后编辑器选区就消失了。
+        val liveSnapshot = TurnContextBuilder.captureEditor(
+            project,
+            TurnContextBuilder.Options(mode = ConversationContextBuilder.normalizeMode(mode)),
+        )
+        val turn = QueuedTurn(
+            text = text,
+            images = images,
+            mode = mode,
+            mentionResolution = HashMap(mentionResolution),
+            mentionNames = mentionNames,
+            editorSnapshot = editorSnapshotWith(liveSnapshot),
+        )
+        // 这条消息已经入队：输入框、候选、图片块、引用表全部消费掉。
         input = TextFieldValue("")
         // 上一轮的候选是给上一轮提问准备的，新一轮一开始就作废；在飞的预测也一并失效。
         suggestions = emptyList()
         suggestionGeneration++
         // 图片已随本轮消息发出：清空待发送列表（含图片块的数据），避免下一轮重复带上同一张图。
         imageChips.clear()
-        sending = true
-        sendingSessionId = session.id
-        // 刚发出请求，立刻进入「等待模型响应」；后续由事件流切换。
-        agentPhase = AgentPhase.WaitingModel
-        // 发送后强制把列表滚到底部，保证刚发出的提问与流式回答可见。
+        mentionResolution.clear()
+        pendingSelections.clear()
+        session.queue += turn
+        // 发送后强制把列表滚到底部，保证刚发出的提问可见。
+        scrollToBottomTick++
+        startNextTurn(session)
+    }
+
+    /**
+     * 取队首的一条开始执行；已经在跑或队列为空时什么也不做。
+     *
+     * 提问气泡在这里才加进消息流，而不是点击发送时：`orderedItems` 遇到新的提问
+     * 就会把上一轮的过程/回答归到它前面，提前插入会让前一轮的回答看起来属于下一条提问。
+     * 点击后的即时反馈由输入框上方的「N 条消息排队中」承担。
+     *
+     * 只在 EDT 上调用（发送、轮末收尾、取消都发生在 EDT），队列本身不必加锁。
+     */
+    private fun startNextTurn(session: UiSession) {
+        if (session.generating) return
+        val turn = session.queue.removeFirstOrNull() ?: return
+        session.generating = true
+        session.stopRequested = false
+        session.phase = AgentPhase.WaitingModel
+        // 带着前一条的回答重新取一次历史，与逐条手动发送完全一致。
+        val view = addRound(session, turn.text, turn.images, turn.mentionNames, turn.mentionResolution)
         scrollToBottomTick++
         // 首次提问后异步生成标签页标题；独立请求，不阻塞本轮回答。
-        if (text.isNotBlank()) generateSessionTitle(session, text)
+        if (turn.text.isNotBlank()) generateSessionTitle(session, turn.text)
+        runTurn(session, turn, view)
+    }
 
+    /**
+     * 执行一条已经入队的提问。
+     *
+     * 历史在这里才读：排在前面的那条回答已经写回 session.messages，
+     * 语义与逐条手动发送完全一致。模型配置同样现取：排队期间用户可能换了模型。
+     */
+    private fun runTurn(session: UiSession, turn: QueuedTurn, view: RoundView) {
+        val text = turn.text
+        val images = turn.images
+        val settings = LlmSettings.getInstance().settings
+        val profile = settings.getActiveModel()
+        // 这一句同样是上一条 ask_user 的答案（包括手动输入的自由回答）：
+        // 不标记的话，卡片会一直停在「等你回答」，选项还能再点一次。
+        // 放在执行时而不是点击时判断：排队期间前面那轮可能才刚产出 ask_user 卡片。
+        settlePendingAskUser(session, text)
+        // 新一轮开始：上一轮留在输入框上方的计划/变更卡片到此为止（上一轮成为「非最后一段」，
+        // 它的变更会在本轮落盘时归档成消息流里的折叠块），清空待确认列表与本轮处理结果后重新累积。
+        session.pendingChanges.clear()
+        session.settledChanges.clear()
         val agent = AgentPoolService.getInstance(project)
-            .agent(settings, readOnly = mode.equals("Chat", ignoreCase = true))
+            .agent(settings, readOnly = turn.mode.equals("Chat", ignoreCase = true), owner = session.id)
         // 用完整历史（含 assistant / tool 消息），不能用视图条目拼。
         // 注意：本轮用户消息要等 turn_context 渲染完再写入，保证「写进历史的内容 === 请求里的内容」，
         // 这样历史只追加不重写，前缀缓存才能逐轮命中。
@@ -2194,24 +2381,22 @@ private class ChatModel(val project: Project) {
         val inputNote = InputGuard.noteIfAmbiguous(text)
         // 引用解析不能在 EDT 上做：只写文件名时要在工程索引里找同名文件，
         // 而 ProjectFileIndex.iterateContent 会触发 SlowOperations 报错（一次发送能刷一屏 SEVERE）。
-        // 这里只快照名字表，真正的解析放到下面 Task 的后台线程。
-        val mentionResolutionSnapshot = HashMap(mentionResolution)
-        // 输入框已清空，引用块随之消失；名字表同步清掉，避免下一次输入被误认成文件块。
-        mentionResolution.clear()
-        // 只用它的「当前文件 / 选区 / 诊断」：mentionedFiles 既不参与采集，也不进这份快照，
-        // 不能为了填这个字段提前在 EDT 上解析引用。
-        val liveSnapshot = TurnContextBuilder.captureEditor(
-            project,
-            TurnContextBuilder.Options(mode = ConversationContextBuilder.normalizeMode(mode)),
-        )
-        // 右键菜单带来的选区优先于实时采集：用户点进输入框后编辑器选区已经消失，
-        // 只有点击菜单那一刻的快照还留着这段代码；多段引用会全部带上。
-        val editorSnapshot = editorSnapshotWith(liveSnapshot)
-        pendingSelections.clear()
+        // 这里只取点击发送那一刻的快照，真正的解析放到下面 Task 的后台线程。
+        val mentionResolutionSnapshot = turn.mentionResolution
+        // 只用它的「当前文件 / 选区 / 诊断」：mentionedFiles 既不参与采集，也不进这份快照。
+        val editorSnapshot = turn.editorSnapshot
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Praxis", true) {
             override fun run(indicator: ProgressIndicator) {
-                this@ChatModel.indicator = indicator
+                // 取消句柄挂在会话上：切到别的标签页也能停掉自己那一轮。
+                // 停止可能比任务启动更早，那时只能先记下意图，这里补一次取消。
+                uiLater {
+                    session.indicator = indicator
+                    if (session.stopRequested) {
+                        session.stopRequested = false
+                        indicator.cancel()
+                    }
+                }
                 // 后台解析 @ 引用：只有这里可以安全地遍历工程索引（EDT 上会报 SlowOperations）。
                 val mentionPaths = mentionedPaths(project, text, mentionResolutionSnapshot)
                 val processRecords = mutableListOf<StoredMessage>()
@@ -2245,7 +2430,7 @@ private class ChatModel(val project: Project) {
                         history = history,
                         // 摘要单独存文件：每个会话一份、可覆写，重启后拼回同一份上下文。
                         summary = store.readSummary(session.id),
-                        mode = mode,
+                        mode = turn.mode,
                         mentionedFiles = mentionPaths,
                         editorSnapshot = editorSnapshot,
                         inputNote = inputNote,
@@ -2299,7 +2484,7 @@ private class ChatModel(val project: Project) {
                                     // 新一轮从空白开始：保证本轮内容追加在上一轮工具调用之后。
                                     view.thinking = null
                                     view.text = null
-                                    uiLater { agentPhase = AgentPhase.WaitingModel }
+                                    uiLater { session.phase = AgentPhase.WaitingModel }
                                 }
 
                                 is AgentStreamEvent.ThinkingToken -> {
@@ -2383,7 +2568,7 @@ private class ChatModel(val project: Project) {
                                 }
 
                                 is AgentStreamEvent.ToolCallStarted -> {
-                                    uiLater { agentPhase = AgentPhase.RunningTool }
+                                    uiLater { session.phase = AgentPhase.RunningTool }
                                     val key = event.callId.ifBlank { "${event.name}#$round" }
                                     pendingTools[key] = event.name to event.arguments
                                     val tool = UiItem.Tool(event.name, event.arguments, round)
@@ -2395,7 +2580,7 @@ private class ChatModel(val project: Project) {
 
                                 is AgentStreamEvent.ToolExecuted -> {
                                     // 工具跑完就回到等待模型：下一轮要么继续调工具，要么给最终回答。
-                                    uiLater { agentPhase = AgentPhase.WaitingModel }
+                                    uiLater { session.phase = AgentPhase.WaitingModel }
                                     // 键必须与 ToolCallStarted 写入时完全一致：callId 为空时用的是合成键，
                                     // 否则正常完成的工具会残留在 pendingTools 里，catch 分支再补一条「未执行完成」。
                                     pendingTools.remove(event.callId.ifBlank { "${event.name}#$round" })
@@ -2404,7 +2589,13 @@ private class ChatModel(val project: Project) {
                                     val target = uiTools.remove(event.callId.ifBlank { "${event.name}#$round" })
                                     // 在后台算好 diff，避免 EDT 上读文件；结果同时挂在工具卡片和落库记录上，
                                     // 会话恢复后「本轮变更」折叠块才有内容可回看。
-                                    val changes = if (target != null && event.ok) computeFileChanges(project, target) else emptyList()
+                                    // 子代理的写操作发生在它自己的上下文里，主对话没有「执行前」的副本：
+                                    // 这部分改动只能用它带回来的前后内容算（见 watchFileChanges）。
+                                    val changes = when {
+                                        event.changes.isNotEmpty() -> subAgentChanges(project, event.name, event.changes)
+                                        target != null && event.ok -> computeFileChanges(project, target)
+                                        else -> emptyList()
+                                    }
                                     processRecords += StoredMessage.tool(
                                         name = event.name,
                                         arguments = event.arguments,
@@ -2419,8 +2610,14 @@ private class ChatModel(val project: Project) {
                                         target?.ok = event.ok
                                         if (changes.isNotEmpty()) {
                                             target?.changes = changes
-                                            // 输入框上方的汇总卡片：同一次会话里的变更按文件合并。
-                                            mergeChanges(session.pendingChanges, changes)
+                                            // 子代理带回来的改动只留在它自己的卡片上：那是独立上下文里改的，
+                                            // 主对话没有它的执行前快照，「保留/撤销」也无从判断。
+                                            // 主对话自己的写工具没有 changes（走 pendingFiles 那条路），
+                                            // 所以 event.changes 非空就等于「这批改动来自子代理」。
+                                            if (event.changes.isEmpty()) {
+                                                // 输入框上方的汇总卡片：同一次会话里的变更按文件合并。
+                                                mergeChanges(session.pendingChanges, changes)
+                                            }
                                         }
                                     }
                                 }
@@ -2565,14 +2762,21 @@ private class ChatModel(val project: Project) {
                     val roundRecords = newMessages
                         .filterNot { it === assembled.userMessage }
                         .filterNot { it is HumanMessage && it.synthetic }
+                        // 工具结果已由 processRecords 里的 kind=tool 记录落盘（内容逐字节相同），
+                        // 这里再写一份会让每条工具结果存两遍；恢复时按 toolCallId 从那份记录展开。
+                        .filterNot { it.role == Role.TOOL }
                     // 最终回答挂上用量快照：回复底部的 token / 耗时 chip 重启后靠它还原。
                     // 其余消息（提问、工具、过程说明）没有 chip，不必多存一份。
                     val answerRecordIndex = roundRecords.indexOfLast { it.role == Role.ASSISTANT }
                     store.appendMessages(
                         session.id,
                         processRecords + roundRecords.mapIndexed { index, message ->
-                            message.toStored().also { stored ->
-                                if (index == answerRecordIndex) stored.usage = answerStoredUsage
+                            // 轮次只挂在最终回答上：恢复后的「第 N 轮」标题与摘要里的
+                            // 「N 次模型调用」都靠它；其余消息的轮次已由 thinking / tool 投影记录，
+                            // 两条投影各记一次会让同一个轮次被算两次。
+                            val isAnswer = index == answerRecordIndex
+                            message.toStored(round = if (isAnswer) round else 0).also { stored ->
+                                if (isAnswer) stored.usage = answerStoredUsage
                             }
                         },
                     )
@@ -2601,7 +2805,7 @@ private class ChatModel(val project: Project) {
                     // 部分正文已经落成过程说明时，历史里仍然需要这一条：过程说明不进历史。
                     val notice = if (canceled) "已取消" else "调用失败: ${e.message ?: e.javaClass.simpleName}"
                     val noticeInHistory = Message.assistant(notice)
-                    processRecords += noticeInHistory.toStored()
+                    processRecords += noticeInHistory.toStored(round = round)
                     if (processRecords.isNotEmpty()) {
                         runCatching { store.appendMessages(session.id, processRecords) }
                     }
@@ -2618,11 +2822,13 @@ private class ChatModel(val project: Project) {
                     }
                 } finally {
                     uiLater {
-                        sending = false
-                        sendingSessionId = null
-                        this@ChatModel.indicator = null
-                        // 对话结束（成功/失败/取消）都要移除状态提示。
-                        agentPhase = null
+                        session.generating = false
+                        session.phase = null
+                        session.indicator = null
+                        session.stopRequested = false
+                        // 队列里还有就接着跑下一条：同会话的多条提问按顺序执行，
+                        // 历史在轮到它时才读，前一条的回答已经进入上下文。
+                        startNextTurn(session)
                     }
                 }
             }
@@ -2631,27 +2837,20 @@ private class ChatModel(val project: Project) {
 
     
     /**
-     * 一轮提问的展示引用。
+     * 把一条提问加进消息流。
      *
-     * 每个 ReAct 轮次（LlmCallStarted）都会重置 [thinking] / [text]，
-     * 使新一轮的思考与文本追加到上一轮工具调用之后，严格保持
-     * 「深度思考 → 工具调用 → 最终返回」的先后顺序。
+     * 引用名单与真实路径都由调用方传入：[send] 会在入队后立刻清空输入框里的
+     * `mentionResolution`，等真正轮到这一条时已经取不到；气泡又靠它们才能把
+     * `@Foo.kt` 还原成文件块并跳到正确路径。
      */
-    private class RoundView(
-        val user: UiItem.User,
-        val startAt: Long,
-    ) {
-        /** 当前轮次的思考块；每轮独立，不跨轮合并。 */
-        var thinking: UiItem.Thinking? = null
-
-        /** 当前轮次的文本块：有工具调用时是过程说明，最后一轮是最终返回。 */
-        var text: UiItem.Assistant? = null
-    }
-
-    private fun addRound(session: UiSession, text: String, images: List<String> = emptyList()): RoundView {
-        // 快照引用名单与真实路径：send() 里随后会清空 mentionResolution，
-        // 气泡再想高亮、想跳转到具体文件就没有依据了。
-        val user = UiItem.User(text, images, mentionNames, HashMap(mentionResolution))
+    private fun addRound(
+        session: UiSession,
+        text: String,
+        images: List<String> = emptyList(),
+        names: List<String> = mentionNames,
+        paths: Map<String, String> = HashMap(mentionResolution),
+    ): RoundView {
+        val user = UiItem.User(text, images, names, paths)
         session.items += user
         // 不再预置空的 Assistant 占位：条目按事件真实顺序追加，
         // 否则最终返回会固定出现在思考/工具之前。
@@ -2824,40 +3023,221 @@ private class InlineCodeChipRenderer : DefaultInlineMarkdownRenderer(emptyList()
 }
 
 /**
- * 过程说明的轻量行内渲染：只把反引号包住的代码名词套上 [inlineCodeStyle]。
+ * 引用块标签：从回答里搬进输入框的正文包在里面。
+ *
+ * 为什么需要它：`<user_input>` 里只有一层纯文本时，「这段是模型自己上轮说的」
+ * 与「用户本人的要求」在字面上无从区分，模型容易把转载的内容当成用户的指示。
+ * 标签只加在插入一侧，用户手打的文字不受影响。
+ */
+private const val QUOTED_ANSWER_OPEN = "<quoted_answer>"
+private const val QUOTED_ANSWER_CLOSE = "</quoted_answer>"
+
+/** 包一层引用块；换行放在标签内侧，正文与标签不会粘在同一行。 */
+private fun quotedAnswerBlock(snippet: String): String =
+    "$QUOTED_ANSWER_OPEN\n$snippet\n$QUOTED_ANSWER_CLOSE"
+
+/**
+ * 最终回答里「把这一段加入输入框」的开关。
+ *
+ * 默认关：同一个渲染器还服务设置页、帮助卡片等其它 Markdown 场景，那里不该长出按钮。
+ * 只有最终回答的 Markdown 会把这块打开。
+ */
+private val LocalComposerAppendable = compositionLocalOf { false }
+
+/** 段落右侧给「加入输入框」按钮留的宽度：常驻占位，悬停显隐时不挤动文字。 */
+private val appendGutter: Dp = 22.dp
+
+/**
+ * 给最终回答的每个顶层块套一个「加入输入框」入口。
+ *
+ * 只覆盖顶层 `render(block, …)`：列表项、引用块内部的段落仍交给 Jewel 自己递归渲染，
+ * 按钮的粒度和人的阅读单位对齐——一段话、一个代码块、一整个列表。
+ */
+private class AddableBlockRenderer(
+    private val delegate: MarkdownBlockRenderer,
+    private val onAdd: (String, Boolean) -> Unit,
+) : MarkdownBlockRenderer by delegate {
+
+    @Composable
+    override fun render(
+        block: MarkdownBlock,
+        tight: Boolean,
+        onUrlClick: (String) -> Unit,
+        onTextClick: () -> Unit,
+        modifier: Modifier,
+    ) {
+        // 只有最终回答里的块才值得单独搬走；别处的 Markdown 保持原样。
+        val appendable = LocalComposerAppendable.current
+        val text = remember(block, appendable) {
+            if (appendable) blockToComposerText(block) else null
+        }
+        if (text.isNullOrBlank()) {
+            delegate.render(block, tight, onUrlClick, onTextClick, modifier)
+            return
+        }
+        val interaction = remember { MutableInteractionSource() }
+        val hovered by interaction.collectIsHoveredAsState()
+        Box(Modifier.fillMaxWidth().hoverable(interaction)) {
+            // 原 modifier 交给内容而不是外层 Box：块间距、列表缩进都挂在它上面，
+            // 换到外层会让每次包裹都多走一遍 padding。
+            delegate.render(
+                block,
+                tight,
+                onUrlClick,
+                onTextClick,
+                modifier.fillMaxWidth().padding(end = appendGutter),
+            )
+            // 按钮叠在块右上角：位置固定、不随段落高度变化，也不会在悬停时把文字挤走。
+            AppendToComposerButton(
+                text = text,
+                onAdd = onAdd,
+                visible = hovered,
+                modifier = Modifier.align(Alignment.TopEnd),
+            )
+        }
+    }
+}
+
+/**
+ * 把一个渲染块还原成能贴进输入框的文本。
+ *
+ * 拿到的是解析后的模型而不是源码：`**`、`>` 这类标记已经并进节点，
+ * 这里按节点重新拼一份「读起来等价」的文本；代码块取原样内容，不带围栏。
+ * 返回 null 的块（分割线等）不值得单独搬走，也就不挂按钮。
+ */
+private fun blockToComposerText(block: MarkdownBlock): String? = when (block) {
+    is MarkdownBlock.Paragraph -> inlineToComposerText(block.inlineContent)
+    is MarkdownBlock.Heading -> inlineToComposerText(block.inlineContent)
+    is MarkdownBlock.CodeBlock -> block.content.trimEnd()
+    is MarkdownBlock.ListBlock -> block.children
+        .mapNotNull { listItemToComposerText(it) }
+        .joinToString("\n\n")
+    is MarkdownBlock.BlockQuote -> block.children
+        .mapNotNull { blockToComposerText(it) }
+        .joinToString("\n\n")
+    else -> null
+}?.takeIf { it.isNotBlank() }
+
+/** 列表项：内部是一串块，拼回一条（多条子块之间保留换行，不丢层级）。 */
+private fun listItemToComposerText(item: MarkdownBlock.ListItem): String? = item.children
+    .mapNotNull { blockToComposerText(it) }
+    .takeIf { it.isNotEmpty() }
+    ?.joinToString("\n")
+
+/** 行内节点回拼：代码名词保留反引号，强调标记丢掉，链接只要文字。 */
+private fun inlineToComposerText(nodes: List<InlineMarkdown>): String = buildString {
+    nodes.forEach { node ->
+        when (node) {
+            is InlineMarkdown.Text -> append(node.content)
+            is InlineMarkdown.Code -> append('`').append(node.content).append('`')
+            is InlineMarkdown.Link -> append(inlineToComposerText(node.inlineContent))
+            is InlineMarkdown.Emphasis -> append(inlineToComposerText(node.inlineContent))
+            is InlineMarkdown.StrongEmphasis -> append(inlineToComposerText(node.inlineContent))
+            is InlineMarkdown.SoftLineBreak -> append('\n')
+            is InlineMarkdown.HardLineBreak -> append('\n')
+            else -> Unit
+        }
+    }
+}
+
+/**
+ * 段落右上角的「加入输入框」按钮：点开后再选去向。
+ *
+ * 与复制按钮同款：只在悬停时显形，隐藏时仍然占位，悬停前后段落不会跳一下。
+ */
+@Composable
+private fun AppendToComposerButton(
+    text: String,
+    onAdd: (String, Boolean) -> Unit,
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    var menuOpen by remember { mutableStateOf(false) }
+    // 菜单开着的时候按钮必须一直可见：否则鼠标一进菜单，按钮就淡掉、菜单也跟着没了。
+    val shown = visible || menuOpen
+    Box(modifier) {
+        Box(
+            Modifier
+                .alpha(if (shown) 1f else 0f)
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (hovered || menuOpen) chipBackground else Color.Transparent)
+                .then(if (shown) Modifier.hoverable(interaction) else Modifier)
+                .then(
+                    if (shown) Modifier.clickable { menuOpen = !menuOpen } else Modifier,
+                )
+                .padding(3.dp),
+        ) {
+            SvgGlyph(
+                svg = ActionIcons.APPEND,
+                size = 12.dp,
+                tint = if (menuOpen) textPrimary else textMuted,
+            )
+        }
+        if (menuOpen) {
+            AppendTargetMenu(
+                onDismiss = { menuOpen = false },
+                onPick = { asNewSession ->
+                    menuOpen = false
+                    onAdd(text, asNewSession)
+                },
+            )
+        }
+    }
+}
+
+/** 两个去向：接在当前草稿后面，或者新开一个会话。 */
+@Composable
+private fun AppendTargetMenu(onDismiss: () -> Unit, onPick: (Boolean) -> Unit) {
+    // 从按钮下方展开，视觉与输入区、标签页的弹层同一套（10dp 圆角 + 1dp 边框 + 8dp 阴影）。
+    ComposerPopup(
+        anchorWidth = 0,
+        minWidth = 136.dp,
+        width = 156.dp,
+        above = false,
+        onDismissRequest = onDismiss,
+    ) {
+        // 弹层得有自己的选区层级：Popup 会继承外层消息的 registrar，
+        // 卡片文字一旦被拖进外层选区，SelectionManager 跨层级对 selectable 排序会抛
+        // "layouts are not part of the same hierarchy"。
+        SelectionContainer {
+            Column(Modifier.fillMaxWidth()) {
+                PopupItem(text = "添加到当前对话", onClick = { onPick(false) })
+                PopupItem(text = "添加到新对话", onClick = { onPick(true) })
+            }
+        }
+    }
+}
+
+/**
+ * 过程说明的行内渲染：标记怎么认、怎么剥全部交给 [ChatInline]。
  *
  * 为什么不用完整的 Markdown 渲染：过程说明是流式增长的中间文本，一旦开启块级渲染
- * （标题/列表/代码块），它的视觉重量就会压过最终回复；这里只做一件事——
- * 把行内代码的反引号去掉并换成胶囊，其余字符原样保留。
- * 三个反引号的代码围栏同样是反引号开头，先整段跳过，免得把代码块误当行内代码吃掉。
+ * （标题/列表/代码块），它的视觉重量就会压过最终回复。这里只提供行内样式表，
+ * 扫描逻辑不再本地重写：新增一种行内语法只需在 [processInlineStyles] 加一行。
  */
-private fun processAnnotated(text: String): AnnotatedString = buildAnnotatedString {
-    var index = 0
-    while (index < text.length) {
-        val open = text.indexOf('`', index)
-        if (open < 0) {
-            append(text.substring(index))
-            break
-        }
-        if (text.startsWith("```", open)) {
-            append(text.substring(index, open + 3))
-            index = open + 3
-            continue
-        }
-        val close = text.indexOf('`', open + 1)
-        if (close <= open + 1) {
-            // 未闭合（或空的行内代码）：反引号原样留下，不做猜测。
-            append(text.substring(index, open + 1))
-            index = open + 1
-            continue
-        }
-        append(text.substring(index, open))
-        // 与最终回复共用同一份样式：两处代码名词必须完全一致。
-        withStyle(inlineCodeStyle) {
-            append(text.substring(open + 1, close))
-        }
-        index = close + 1
-    }
+private fun processAnnotated(text: String): AnnotatedString =
+    ChatInline.annotate(text, processInlineStyles())
+
+/**
+ * 过程说明认识的语法 → 样式；没列在这里的标记由 [ChatInline] 原样保留。
+ *
+ * 不能做成常量缓存：[inlineCodeStyle] 依赖当前主题色，缓存住会在切主题后不更新。
+ */
+private fun processInlineStyles(): Map<ChatInline.Kind, SpanStyle> = mapOf(
+    ChatInline.Kind.CODE to inlineCodeStyle,
+    ChatInline.Kind.BOLD to processBoldStyle,
+)
+
+/**
+ * 过程说明的加粗：与最终回复的 strongEmphasis 同一口径。
+ *
+ * 必须显式绑定中文字面：只给 fontWeight 时字重是在段落基础字体上解析的，
+ * 中文没有可用 Bold 时会静默降级成常规（英文却变粗），看上去像只加粗了英文。
+ */
+private val processBoldStyle: SpanStyle by lazy {
+    SpanStyle(fontFamily = chatTextFontFamily, fontWeight = FontWeight.Bold)
 }
 
 /** 小标题（H3）与正文同字号时靠字重建立层级，颜色与正文一致，整篇保持单色。 */
@@ -2905,18 +3285,28 @@ private fun ChatScreen(
             SessionTabs(model)
             MessageList(model, Modifier.weight(1f), styling, renderer)
             // 对话进行中的状态提示：贴在消息区底部，随阶段实时切换，对话结束即移除。
-            // 只对「正在运行的那个会话」显示，切到别的标签页不会串状态。
-            val phase = model.agentPhase?.takeIf { model.runningSessionId == model.activeSession.id }
-            if (phase != null) {
-                AgentStatusRow(phase)
+            // 阶段与队列都存在会话上：切到别的标签页看到的永远是那一页自己的进度。
+            val active = model.activeSession
+            val phase = active.phase
+            val queued = active.queue.size
+            val statusLabel = when {
+                phase != null && queued > 0 -> "${phase.label}（另有 $queued 条排队）"
+                phase != null -> phase.label
+                queued > 0 -> "$queued 条消息排队中..."
+                else -> null
             }
-            // 两张汇总卡片与消息列同宽（左右内缩 chatContentPadding），宽屏下不会比正文宽出一大截。
+            if (statusLabel != null) {
+                AgentStatusRow(statusLabel)
+            }
+            // 汇总卡片与消息列同宽（左右内缩 chatContentPadding），宽屏下不会比正文宽出一大截。
             Column(
                 Modifier
                     .fillMaxWidth()
                     .padding(horizontal = chatContentPadding),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                // 本轮派发的子代理：谁在跑、谁已经交回结论。
+                SubAgentSummaryCard(model)
                 // 工具调用改过文件时，汇总本轮改动（带保留/撤销）。
                 FileChangeSummaryCard(model)
                 // 本轮的计划进度：紧贴输入框常驻。
@@ -3218,7 +3608,7 @@ private fun sessionTimeLabel(millis: Long): String {
  * 圆点用弱化的文字色做透明度脉冲，避免整行文字闪烁影响阅读；灰阶脉冲不引入强调色。
  */
 @Composable
-private fun AgentStatusRow(phase: AgentPhase) {
+private fun AgentStatusRow(label: String) {
     val transition = rememberInfiniteTransition(label = "agent-status")
     val alpha by transition.animateFloat(
         initialValue = 0.28f,
@@ -3243,7 +3633,7 @@ private fun AgentStatusRow(phase: AgentPhase) {
         )
         Spacer(Modifier.width(8.dp))
         BasicText(
-            text = phase.label,
+            text = label,
             style = TextStyle(fontSize = 11.sp, color = textMuted),
         )
     }
@@ -3396,7 +3786,7 @@ private fun MessageList(
     // 打开会话时直接落在底部，不会先渲染顶部再跳下来（避免闪烁）。
     // 一轮结束后把过程内容（思考 / 过程说明 / 工具调用）收成一个折叠组，最终回复仍单独展示。
     // 正在流式的会话保持展开：生成过程中反复折叠既打断阅读，也会让新 token 看不见。
-    val streaming = model.runningSessionId == session.id
+    val streaming = session.generating
     // 最后一轮的计划与变更统一由输入框上方的卡片常驻展示，这里不再归档：
     // 这一轮被下一轮顶替后自然变成「非最后一段」，那时才归档成折叠块。
     val units = buildRenderUnits(display, streaming)
@@ -3422,8 +3812,18 @@ private fun MessageList(
     LaunchedEffect(listState) {
         // 滚动结束时再判定是否贴底：滚动过程中 canScrollForward 还在变化，容易误判。
         // 程序化滚到底部结束时 canScrollForward=false，不会误关跟随。
+        //
+        // 只认「滚动过又停下」这一种结束：切换会话时新列表会先报一次「不在滚动」，
+        // 那时它刚按最后一项定位、canScrollForward 仍为 true，拿它判定会把新会话
+        // 误标成「用户上翻了」，后半程就不再贴底——看起来就是切过去没跳到底部。
+        var wasScrolling = false
         snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
-            if (!scrolling) autoFollow = !listState.canScrollForward
+            if (scrolling) {
+                wasScrolling = true
+            } else if (wasScrolling) {
+                wasScrolling = false
+                autoFollow = !listState.canScrollForward
+            }
         }
     }
     // 发送新消息后强制回到底部，保证自己刚发出的提问和流式回答可见。
@@ -3446,6 +3846,9 @@ private fun MessageList(
     LaunchedEffect(listState) {
         snapshotFlow { listState.layoutInfo.viewportSize.height }.collect { height ->
             if (height <= 0) return@collect
+            // 布局就绪的第一次无条件贴底：切会话时 autoFollow 可能刚被上一段的滚动判定
+            // 改掉，而『刚打开这一页』不存在『用户上翻过』这回事。
+            if (!pinnedToBottom) autoFollow = true
             if (autoFollow) scrollToBottom()
             pinnedToBottom = true
         }
@@ -3458,6 +3861,10 @@ private fun MessageList(
     }
     LaunchedEffect(session.id, model.scrollToBottomTick) {
         autoFollow = true
+        // 切会话/发送新消息时列表可能还没测量：先等首帧布局落定再贴底，
+        // 否则越界距离会被当时的 0 高度夹掉，停在最后一项的顶部（长回复就像没到底）。
+        withFrameNanos { }
+        withFrameNanos { }
         scrollToBottom()
     }
     // 流式输出增长会改变内容高度，跟随贴底。
@@ -3748,27 +4155,36 @@ private fun buildRenderUnits(
         if (process.isNotEmpty()) {
             // 没有提问的残缺段落不折叠，避免出现没有归属的摘要行。
             if (user != null) {
-                result += RenderUnit.Process(process, user, processSummary(process))
+                // 只出正文的那一次调用没有任何过程条目，不把它的轮次补进来就会少算一次。
+                val answerRound = finalAnswers.maxOfOrNull { it.round } ?: 0
+                result += RenderUnit.Process(process, user, processSummary(process, answerRound))
             } else {
                 process.forEach { result += RenderUnit.Single(it) }
             }
         }
         prompts.forEach { result += RenderUnit.Single(it) }
         finalAnswers.forEach { result += RenderUnit.Single(it) }
+        // 计划还挂在没回答的确认卡片上时不归档：用户确认之前不摆进度，
+        // 否则「任务进度」会和提问卡片同时出现，看起来像已经开工。
+        // 回答之后（点选项或直接发下一条）answer 变非空，重组时会照常归档。
+        val pendingApproval = buffer.any { it is UiItem.Tool && it.name == "ask_user" && it.answer == null }
         // 计划进度只归档「已经过去的轮次」：当前轮由输入框上方的实时卡片负责，
         // 两处同时出现会让同一份计划在一屏里重复两次。
-        if (!isLastSegment && user != null) {
+        if (!isLastSegment && user != null && !pendingApproval) {
             buffer.filterIsInstance<UiItem.Tool>()
                 .lastOrNull { it.name == "todo_write" && it.ok != false }
                 ?.let { todoItemsOf(it) }
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { result += RenderUnit.RoundTodos(user, it, buffer.last()) }
         }
-        // 已结束的轮次把变更归档成折叠块：只统计工具卡片记录的变更，
+        // 已结束的轮次把变更归档成折叠块：只统计主对话自己工具卡记录的变更，
         // 保留/撤销不影响归档结果；最后一段（当前轮）不归档，交给输入框上方的卡片。
+        // 子代理的改动不进来：它在自己的卡片里单独回看，混进来会被当成「本轮变更」。
         if (!isLastSegment && user != null) {
             val archived = ArrayList<FileChangeUi>()
-            buffer.filterIsInstance<UiItem.Tool>().forEach { mergeChanges(archived, it.changes) }
+            buffer.filterIsInstance<UiItem.Tool>()
+                .filter { it.name != SUBAGENT_TOOL }
+                .forEach { mergeChanges(archived, it.changes) }
             if (archived.isNotEmpty()) {
                 result += RenderUnit.RoundChanges(user, archived, buffer.last())
             }
@@ -3796,10 +4212,15 @@ private fun UiItem.isFinalAnswer(): Boolean = this is UiItem.Assistant && isFina
  *
  * 「模型调用」按轮次去重，而不是数中间文本：一轮里可能只思考、只请求工具，
  * 不产出任何中间文本，但每次都是实打实的一次请求。
+ *
+ * [answerRound] 是最终回答所在的轮次：最后一次调用常常只产出正文（无思考、无工具），
+ * 不补进来就会把 7 次调用报成 6 次（重启恢复后尤其明显）。
  */
-private fun processSummary(items: List<UiItem>): String {
+private fun processSummary(items: List<UiItem>, answerRound: Int = 0): String {
     val hasThinking = items.any { it is UiItem.Thinking }
-    val calls = items.asSequence().map { it.round }.filter { it > 0 }.distinct().count()
+    val rounds = items.asSequence().map { it.round }.filter { it > 0 }.toMutableSet()
+    if (answerRound > 0) rounds += answerRound
+    val calls = rounds.size
     val tools = items.count { it is UiItem.Tool }
     val parts = ArrayList<String>(3)
     if (hasThinking) parts += "深度思考"
@@ -3982,17 +4403,21 @@ private fun RoundChangeBlock(
 /**
  * 归档变更里的一行：点击查看该文件的差异。
  *
- * 实时轮次有前后全文，直接打开 IDE 的左右对照；从磁盘恢复的历史记录只存了 diff 文本，
- * 退化为把这份 diff 展开在行下方，不打开一对比空内容的 Diff 页。
+ * 实时轮次有前后全文，默认打开 IDE 的左右对照；传 [inlineOnly]（子代理卡片、
+ * 从磁盘恢复的历史记录）时只把 diff 展开在行下方，不打开一对比空内容的 Diff 页。
  *
  * 预览在行下方展开，行本身又被 200dp 的变更列裁着，所以展开后要自己把预览带进 [listScroll] 的视口。
  */
 @Composable
-private fun RoundChangeRow(change: FileChangeUi, project: Project, listScroll: ScrollState) {
+private fun RoundChangeRow(
+    change: FileChangeUi,
+    project: Project,
+    listScroll: ScrollState,
+    inlineOnly: Boolean = !change.hasFullText,
+) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     // 没有全文 = 从磁盘恢复的历史记录：只能内嵌预览。
-    val inlineOnly = !change.hasFullText
     var expanded by remember { mutableStateOf(false) }
     // 这一行（含展开后的预览）在变更列内容坐标里的底边与预览顶边：列滚到哪里都不影响它们。
     var bottomInContent by remember { mutableStateOf(0f) }
@@ -4150,7 +4575,14 @@ private fun UserBubble(item: UiItem.User, project: Project) {
         },
         animationSpec = tween(durationMillis = 220),
     )
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+    // 「本轮上下文」与提问气泡牵连：鼠标落在这一整条消息上，两个复制按钮一起出现。
+    // 悬停区域是整条消息而不是单个气泡，指在气泡左侧空白也算指在这条消息上。
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Column(
+        Modifier.fillMaxWidth().hoverable(interaction),
+        horizontalAlignment = Alignment.End,
+    ) {
         if (item.images.isNotEmpty()) {
             // 图片排在气泡上方：气泡宽度上限留给文字，图片统一缩到 96dp 等比显示。
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -4163,7 +4595,8 @@ private fun UserBubble(item: UiItem.User, project: Project) {
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CopyIconButton(item.text, size = 12.dp)
+            // 复制用户看得见的那份：引用块标签只给模型，粘到别处不该带着 XML。
+            CopyIconButton(splitQuotedAnswers(item.text).first, size = 12.dp, visible = hovered)
             Spacer(Modifier.width(4.dp))
             Box(
                 Modifier
@@ -4192,6 +4625,7 @@ private fun UserBubble(item: UiItem.User, project: Project) {
         val context = item.context
         if (!context.isNullOrBlank()) {
             Spacer(Modifier.height(3.dp))
+            // 上下文与气泡共用同一份悬停：气泡亮时它跟着亮，不各自管理一份状态。
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // 文字和箭头包在同一个可点区域里：箭头本身不是独立按钮，整块点击才符合其它折叠块。
                 Row(
@@ -4209,7 +4643,7 @@ private fun UserBubble(item: UiItem.User, project: Project) {
                     FoldChevron(item.contextExpanded, size = 10.dp)
                 }
                 // 上下文快照是排查问题的关键信息，单独提供一键复制。
-                CopyIconButton(context, size = 11.dp)
+                CopyIconButton(context, size = 11.dp, visible = hovered)
             }
             if (item.contextExpanded) {
                 Spacer(Modifier.height(3.dp))
@@ -4294,6 +4728,26 @@ private fun todoItemsOf(item: UiItem.Tool): List<TodoWriteTool.Item> {
 }
 
 /**
+ * 本轮是否还挂着一个没回答的提问。
+ *
+ * 计划要等用户确认后才算数：模型写完计划立刻弹确认时，把「任务进度」摆出来
+ * 会让人以为已经开工。回答之后（点选项或直接发下一条，见 `settlePendingAskUser`）
+ * 这里立刻变 false，卡片照常出现——所以这个判断只影响「何时出现」，不影响内容。
+ */
+private fun awaitingApproval(session: UiSession): Boolean {
+    val items = session.items
+    val start = items.indexOfLast { it is UiItem.User }
+    if (start < 0) return false
+    // 只看本轮：上一轮的提问轮到下一轮时必然已经被结算成回答。
+    var pending = false
+    for (index in start + 1 until items.size) {
+        val item = items[index]
+        if (item is UiItem.Tool && item.name == "ask_user") pending = item.answer == null
+    }
+    return pending
+}
+
+/**
  * 当前轮（最后一条提问之后）最后一份计划。
  *
  * 只看本轮：上一轮的计划已经归档进消息流，输入框上方不该继续挂着它。
@@ -4326,10 +4780,75 @@ private fun currentRoundChanges(session: UiSession): List<FileChangeUi> {
     val merged = ArrayList<FileChangeUi>()
     for (index in start until items.size) {
         val item = items[index]
-        if (item is UiItem.Tool) mergeChanges(merged, item.changes)
+        // 子代理的改动有它自己那张卡片，不算「本轮变更」：主对话既不能保留也不能撤销它。
+        if (item is UiItem.Tool && item.name != SUBAGENT_TOOL) mergeChanges(merged, item.changes)
     }
     return merged
 }
+
+/**
+ * 当前轮（最后一条提问之后）派发过的子代理，按派发顺序。
+ *
+ * 与 [currentRoundChanges] 同一口径：数据源是消息条目而不是运行期状态，
+ * 所以轮次结束后卡片依然在，直到下一轮发起才整张消失。
+ */
+private fun currentRoundSubAgents(session: UiSession): List<SubAgentUi> {
+    val items = session.items
+    val start = items.indexOfLast { it is UiItem.User }
+    if (start < 0) return emptyList()
+    // 本轮是否还在跑：决定「没有结果」是「正在跑」还是「被打断了」。
+    val active = session.phase != null
+    val agents = ArrayList<SubAgentUi>()
+    for (index in start until items.size) {
+        val item = items[index]
+        if (item is UiItem.Tool && item.name == SUBAGENT_TOOL) agents += subAgentOf(item, active)
+    }
+    return agents
+}
+
+/**
+ * 工具卡片 → 胶囊内容：类型取自入参 `type`，状态取自执行结果。
+ *
+ * 取消的轮次不会回填 `ok`，如果只看 `ok`，被中断的派发会一直转圈；
+ * 因此「没有结果」还要结合本轮是否还在进行，否则一律当结束。
+ */
+private fun subAgentOf(item: UiItem.Tool, roundActive: Boolean): SubAgentUi {
+    val args = runCatching {
+        com.google.gson.JsonParser.parseString(item.arguments).asJsonObject
+    }.getOrNull()
+    val type = args?.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+    val state = when {
+        item.ok == true -> SubAgentState.DONE
+        item.ok == false -> SubAgentState.FAILED
+        roundActive -> SubAgentState.RUNNING
+        // 本轮结束了它仍没有结果：派发被中断（取消、报错前就掉线），没有结论可看。
+        else -> SubAgentState.INTERRUPTED
+    }
+    return SubAgentUi(subAgentLabel(type), state)
+}
+
+/**
+ * 胶囊显示名：`explorer` → `code-explorer`。
+ *
+ * 卡片标题已经叫「子代理」，胶囊里只写 `explorer` 会读成同一个词的不同写法；
+ * 加前缀让它看起来是一个具体角色（与派发参数里的 id 同源，大小写不敏感）。
+ * 认不出的类型原样显示，不硬拼前缀：拼出来会是一个并不存在的角色名。
+ */
+private fun subAgentLabel(type: String): String =
+    SubAgentType.fromId(type)?.let { "code-" + it.id } ?: type.ifBlank { "subagent" }
+
+/** 头部统计：按类型合并计数（首次派发的顺序），如 `code-explorer ×2、code-executor ×1`。 */
+private fun subAgentBreakdown(agents: List<SubAgentUi>): String {
+    val counts = LinkedHashMap<String, Int>()
+    agents.forEach { agent -> counts[agent.label] = (counts[agent.label] ?: 0) + 1 }
+    return counts.entries.joinToString("、") { (label, count) -> "$label ×$count" }
+}
+
+/** 子代理在本轮的状态：还在跑、已交回结论、失败、没跑完就中断了。 */
+private enum class SubAgentState { RUNNING, DONE, FAILED, INTERRUPTED }
+
+/** 子代理卡片里的一个胶囊：显示名与它现在的状态。 */
+private class SubAgentUi(val label: String, val state: SubAgentState)
 
 /** 一句话概括「现在做到哪」：优先进行中，其次下一步。 */
 private fun currentStepLabel(plan: List<TodoWriteTool.Item>): String {
@@ -4350,6 +4869,8 @@ private fun TodoSummaryCard(model: ChatModel) {
     val session = model.activeSession
     val plan = currentRoundPlan(session)
     if (plan.isEmpty()) return
+    // 计划还没被确认：先不摆进度，等用户在提问卡片上回答（见 [awaitingApproval]）。
+    if (awaitingApproval(session)) return
     val done = plan.count { it.state.settled() }
     val allDone = done == plan.size
     // 展开态挂在提问上，与归档块共用同一字段：切会话或消息流重建后仍是用户刚才的选择；
@@ -4516,6 +5037,160 @@ private fun TodoRow(step: TodoWriteTool.Item) {
             ),
             modifier = Modifier.weight(1f),
         )
+    }
+}
+
+/**
+ * 输入框上方的子代理卡片（仅服务当前轮）。
+ *
+ * 子代理跑在自己的上下文里，读过什么、改了什么都不会展开在主对话里，
+ * 用户只能从这张卡片看出「这一轮派了哪几类、各几个、谁还在跑」。
+ * 与计划 / 变更两张卡片同一口径：常驻整轮（子代理交回结论后仍留着，只是图标换成对勾），
+ * 直到下一轮发起才消失：那时子代理的产出已经写进过程记录与正文。
+ */
+@Composable
+private fun SubAgentSummaryCard(model: ChatModel) {
+    val session = model.activeSession
+    val agents = currentRoundSubAgents(session)
+    if (agents.isEmpty()) return
+    val running = agents.count { it.state == SubAgentState.RUNNING }
+    // 默认展开：胶囊本来就只有一两行，默认收起会让用户多一次点击才看到谁在跑。
+    val owner = session.items.lastOrNull { it is UiItem.User } as? UiItem.User
+    val expanded = owner?.subAgentsExpanded ?: true
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        Modifier
+            // 与另外两张汇总卡片一致：宽度跟着消息列，底色取对话背景。
+            .widthIn(max = chatContentMaxWidth)
+            .fillMaxWidth()
+            .padding(bottom = 6.dp)
+            .clip(shape)
+            .background(panelBackground)
+            .border(1.dp, borderColor, shape),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { owner?.subAgentsExpanded = !expanded }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText(
+                    text = "子代理 · " + subAgentBreakdown(agents),
+                    style = TextStyle(fontSize = 12.sp, color = textPrimary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                // 收起时补一句状态：只剩一行也看得出还有没有在跑。
+                if (!expanded) {
+                    Spacer(Modifier.width(6.dp))
+                    BasicText(
+                        text = if (running > 0) "$running 个运行中" else "全部结束",
+                        style = TextStyle(fontSize = 11.sp, color = textMuted),
+                        maxLines = 1,
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                FoldChevron(expanded)
+            }
+        }
+        if (expanded) {
+            WrapRow(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 4.dp, end = 4.dp, bottom = 6.dp),
+            ) {
+                agents.forEach { SubAgentPill(it) }
+            }
+        }
+    }
+}
+
+/** 胶囊：子代理类型 + 状态图标。运行中转圈，结束后换成对勾 / 叉。 */
+@Composable
+private fun SubAgentPill(agent: SubAgentUi) {
+    val shape = RoundedCornerShape(percent = 50)
+    Row(
+        Modifier
+            .clip(shape)
+            .background(chipBackground)
+            .border(1.dp, borderColor, shape)
+            .padding(start = 9.dp, end = 7.dp, top = 3.dp, bottom = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BasicText(
+            text = agent.label,
+            style = TextStyle(fontSize = 11.sp, color = textPrimary),
+            maxLines = 1,
+        )
+        Spacer(Modifier.width(5.dp))
+        when (agent.state) {
+            // 与润色请求共用同一颗转圈：尺寸缩到与 11sp 文字齐平。
+            SubAgentState.RUNNING -> PolishingSpinner(accentColor, 9.dp)
+            SubAgentState.DONE -> BasicText(
+                text = "✓",
+                style = TextStyle(fontSize = 10.sp, color = changeCreateColor),
+            )
+            SubAgentState.FAILED -> BasicText(
+                text = "✕",
+                style = TextStyle(fontSize = 10.sp, color = contextDangerColor),
+            )
+            // 中断不置红：没跑完不等于报错，用弱化的短横线区别于「已完成」。
+            SubAgentState.INTERRUPTED -> BasicText(
+                text = "—",
+                style = TextStyle(fontSize = 10.sp, color = textMuted),
+            )
+        }
+    }
+}
+
+/**
+ * 一行放不下就换行。
+ *
+ * 胶囊数量与宽度都不固定，按固定列数硬分会算错；这里只需要「换行」一件事，
+ * 自己量一次比引入实验期的 FlowRow 更稳：子项按内容宽度量，再按可用宽度排布。
+ */
+@Composable
+private fun WrapRow(
+    modifier: Modifier = Modifier,
+    horizontalGap: Dp = 6.dp,
+    verticalGap: Dp = 6.dp,
+    content: @Composable () -> Unit,
+) {
+    Layout(content = content, modifier = modifier) { measurables, constraints ->
+        val gap = horizontalGap.roundToPx()
+        val lineGap = verticalGap.roundToPx()
+        val maxWidth = constraints.maxWidth
+        val placeables = measurables.map { it.measure(Constraints()) }
+        var x = 0
+        var y = 0
+        var lineHeight = 0
+        val positions = ArrayList<Pair<Int, Int>>(placeables.size)
+        placeables.forEach { placeable ->
+            // 首颗永远不换行：否则单颗就超出可用宽度时会先排出一行空白。
+            if (x > 0 && x + placeable.width > maxWidth) {
+                x = 0
+                y += lineHeight + lineGap
+                lineHeight = 0
+            }
+            positions += x to y
+            x += placeable.width + gap
+            lineHeight = maxOf(lineHeight, placeable.height)
+        }
+        val height = if (placeables.isEmpty()) 0 else y + lineHeight
+        layout(maxWidth, height) {
+            placeables.forEachIndexed { index, placeable ->
+                placeable.place(positions[index].first, positions[index].second)
+            }
+        }
     }
 }
 
@@ -4752,6 +5427,9 @@ private fun DiffGlyphButton(onClick: () -> Unit) {
 @Composable
 private fun FileChangeCard(change: FileChangeUi, project: Project) {
     var expanded by remember { mutableStateOf(false) }
+    // 悬停整张卡片才显示复制按钮，与思考块/工具卡的悬停高亮同一块区域。
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(6.dp)
     Column(
         Modifier
@@ -4762,6 +5440,7 @@ private fun FileChangeCard(change: FileChangeUi, project: Project) {
         Row(
             Modifier
                 .fillMaxWidth()
+                .hoverable(interaction)
                 .clickable { expanded = !expanded }
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -4795,7 +5474,7 @@ private fun FileChangeCard(change: FileChangeUi, project: Project) {
             }
             Spacer(Modifier.weight(1f))
             // 复制「路径 + 增删统计 + diff」；整行点击仍是展开内嵌预览，两者互不影响。
-            CopyIconButton(changeCopyText(change), size = 12.dp)
+            CopyIconButton(changeCopyText(change), size = 12.dp, visible = hovered)
             Spacer(Modifier.width(6.dp))
             // 「查看变更」优先打开 IDE 原生的左右对照 Diff；整行点击仍是展开内嵌预览。
             // 从磁盘恢复的历史记录只有 diff 文本，此时直接展开内嵌预览，不开空白对比页。
@@ -4951,20 +5630,23 @@ private fun AssistantBlock(
 ) {
     // 工具调用前的中间文本：排版与正文一致，但不进入最终回答的 Markdown 渲染。
     if (!item.isFinal) {
+        // 过程说明只在悬停时才出复制：它是一段段过程文字，常驻图标会把正文淹掉。
+        val interaction = remember { MutableInteractionSource() }
+        val hovered by interaction.collectIsHoveredAsState()
         // 过程说明：正文级字号/行高/颜色（阶段小标题仍保持小字灰色）。
         // 文本先 trim：模型常在段末带若干空行，BasicText 会照实渲染成一大片留白，
         // 去掉首尾空白后块高就只由实际文字决定。
         val process = item.text.trim()
-        // 代码名词（`xxx`）套上正文同款浅底胶囊；文本未变时不重复解析。
+        // 代码名词与 **加粗** 都在这一层处理：文本未变时不重复解析。
         val processText = remember(process) { processAnnotated(process) }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+        Row(Modifier.fillMaxWidth().hoverable(interaction), verticalAlignment = Alignment.Top) {
             BasicText(
                 text = processText,
                 style = TextStyle(fontSize = 13.sp, lineHeight = 21.sp, color = textPrimary),
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(4.dp))
-            CopyIconButton(process, size = 12.dp, modifier = Modifier.padding(top = 2.dp))
+            CopyIconButton(process, size = 12.dp, modifier = Modifier.padding(top = 2.dp), visible = hovered)
         }
         return
     }
@@ -4983,17 +5665,20 @@ private fun AssistantBlock(
                 ),
             )
         }
-        Markdown(
-            markdown = rendered.ifBlank { " " },
-            modifier = Modifier.fillMaxWidth(),
-            // 自家 scheme 在 IDE 里跳转，http(s) 交给浏览器（之前没有回调，链接点了没反应）。
-            onUrlClick = { url -> FilePathLinks.open(project, url) },
-            // 显式传入样式与渲染器：不依赖 Markdown 默认参数去 CompositionLocal 里找，
-            // 免得某次 Jewel 升级/重载把文件引用退回默认行内代码样式。
-            markdownStyling = styling,
-            blockRenderer = renderer,
-        )
+        CompositionLocalProvider(LocalComposerAppendable provides true) {
+            Markdown(
+                markdown = rendered.ifBlank { " " },
+                modifier = Modifier.fillMaxWidth(),
+                // 自家 scheme 在 IDE 里跳转，http(s) 交给浏览器（之前没有回调，链接点了没反应）。
+                onUrlClick = { url -> FilePathLinks.open(project, url) },
+                // 显式传入样式与渲染器：不依赖 Markdown 默认参数去 CompositionLocal 里找，
+                // 免得某次 Jewel 升级/重载把文件引用退回默认行内代码样式。
+                markdownStyling = styling,
+                blockRenderer = renderer,
+            )
+        }
         // 底部一行：复制整段回答（Markdown 原文）+ 可选的用量/耗时信息。
+        // 这里的复制常驻：最终回答是本轮最值得带走的内容，藏在悬停后容易找不到。
         Spacer(Modifier.height(6.dp))
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -5307,6 +5992,9 @@ private object ActionIcons {
     const val COPY = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 5.5v-.6a2 2 0 0 0-2-1.9H6a2 2 0 0 0-2 2V12a2 2 0 0 0 2 2h.6"/></svg>"""
 
     const val CHECK = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="m5 12.5 4.7 4.7L19 7.6"/></svg>"""
+
+    /** 加入输入框：箭头落进方框，表示「把这一段搬下去」。 */
+    const val APPEND = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><rect x="4" y="4" width="16" height="16" rx="3.5"/><path d="M12 8.5v7"/><path d="m9 12.5 3 3 3-3"/></svg>"""
 }
 
 /** 复制成功后的对勾停留时长；短到不干扰阅读，又足够让人看到反馈。 */
@@ -5317,12 +6005,17 @@ private const val COPY_FEEDBACK_MILLIS = 1200L
  *
  * 拖选复制只适合截取片段；正文、工具入参与输出这类整块内容用这个按钮一键带走，
  * 复制的是原始文本（Markdown 源码、JSON 入参、命令输出），不是界面上的渲染结果。
+ *
+ * 默认只在所属内容被悬停时显示（[visible]）：一屏里同时挂着七八个复制图标会盖过内容本身，
+ * 鼠标指向哪一块，才把这一块的按钮点亮。隐藏时仍然占位，
+ * 出现/消失不会把同一行里的文字挤得左右跳动。
  */
 @Composable
 private fun CopyIconButton(
     text: String,
     modifier: Modifier = Modifier,
     size: Dp = 13.dp,
+    visible: Boolean = true,
 ) {
     val clipboard = LocalClipboardManager.current
     val interaction = remember { MutableInteractionSource() }
@@ -5336,13 +6029,22 @@ private fun CopyIconButton(
     }
     Box(
         modifier
+            // 只是变透明，尺寸不变：布局位置固定，悬停前后的文字位置完全一致。
+            .alpha(if (visible) 1f else 0f)
             .clip(RoundedCornerShape(4.dp))
             .background(if (hovered) chipBackground else Color.Transparent)
-            .hoverable(interaction)
-            .clickable {
-                clipboard.setText(AnnotatedString(text))
-                copied = true
-            }
+            // 隐藏时也不接指针：不能让人点到看不见的按钮。
+            .then(if (visible) Modifier.hoverable(interaction) else Modifier)
+            .then(
+                if (visible) {
+                    Modifier.clickable {
+                        clipboard.setText(AnnotatedString(text))
+                        copied = true
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .padding(3.dp),
     ) {
         SvgGlyph(
@@ -5402,7 +6104,7 @@ private fun ThinkingBlock(item: UiItem.Thinking) {
                 style = TextStyle(fontSize = 12.sp, color = textMuted),
                 modifier = Modifier.weight(1f),
             )
-            CopyIconButton(item.text, size = 12.dp)
+            CopyIconButton(item.text, size = 12.dp, visible = hovered)
             Spacer(Modifier.width(4.dp))
             FoldChevron(item.expanded)
         }
@@ -5451,6 +6153,15 @@ private fun ToolIcon(name: String, modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * 派发子代理的工具名。
+ *
+ * 它带回来的改动自成一张卡片（见 [SubAgentChangesBlock]），不进「本轮变更」：
+ * 那些文件是子代理在自己的上下文里改的，主对话既没有执行前快照，也谈不上保留/撤销。
+ * 同时它的自身正文要保留——「派了谁、这一步做成了什么」都在卡片里。
+ */
+private const val SUBAGENT_TOOL = "dispatch_subagent"
+
 @Composable
 private fun ToolBlock(item: UiItem.Tool, project: Project, askUser: AskUserActions) {
     // ask_user 不是在「执行了什么」，而是在等用户做选择：渲染成带选项的提问卡片。
@@ -5461,7 +6172,7 @@ private fun ToolBlock(item: UiItem.Tool, project: Project, askUser: AskUserActio
     // 写文件类工具：渲染成「文件名 + 状态 + 增删行数 + 查看变更」的卡片。
     // apply_patch 可能涉及多个文件，逐个堆叠。
     val changes = item.changes
-    if (changes.isNotEmpty()) {
+    if (changes.isNotEmpty() && item.name != SUBAGENT_TOOL) {
         Column(Modifier.fillMaxWidth()) {
             changes.forEachIndexed { index, change ->
                 if (index > 0) Spacer(Modifier.height(4.dp))
@@ -5508,40 +6219,119 @@ private fun ToolBlock(item: UiItem.Tool, project: Project, askUser: AskUserActio
             )
             Spacer(Modifier.width(4.dp))
             // 复制整条工具调用（入参 + 输出）；展开后的面板里也能直接拖选片段。
-            CopyIconButton(toolCopyText(item), size = 12.dp)
+            CopyIconButton(toolCopyText(item), size = 12.dp, visible = hovered)
             Spacer(Modifier.width(4.dp))
             FoldChevron(item.expanded)
         }
         if (item.expanded) {
             Spacer(Modifier.height(4.dp))
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(cardBackground)
-                    .padding(8.dp),
-            ) {
-                if (item.name == "run_command") {
+            // 计划：工具结果是写给模型看的纯文本（`[ ]` 标记、「计划（完成 …」表头、「下一步：」尾部），
+            // 原样铺开会与轮次归档里的「任务进度」卡片长成两个样子。这里按条目拆开，
+            // 用同一套 [TodoRow] 渲染；解析不出条目（历史里没存参数）时才退回原文。
+            val plan = if (item.name == "todo_write" && item.ok != false) todoItemsOf(item) else emptyList()
+            if (plan.isNotEmpty()) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(cardBackground)
+                        .heightIn(max = 240.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                ) {
+                    plan.forEach { TodoRow(it) }
+                }
+            } else {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(cardBackground)
+                        .padding(8.dp),
+                ) {
+                    if (item.name == "run_command") {
+                        BasicText(
+                            text = item.arguments,
+                            style = TextStyle(
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = textPrimary,
+                                lineHeight = 16.sp,
+                            ),
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
                     BasicText(
-                        text = item.arguments,
+                        text = item.result?.ifBlank { "(无输出)" } ?: state,
                         style = TextStyle(
                             fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = textPrimary,
+                            fontFamily = if (item.name == "run_command") FontFamily.Monospace else FontFamily.Default,
+                            color = textMuted,
                             lineHeight = 16.sp,
                         ),
                     )
-                    Spacer(Modifier.height(6.dp))
                 }
-                BasicText(
-                    text = item.result?.ifBlank { "(无输出)" } ?: state,
-                    style = TextStyle(
-                        fontSize = 11.sp,
-                        fontFamily = if (item.name == "run_command") FontFamily.Monospace else FontFamily.Default,
-                        color = textMuted,
-                        lineHeight = 16.sp,
-                    ),
-                )
+            }
+        }
+        // 子代理：报告留在卡片里，改过的文件单独一张可展开的清单。
+        // 两层信息同时可见，且不用离开对话去开 IDE 的对照页。
+        if (changes.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            SubAgentChangesBlock(item, changes, project)
+        }
+    }
+}
+
+/**
+ * 子代理改过的文件：一张可折叠清单，点某个文件就在行下方展开 diff。
+ *
+ * 与「本轮变更」卡片分成两张：那张卡片的保留/撤销服务的是主对话自己的工具调用，
+ * 子代理的改动只能回看（主对话没有它的执行前快照，也改不回原样）。
+ * 展开态挂在工具卡上，离屏回收或切回历史都不会把用户的折叠弄丢。
+ */
+@Composable
+private fun SubAgentChangesBlock(item: UiItem.Tool, changes: List<FileChangeUi>, project: Project) {
+    val expanded = item.changesExpanded
+    val shape = RoundedCornerShape(6.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(if (hovered) rowHoverColor else Color.Transparent)
+                .border(1.dp, borderColor, shape)
+                .hoverable(interaction)
+                .clickable { item.changesExpanded = !expanded }
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BasicText(
+                text = "子代理修改 · ${changes.size} 个文件",
+                style = TextStyle(fontSize = 12.sp, color = textMuted),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(6.dp))
+            FoldChevron(expanded)
+        }
+        if (expanded) {
+            Spacer(Modifier.height(4.dp))
+            // 文件多时限制高度并滚动，避免把这后面的对话挤下去。
+            // 滚动状态要拿到手：行内展开的 diff 超出视口时得把它带进来。
+            val listScroll = remember { ScrollState(0) }
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 200.dp)
+                    .verticalScroll(listScroll),
+            ) {
+                changes.forEach { change ->
+                    // 一律行内展开：这里是回看子代理做了什么，不该在 IDE 里开一堆对照页。
+                    RoundChangeRow(change, project, listScroll, inlineOnly = true)
+                }
             }
         }
     }
@@ -5659,7 +6449,7 @@ private fun AskUserCard(item: UiItem.Tool, prompt: AskUserPrompt, actions: AskUs
                 style = TextStyle(fontSize = 12.sp, color = if (answered) textMuted else textPrimary),
                 modifier = Modifier.weight(1f),
             )
-            CopyIconButton(askUserCopyText(prompt), size = 12.dp)
+            CopyIconButton(askUserCopyText(prompt), size = 12.dp, visible = hovered)
         }
         Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 6.dp)) {
             BasicText(
@@ -5957,12 +6747,18 @@ private fun userTextWithMentions(
     mentions: List<String>,
     mentionPaths: Map<String, String> = emptyMap(),
 ): AnnotatedString {
-    if (raw.isEmpty() || '@' !in raw) return AnnotatedString(raw)
-    val blocks = mentionBlocks(raw, mentions).ifEmpty { bubbleMentionBlocks(raw) }
-    if (blocks.isEmpty()) return AnnotatedString(raw)
-    val builder = AnnotatedString.Builder(raw)
+    // 引用块标签只服务提示词：气泡里去掉标签本身，正文淡一档，和用户自己写的话分开。
+    val (text, quoted) = splitQuotedAnswers(raw)
+    if (text.isEmpty()) return AnnotatedString(text)
+    val blocks = if ('@' in text) {
+        mentionBlocks(text, mentions).ifEmpty { bubbleMentionBlocks(text) }
+    } else {
+        emptyList()
+    }
+    val builder = AnnotatedString.Builder(text)
+    quoted.forEach { builder.addStyle(quotedSpanStyle(), it.first, it.last + 1) }
     blocks.forEach { block ->
-        val reference = raw.substring(block.start, block.end)
+        val reference = text.substring(block.start, block.end)
         // 行范围与 `@` 都不是文件名的一部分，查路径快照前先剥掉。
         val path = mentionPaths[stripMentionRange(reference.removePrefix("@"))]
         val url = FilePathLinks.mentionUrl(reference, path)
@@ -5985,6 +6781,61 @@ private fun userTextWithMentions(
 }
 
 /**
+ * 拆出气泡里的引用块：去掉标签本身，并记下正文在新文本里的区间。
+ *
+ * 标签是给模型看的，界面上读起来只是一段乱码。没有闭合的标签原样保留——
+ * 用户可能正在改这段草稿，半截标签不该把后面的文字一起吞掉。
+ */
+private fun splitQuotedAnswers(raw: String): Pair<String, List<IntRange>> {
+    if (!raw.contains(QUOTED_ANSWER_OPEN)) return raw to emptyList()
+    val sb = StringBuilder(raw.length)
+    val ranges = ArrayList<IntRange>()
+    var from = 0
+    while (true) {
+        val open = raw.indexOf(QUOTED_ANSWER_OPEN, from)
+        if (open < 0) break
+        val bodyStart = open + QUOTED_ANSWER_OPEN.length
+        val close = raw.indexOf(QUOTED_ANSWER_CLOSE, bodyStart)
+        if (close < 0) break
+        sb.append(raw, from, open)
+        val body = raw.substring(bodyStart, close).trim()
+        if (body.isNotEmpty()) {
+            val start = sb.length
+            sb.append(body)
+            ranges += start until start + body.length
+        }
+        from = close + QUOTED_ANSWER_CLOSE.length
+    }
+    sb.append(raw, from, raw.length)
+    return sb.toString() to ranges
+}
+
+/** 引用段在气泡里的样子：比正文淡一档，暗示「这段不是我说的」。 */
+private fun quotedSpanStyle(): SpanStyle = SpanStyle(color = textMuted)
+
+/**
+ * 草稿里引用块标签字面的位置。
+ *
+ * 输入框只淡化它们、不隐藏也不改长度：标签仍然是普通文字，光标能进去、能整段删掉；
+ * 隐藏需要 OffsetMapping 映射，一旦算错就会让光标跳到别处。
+ */
+private fun quotedTagRanges(raw: String): List<IntRange> {
+    if (!raw.contains(QUOTED_ANSWER_OPEN)) return emptyList()
+    val ranges = ArrayList<IntRange>()
+    var from = 0
+    while (true) {
+        val open = raw.indexOf(QUOTED_ANSWER_OPEN, from)
+        if (open < 0) break
+        ranges += open until open + QUOTED_ANSWER_OPEN.length
+        val close = raw.indexOf(QUOTED_ANSWER_CLOSE, open + QUOTED_ANSWER_OPEN.length)
+        if (close < 0) break
+        ranges += close until close + QUOTED_ANSWER_CLOSE.length
+        from = close + QUOTED_ANSWER_CLOSE.length
+    }
+    return ranges
+}
+
+/**
  * 输入框内的文件块高亮。
  *
  * 只给块的区间加 SpanStyle、不改文本长度，因此 OffsetMapping 用恒等映射：
@@ -5996,11 +6847,16 @@ private class MentionHighlightTransformation(
     /** 内联补全尾巴：只追加在显示层，不进入 TextFieldValue。 */
     private val ghost: String = "",
     private val ghostStyle: SpanStyle = SpanStyle(),
+    /** 引用块标签的淡化样式：标签是给模型看的，留在草稿里但不该抢正文的注意力。 */
+    private val tagStyle: SpanStyle = SpanStyle(),
 ) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
         val builder = AnnotatedString.Builder(text)
         if (text.isNotEmpty() && names.isNotEmpty()) {
             mentionBlocks(text.text, names).forEach { builder.addStyle(style, it.start, it.end) }
+        }
+        if (text.isNotEmpty()) {
+            quotedTagRanges(text.text).forEach { builder.addStyle(tagStyle, it.first, it.last + 1) }
         }
         if (ghost.isEmpty()) return TransformedText(builder.toAnnotatedString(), OffsetMapping.Identity)
         builder.append(ghost)
@@ -6097,6 +6953,7 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
             names = chipNames,
             ghost = ghost,
             ghostStyle = SpanStyle(color = textMuted.copy(alpha = 0.65f)),
+            tagStyle = SpanStyle(color = textMuted.copy(alpha = 0.55f)),
         )
     }
 
@@ -6312,12 +7169,15 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
                     }
                 }
                 Spacer(Modifier.width(6.dp))
-                val active = model.inputText.isNotBlank() || model.hasImages || model.sending
+                // 发送按钮跟随当前会话：本会话在生成或还有排队时显示停止，
+                // 别的标签页在跑不影响这里继续发。
+                val busy = model.activeSession.busy
+                val active = model.inputText.isNotBlank() || model.hasImages || busy
                 ComposerSquareButton(
-                    svg = if (model.sending) ComposerIcons.STOP else ComposerIcons.SEND,
+                    svg = if (busy) ComposerIcons.STOP else ComposerIcons.SEND,
                     tint = if (active) Color.White else textPrimary,
                     background = if (active) accentColor else chipBackground,
-                    onClick = { if (model.sending) model.stop() else model.send() },
+                    onClick = { if (busy) model.stop() else model.send() },
                 )
             }
         }
@@ -7281,8 +8141,14 @@ private fun HistoryQuestionRow(
 }
 
 /** 把多行提问压成一行摘要：折叠换行与连续空白，空白提问给占位文案。 */
-private fun questionSummary(text: String): String =
-    text.replace(Regex("\\s+"), " ").trim().ifBlank { "（空提问）" }
+private fun questionSummary(text: String): String {
+    // 引用块是模型上一轮的原文，不是用户问的话：摘要只留用户自己写的那部分。
+    val asked = splitQuotedAnswers(text).first
+    val summary = asked.replace(Regex("\\s+"), " ").trim()
+    if (summary.isNotBlank()) return summary
+    // 只搬了引用、还没写下问题时，列表里要说明这条提问里装的是什么。
+    return if (text.contains(QUOTED_ANSWER_OPEN)) "（引用了一段回答）" else "（空提问）"
+}
 
 /**
  * @ 引用选择器。
@@ -7828,152 +8694,72 @@ internal object ComposerIcons {
 }
 
 // ---------------------------------------------------------------------------
-// 文件变更卡片：路径解析与 diff 计算
+// 文件变更卡片：diff 计算
 // ---------------------------------------------------------------------------
-
-/**
- * 会产生文件变更的工具：执行前后各读一次内容，据此算 diff。
- *
- * delete_path / move_path 也必须算在内：它们同样改动工作区，
- * 漏掉就会让「本轮变更」里少一行，保留/撤销也拿不到还原依据。
- */
-private val WRITE_FILE_TOOLS = setOf("write_file", "apply_edit", "apply_patch", "delete_path", "move_path")
-
-/** 无描述性的临时文件名：单独一个词就是探针/草稿。 */
-private val THROWAWAY_PROBE_NAMES = setOf("scratch", "repro", "temp", "tmp")
-
-/**
- * 临时探针不计入变更列表。
- *
- * 模型验证一个假设时常新建 `Probe*.java`、`Scratch.kt` 或 `target/probe/` 下的复现文件，
- * 这些不是需求产物：放进工具卡与「本轮变更」后，保留/撤销会指向不该确认的东西，
- * 归档后「本轮变更 · N 个文件」也会长期偏大。只看路径与文件名，不读内容。
- */
-private fun isThrowawayProbe(path: String): Boolean {
-    val file = File(path)
-    val absolute = runCatching { file.absolutePath }.getOrDefault(path)
-    // 系统临时目录里的复现脚本本来就不属于工程。
-    val tmp = System.getProperty("java.io.tmpdir")?.trimEnd(File.separatorChar).orEmpty()
-    if (tmp.isNotEmpty() && absolute.startsWith(tmp + File.separator)) return true
-    // 目录名就是 probe / scratch 的（如 target/probe/），整棵子树都算临时的。
-    if (absolute.split(File.separatorChar).any { it.lowercase() in PROBE_DIR_SEGMENTS }) return true
-    val base = file.name.substringBeforeLast('.', file.name)
-    // Probe、Probe2、ProbeValidationBodyTest 都算；ProblemSolver 这类正常类名不受影响。
-    if (base.startsWith("probe", ignoreCase = true)) return true
-    return base.lowercase() in THROWAWAY_PROBE_NAMES
-}
-
-private val PROBE_DIR_SEGMENTS = setOf("probe", ".probe", "scratch")
-
-/** `*** Update File: path` 形式的补丁路径。 */
-private val PATCH_FILE_PATTERN = Regex("""(?m)^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$""")
-
-/** `--- a/path` 形式的补丁路径（`/dev/null` 与非路径行会被排除）。 */
-private val DIFF_FILE_PATTERN = Regex("""(?m)^--- (?:a/)?([^/\s][^\s]*)\s*$""")
-
-/**
- * 执行前记录写文件类工具会触碰的文件及其旧内容：
- * - `write_file` / `apply_edit` / `delete_path` 只有单个 `path`；
- * - `move_path` 是 `path` + `to`（源文件消失 = 删除，目标出现 = 新建）；
- * - `apply_patch` 从补丁文本里解析出全部目标文件。
- */
-private fun writableFiles(project: Project, name: String, arguments: String): Map<String, String?> {
-    if (name !in WRITE_FILE_TOOLS || arguments.isBlank()) return emptyMap()
-    val obj = runCatching {
-        com.google.gson.JsonParser.parseString(arguments).asJsonObject
-    }.getOrNull() ?: return emptyMap()
-    val cwd = obj.get("cwd")?.takeIf { it.isJsonPrimitive }?.asString
-    val rawPaths = when (name) {
-        "apply_patch" -> patchPaths(obj.get("patch")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
-        "move_path" -> listOfNotNull(
-            obj.get("path")?.takeIf { it.isJsonPrimitive }?.asString,
-            obj.get("to")?.takeIf { it.isJsonPrimitive }?.asString,
-        )
-        else -> listOfNotNull(obj.get("path")?.takeIf { it.isJsonPrimitive }?.asString)
-    }
-    return rawPaths.mapNotNull { raw ->
-        val absolute = runCatching { ToolPaths.resolveTarget(project, cwd, raw).toString() }.getOrNull()
-            ?: return@mapNotNull null
-        // 源头过滤：探针不读旧内容、不算 diff，也就不进工具卡片与待确认列表。
-        if (isThrowawayProbe(absolute)) return@mapNotNull null
-        absolute to readFileText(absolute)
-    }.toMap()
-}
-
-private fun patchPaths(patch: String): List<String> {
-    if (patch.isBlank()) return emptyList()
-    val result = LinkedHashSet<String>()
-    PATCH_FILE_PATTERN.findAll(patch).forEach { result += it.groupValues[1] }
-    DIFF_FILE_PATTERN.findAll(patch).forEach { match ->
-        val path = match.groupValues[1].trim()
-        if (path.isNotEmpty() && path != "/dev/null") result += path
-    }
-    return result.toList()
-}
-
-/**
- * 读取文件文本；不存在、超过 [ToolText.MAX_FILE_BYTES] 或读失败时返回 null。
- *
- * 超限不读的原因：
- * 1. 旧内容在工具执行期间要常驻内存（`pendingFiles`），执行后还要再读一份新内容做 diff，
- *    两个 2MB+ 的字符串会同时占堆，多文件 patch 时叠加更明显；
- * 2. 行级切分与 diff 拼接在大文件上会阻塞工具调用线程；
- * 3. IDE Diff 打开超大纯文本内容会让 UI 卡顿，反而失去「查看变更」的意义。
- * 与 `ToolText.MAX_FILE_BYTES`（read_file / readLines 的既有上限）保持一致。
- */
-private fun readFileText(path: String): String? {
-    return try {
-        val file = File(path)
-        if (!file.isFile || file.length() > ToolText.MAX_FILE_BYTES) null else file.readText()
-    } catch (_: Exception) {
-        null
-    }
-}
 
 /** 用执行前后的内容逐个文件算变更摘要；没有实际变化的不展示。 */
 private fun computeFileChanges(project: Project, tool: UiItem.Tool): List<FileChangeUi> {
     if (tool.pendingFiles.isEmpty()) return emptyList()
     return tool.pendingFiles.mapNotNull { (path, oldText) ->
-        val newText = readFileText(path)
-        val relative = displayRelativePath(project, path)
-        when {
-            // 文件被删除。
-            oldText != null && newText == null -> {
-                val diff = LineDiff.compute(oldText, "")
+        fileChangeOf(project, path, oldText, readFileText(path), tool.name)
+    }
+}
+
+/**
+ * 子代理带回来的改动：执行前后的全文都在事件里，直接算 diff，不用再读一次文件。
+ *
+ * 与 [computeFileChanges] 的差别只在数据来源：子代理的写操作发生在它自己的上下文里，
+ * 主对话从没记过 `pendingFiles`，事后再读也只能看到改完的样子。
+ */
+private fun subAgentChanges(project: Project, toolName: String, changes: List<ToolFileChange>): List<FileChangeUi> =
+    changes.mapNotNull { change -> fileChangeOf(project, change.path, change.before, change.after, toolName) }
+
+/** 单个文件的变更摘要；两侧内容都取不到、或前后完全一致时返回 null（不进卡片）。 */
+private fun fileChangeOf(
+    project: Project,
+    path: String,
+    oldText: String?,
+    newText: String?,
+    toolName: String,
+): FileChangeUi? {
+    val relative = displayRelativePath(project, path)
+    return when {
+        // 文件被删除。
+        oldText != null && newText == null -> {
+            val diff = LineDiff.compute(oldText, "")
+            FileChangeUi(
+                path = relative,
+                kind = FileChangeKind.DELETE,
+                added = 0,
+                removed = diff.removed,
+                diff = diff.diff,
+                oldText = oldText,
+                newText = null,
+                toolName = toolName,
+                absolutePath = path,
+            )
+        }
+        // 新建或修改。
+        newText != null -> {
+            val diff = LineDiff.compute(oldText.orEmpty(), newText)
+            val unchanged = oldText != null && diff.added == 0 && diff.removed == 0
+            if (unchanged) {
+                null
+            } else {
                 FileChangeUi(
                     path = relative,
-                    kind = FileChangeKind.DELETE,
-                    added = 0,
+                    kind = if (oldText == null) FileChangeKind.CREATE else FileChangeKind.MODIFY,
+                    added = diff.added,
                     removed = diff.removed,
                     diff = diff.diff,
                     oldText = oldText,
-                    newText = null,
-                    toolName = tool.name,
+                    newText = newText,
+                    toolName = toolName,
                     absolutePath = path,
                 )
             }
-            // 新建或修改。
-            newText != null -> {
-                val diff = LineDiff.compute(oldText.orEmpty(), newText)
-                val unchanged = oldText != null && diff.added == 0 && diff.removed == 0
-                if (unchanged) {
-                    null
-                } else {
-                    FileChangeUi(
-                        path = relative,
-                        kind = if (oldText == null) FileChangeKind.CREATE else FileChangeKind.MODIFY,
-                        added = diff.added,
-                        removed = diff.removed,
-                        diff = diff.diff,
-                        oldText = oldText,
-                        newText = newText,
-                        toolName = tool.name,
-                        absolutePath = path,
-                    )
-                }
-            }
-            else -> null
         }
+        else -> null
     }
 }
 
@@ -8048,6 +8834,7 @@ private object ToolPresentation {
         "ask_user" -> "提问"
         "todo_write" -> "计划"
         "memory_write" -> "记忆"
+        "dispatch_subagent" -> "子代理"
         else -> name
     }
 
@@ -8084,6 +8871,7 @@ private object ToolPresentation {
         "ask_user" -> ToolIcons.ASK_USER
         "todo_write" -> ToolIcons.TODO
         "memory_write" -> ToolIcons.MEMORY
+        "dispatch_subagent" -> ToolIcons.SUBAGENT
         else -> ""
     }
 
@@ -8135,13 +8923,26 @@ private object ToolPresentation {
             "call_hierarchy" -> str("symbol") + str("depth").let { if (it.isBlank()) "" else " · $it 层" }
             "run_configuration" -> str("name")
             "memory_write" -> str("title").take(24)
+            // 子代理：先报类型（explorer / executor），再报交给它的任务，卡片上一眼能看出这一轮在干什么。
+            "dispatch_subagent" -> listOf(str("type"), str("task").replace('\n', ' ').take(40))
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
             "read_image" -> path.substringAfterLast('/').substringAfterLast('\\')
             "send_input" -> str("id") + " ← " + str("text").replace('\n', ' ').ifBlank { "回车" }
             "ask_user" -> str("question")
-            // 计划：直接报进度，比把整份清单塞进一行更有用。
+            // 计划：先报进度，再报「现在做到哪」，与输入框上方卡片收起态同一口径；
+            // 单行已经超长时由外面那层 BasicText 的 Ellipsis 截断。
             "todo_write" -> {
                 val items = TodoWriteTool.itemsOf(str("items"))
-                if (items.isEmpty()) "已清空" else "${items.count { it.state == TodoWriteTool.State.DONE }}/${items.size}"
+                when {
+                    items.isEmpty() -> "已清空"
+                    else -> {
+                        val done = items.count { it.state == TodoWriteTool.State.DONE }
+                        val next = items.firstOrNull { it.state == TodoWriteTool.State.ACTIVE }
+                            ?: items.firstOrNull { it.state == TodoWriteTool.State.PENDING }
+                        if (next == null) "$done/${items.size} · 全部完成" else "$done/${items.size} · ${next.text}"
+                    }
+                }
             }
             else -> path.ifBlank { arguments.replace(Regex("\\s+"), " ").take(80) }
         }

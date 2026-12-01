@@ -284,6 +284,17 @@ object ToolIcons {
   <path d="m15 18 3 3 3-3"/>
 </svg>"""
 
+    /** 派生子代理：上面一个编排节点，向下分出两个子任务。 */
+    const val SUBAGENT: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8.5" y="2.5" width="7" height="5.5" rx="1.5"/>
+  <rect x="2.5" y="16" width="7" height="5.5" rx="1.5"/>
+  <rect x="14.5" y="16" width="7" height="5.5" rx="1.5"/>
+  <path d="M12 8v4"/>
+  <path d="M6 16v-4h12v4"/>
+</svg>"""
+
     /** 长期记忆：芯片形状，外圈引脚表示「可被取回」。 */
     const val MEMORY: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
     fill="none" stroke="currentColor" stroke-width="2"

@@ -82,9 +82,14 @@ object ToolText {
      * 按行范围读取文件。
      *
      * [range] 支持 `120-180`、`120-`、`-180`、`42` 四种写法；为空时从第 1 行开始。
+     * 只给单行（如 `42`）时前后各多返回 [SINGLE_LINE_CONTEXT] 行上下文：模型要的通常是
+     * 「这一行附近长什么样」，只回一行必然导致紧接着再读一次。
      * 单次最多返回 [maxLines] 行，被截断时在末尾提示后续范围，引导模型分段读取而不是整文件灌入。
      * [note] 是附在头部的补充说明（如符号链接指向），计入同一份字符预算——
      * 若由调用方在外面拼接，多出的字符会把尾部的 range 提示挤出预算。
+     *
+     * 正文每行都带 `L<行号>: ` 前缀：回复里的引用要求写成 `路径:行号`，正文不带行号时模型
+     * 只能再发一次 search_code 或从头部范围里估算（实测为此多花三轮）。
      */
     fun readFileRange(
         path: Path,
@@ -104,8 +109,19 @@ object ToolText {
 
         val limit = if (maxLines > 0) maxLines else total
         val parsed = parseRange(range, total)
-        val start = parsed.first.coerceIn(1, total)
-        val requestedEnd = parsed.second.coerceIn(start, minOf(total, start + limit - 1))
+        // 单行 range（如 "500"）：模型通常只是想看一眼这一行附近，只回一行它就得再读一次。
+        // 实测为此多花一整轮往返，所以这里自动扩成上下文窗口，并在头部写明扩展了范围。
+        val singleLine = !range.isNullOrBlank() && parsed.first == parsed.second
+        val start = if (singleLine) {
+            (parsed.first - SINGLE_LINE_CONTEXT).coerceIn(1, total)
+        } else {
+            parsed.first.coerceIn(1, total)
+        }
+        val requestedEnd = if (singleLine) {
+            (parsed.second + SINGLE_LINE_CONTEXT).coerceIn(start, total)
+        } else {
+            parsed.second.coerceIn(start, minOf(total, start + limit - 1))
+        }
 
         // 大文件从头读取时附结构导读：让模型一次看到「有什么、大概在哪一行」，
         // 而不是把整文件分段读完才发现目标在最后一行。
@@ -113,16 +129,18 @@ object ToolText {
 
         // 按字符预算切行：agent 对单条结果还有 12k 上限，超了会把尾部的
         //「继续读取用 range=…」一并截掉，模型就再也拿不到下一段范围，只能从头重读。
-        val noteText = note?.let { if (it.endsWith("\n")) it else it + "\n" }.orEmpty()
+        val noteText = note?.let { if (it.endsWith("\n")) it else it + "\n" }.orEmpty() +
+            if (singleLine) "[range 只给了单行，已扩展到第 $start 行起的上下文窗口]\n" else ""
         val budget = (DEFAULT_MAX_CHARS - HEADER_RESERVE - noteText.length - (outline?.length ?: 0) - TAIL_RESERVE)
             .coerceAtLeast(MIN_BODY_CHARS)
         val body = StringBuilder()
         var end = start - 1
         for (lineNo in start..requestedEnd) {
-            val line = clampLine(lines[lineNo - 1])
-            if (end >= start && body.length + line.length + 1 > budget) break
+            // 前缀也要计入字符预算：否则加了行号后，尾部的「继续读取用 range=…」会被挤掉。
+            val numbered = "L$lineNo: " + clampLine(lines[lineNo - 1])
+            if (end >= start && body.length + numbered.length + 1 > budget) break
             if (body.isNotEmpty()) body.append('\n')
-            body.append(line)
+            body.append(numbered)
             end = lineNo
         }
 
@@ -141,8 +159,10 @@ object ToolText {
         val nextEnd = minOf(total, end + limit)
         // 没取完请求的范围时要说清原因，否则模型会以为是文件只到这里。
         val trimmed = if (end < requestedEnd) "，已达单次字符上限" else ""
+        // 必须把「还有几行没读」写出来：只给下一段范围时，实测模型读完一段就当成读完整份文件，
+        // 尾部几十行从未看过却照样下结论。措辞还要给出「什么时候必须继续读」，否则它只当提示。
         return prefix + body + "\n\n[共 $total 行，本次返回 $start-$end$trimmed；" +
-            "继续读取用 range=\"$nextStart-$nextEnd\"]"
+            "还有 ${total - end} 行未读，若结论依赖这部分必须继续读取：range=\"$nextStart-$nextEnd\"]"
     }
 
     /**
@@ -152,8 +172,11 @@ object ToolText {
      *（实测一次 105 行的 pom 占掉了本轮 62% 的工具输出）。搜串把「有没有」这类问题
      * 压成一行结果；[range] 仍可把搜索限在某个行段。
      *
+     * 匹配是**字面量**的，但 `A|B|C` 这类「或」写法要先整体试一遍、没命中再拆开重搜：
+     * 模型普遍按 rg 语义写竖线，静默零命中比多扫一遍危险得多——实测同一份 89 行的配置类
+     * 被这句「没有匹配」判定成「不存在 PUBLIC_PATHS」，随后又白读两轮。
+     *
      * 命中过多时只列前 [MAX_HITS] 处并报总数：继续缩小 pattern 比翻页省得多。
-     * 零命中要说得足够死（「全文都没有」），否则模型会以为搜错地方而再整份读一遍。
      */
     fun searchFile(path: Path, pattern: String, range: String? = null): String {
         if (!Files.isRegularFile(path)) return "[$path] 文件不存在或不是普通文件"
@@ -168,25 +191,64 @@ object ToolText {
         val parsed = parseRange(range, total)
         val start = parsed.first.coerceIn(1, total)
         val end = parsed.second.coerceIn(start, total)
+
+        var scan = scanLines(lines, start, end, listOf(pattern))
+        var alternationNote = ""
+        // 字面整体没命中时才拆 `|`：真的想搜 `a || b` 这种含竖线的片段时，整体匹配先命中，
+        // 语义不会被拆坏；只有「模型按正则写成或逻辑」这一种情况走到拆分分支。
+        val alternatives = splitAlternation(pattern)
+        if (scan.matched == 0 && alternatives.isNotEmpty()) {
+            scan = scanLines(lines, start, end, alternatives)
+            if (scan.matched > 0) {
+                alternationNote = "（pattern 里的 | 已按「或」拆成 ${alternatives.size} 个关键字重搜，" +
+                    "下面每行只需命中其中一个）\n"
+            }
+        }
+        val scope = if (start == 1 && end == total) "全文 $total 行" else "第 $start-$end 行"
+        if (scan.matched == 0) {
+            return "没有匹配：$scope 里没有出现「$pattern」（字面量，不区分大小写）。" +
+                "换更短的关键字更容易命中；需要正则语义（.*、\\b 等）请用 search_code 并设 regex=true。"
+        }
+        return buildString {
+            append(alternationNote)
+            append("匹配 ${scan.matched} 处（$scope，不区分大小写）")
+            if (scan.matched > scan.lines.size) append("，只列前 ${scan.lines.size} 处，可缩小 pattern")
+            append("：")
+            // 命中偏多时先点明原因：`artifactId` 这类通用词会把整份构建脚本的行都拉进来，
+            // 一行有用的都没多给，却多付了几十行 token。
+            if (scan.matched > WIDE_HIT_HINT_AT) {
+                append("\n[命中偏多：关键字过宽，换更精确的词（如 spring-boot-starter-security）比逐行筛更省]")
+            }
+            append('\n')
+            scan.lines.forEach { append(it).append('\n') }
+        }.trimEnd()
+    }
+
+    /** 一次搜串的结果：命中总数与列出的行（最多 [MAX_HITS] 条）。 */
+    private class Scan(val matched: Int, val lines: List<String>)
+
+    /** 在 [start]..[end] 内逐行找任意一个关键字（不区分大小写），一行只计一次。 */
+    private fun scanLines(lines: List<String>, start: Int, end: Int, keywords: List<String>): Scan {
         val hits = ArrayList<String>()
         var matched = 0
         for (lineNo in start..end) {
             val line = clampLine(lines[lineNo - 1])
-            if (!line.contains(pattern, ignoreCase = true)) continue
+            if (keywords.none { line.contains(it, ignoreCase = true) }) continue
             matched++
             if (hits.size < MAX_HITS) hits += "L$lineNo: $line"
         }
-        val scope = if (start == 1 && end == total) "全文 $total 行" else "第 $start-$end 行"
-        if (matched == 0) {
-            return "没有匹配：$scope 里没有出现「$pattern」（不区分大小写）。" +
-                "这就是结论——需要确认的是「不存在」，不必再整份读这个文件。"
-        }
-        return buildString {
-            append("匹配 $matched 处（$scope，不区分大小写）")
-            if (matched > hits.size) append("，只列前 ${hits.size} 处，可缩小 pattern")
-            append("：\n")
-            hits.forEach { append(it).append('\n') }
-        }.trimEnd()
+        return Scan(matched, hits)
+    }
+
+    /**
+     * `A|B|C` → 三个关键字；不含 `|`、或拆分后不足两个非空项时返回空表（即不拆）。
+     *
+     * 带反斜杠的 pattern 说明调用方本来就想写字面量（`a\|b`），一律不拆。
+     */
+    private fun splitAlternation(pattern: String): List<String> {
+        if ('|' !in pattern || '\\' in pattern) return emptyList()
+        val parts = pattern.split('|').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        return if (parts.size > 1) parts else emptyList()
     }
 
     /**
@@ -197,6 +259,35 @@ object ToolText {
      */
     private fun clampLine(line: String): String =
         if (line.length <= LINE_MAX_CHARS) line else line.take(LINE_MAX_CHARS) + "…（本行过长，已截断）"
+
+    private val NUMBERED_LINE = Regex("""^\s*L(\d+): ?(.*)$""")
+
+    /**
+     * 剥掉 `read_file` 结果里的 `L12: ` 行号前缀，返回原始内容；不像行号块时返回 null。
+     *
+     * 正文带行号之后，模型复制 `old_text` / `new_text` 时会把前缀一并带上（实测很常见）：
+     * 逐字符匹配必然失败，写回文件更会把行号写进源码。只剥「每一行都是行号且递增」这种
+     * 明确的块——普通代码里以 `L1: ` 开头的行凑不成递增整块，误伤面很小。
+     * [minLines] 用来排除「单行恰好长得像行号」的误判。
+     */
+    fun stripLineNumbers(text: String, minLines: Int = 1): String? {
+        val lines = text.lines()
+        if (lines.size < minLines) return null
+        var previous = 0
+        val bare = ArrayList<String>(lines.size)
+        for (line in lines) {
+            if (line.isBlank()) {
+                bare += line
+                continue
+            }
+            val match = NUMBERED_LINE.find(line) ?: return null
+            val lineNo = match.groupValues[1].toIntOrNull() ?: return null
+            if (lineNo <= previous) return null
+            previous = lineNo
+            bare += match.groupValues[2]
+        }
+        return bare.joinToString("\n")
+    }
 
     /** 解析范围表达式；解析失败时退回「从头开始」。 */
     private fun parseRange(range: String?, total: Int): Pair<Int, Int> {
@@ -241,11 +332,17 @@ object ToolText {
         }.trimEnd()
     }
 
+    /** 单行 range 自动扩展的上下文行数：前后各看这么多行，足够涵盖一个方法或测试用例。 */
+    private const val SINGLE_LINE_CONTEXT = 40
+
     /** 超过该行数才附结构导读：小文件直接读完更省事。 */
     private const val OUTLINE_THRESHOLD = 800
 
     /** 文件内搜串最多列出的命中行数：再多就该缩小 pattern 了。 */
     private const val MAX_HITS = 40
+
+    /** 命中超过该数就提示「关键字过宽」：再列下去只是把整份文件重新读一遍。 */
+    private const val WIDE_HIT_HINT_AT = 8
 
     /** 单行超过这个长度就截断：压缩过的 JS/CSS 一行几十万字符，一条就吃光预算。 */
     private const val LINE_MAX_CHARS = 2_000

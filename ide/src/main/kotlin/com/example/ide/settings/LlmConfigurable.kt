@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.core.llm.LlmProtocol
 import com.example.ide.agent.AgentPoolService
 import com.example.ide.settings.ui.FormRow
 import com.example.ide.settings.ui.HGap
@@ -36,12 +37,18 @@ import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.project.ProjectManager
 import javax.swing.JComponent
 
-/** 推理强度可选值：默认 high；`off` 表示请求里不带 `reasoning` 字段。 */
+/** 推理强度可选值：默认 high；`off` 表示要求服务端不要思考（两种协议都会显式声明）。 */
 private val REASONING_EFFORTS = listOf(
     "high" to "高",
     "medium" to "中",
     "low" to "低",
     "off" to "关闭",
+)
+
+/** 接口协议可选值：两个按钮直接对应存盘的标识。 */
+private val PROTOCOLS = listOf(
+    LlmProtocol.OPENAI.id to LlmProtocol.OPENAI.label,
+    LlmProtocol.ANTHROPIC.id to LlmProtocol.ANTHROPIC.label,
 )
 
 /** 一个模型的可编辑副本：页面里所有改动先落在这里，Apply 时再写回配置。 */
@@ -51,12 +58,14 @@ private class ModelDraft(
     apiKey: String = "",
     baseUrl: String = "https://api.openai.com/v1",
     reasoningEffort: String = "high",
+    protocol: String = LlmProtocol.OPENAI.id,
 ) {
     var displayName by mutableStateOf(displayName)
     var name by mutableStateOf(name)
     var apiKey by mutableStateOf(apiKey)
     var baseUrl by mutableStateOf(baseUrl)
     var reasoningEffort by mutableStateOf(reasoningEffort)
+    var protocol by mutableStateOf(protocol)
 }
 
 private class LlmPageState(settings: LlmSettings.State) {
@@ -74,7 +83,9 @@ private class LlmPageState(settings: LlmSettings.State) {
 
     fun load(settings: LlmSettings.State) {
         drafts.clear()
-        settings.models.forEach { drafts += ModelDraft(it.displayName, it.name, it.apiKey, it.baseUrl, it.reasoningEffort) }
+        settings.models.forEach {
+            drafts += ModelDraft(it.displayName, it.name, it.apiKey, it.baseUrl, it.reasoningEffort, it.protocol)
+        }
         val index = drafts.indexOfFirst { it.displayName == settings.activeModelName }
         activeIndex = if (index >= 0) index else if (drafts.isNotEmpty()) 0 else -1
         temperature = settings.temperature.toString()
@@ -108,7 +119,8 @@ private class LlmPageState(settings: LlmSettings.State) {
                 draft.name != origin.name ||
                 draft.apiKey != origin.apiKey ||
                 draft.baseUrl != origin.baseUrl ||
-                draft.reasoningEffort != origin.reasoningEffort
+                draft.reasoningEffort != origin.reasoningEffort ||
+                draft.protocol != LlmProtocol.fromId(origin.protocol).id
             ) {
                 return true
             }
@@ -164,6 +176,7 @@ private fun persistModels(page: LlmPageState) {
             baseUrl = draft.baseUrl.trim().ifEmpty { "https://api.openai.com/v1" }
             // 空串/auto 只可能来自旧数据（已统一升级为 high），这里兼作兜底。
             reasoningEffort = draft.reasoningEffort.trim().lowercase().ifEmpty { "high" }
+            protocol = LlmProtocol.fromId(draft.protocol).id
         }
     }
     val active = settings.models.getOrNull(page.activeIndex) ?: settings.models.firstOrNull()
@@ -242,7 +255,7 @@ private fun LlmPage(page: LlmPageState) {
                     }
                 }
             }
-            FormRow("Base URL:", hint = "OpenAI 兼容接口根地址，例如 https://api.deepseek.com/v1") {
+            FormRow("Base URL:", hint = "接口根地址：OpenAI 兼容如 https://api.deepseek.com/v1；Anthropic 如 https://api.anthropic.com（自动补 /v1/messages）") {
                 SettingsTextField(
                     value = current.baseUrl,
                     onValueChange = { current.baseUrl = it },
@@ -250,10 +263,27 @@ private fun LlmPage(page: LlmPageState) {
                 )
             }
             FormRow(
+                "接口协议:",
+                hint = "决定请求地址、鉴权头与请求体结构。OpenAI 兼容走 /chat/completions（DeepSeek、通义等）；" +
+                    "Anthropic 走 /v1/messages（官方 API 与兼容网关）。切协议不改变已有的模型名与密钥。",
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PROTOCOLS.forEach { (value, label) ->
+                        if (current.protocol == value) {
+                            PrimaryButton(label) { current.protocol = value }
+                        } else {
+                            SecondaryButton(label) { current.protocol = value }
+                        }
+                        HGap(6.dp)
+                    }
+                }
+            }
+            FormRow(
                 "推理强度:",
                 hint = "对应请求里的 reasoning.effort，默认「高」。混合思考模型（如 DeepSeek 的 flash 版）默认只回正文，" +
                     "只有带上这个字段才会流式返回思考过程；网关不认识它时会自动去掉重试并在本次会话记住，不会报错。" +
-                    "选「关闭」则不发该字段，聊天里不会出现「深度思考」。",
+                    "选「关闭」会显式要求服务端不要思考（OpenAI 协议发 reasoning_effort=none，Anthropic 协议发 thinking=disabled）——" +
+                    "只“不发字段”是关不掉的，不少模型不传就按自己的默认继续思考；被拒时同样会自动退回不发送。",
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     REASONING_EFFORTS.forEach { (value, label) ->
@@ -271,9 +301,11 @@ private fun LlmPage(page: LlmPageState) {
         SectionHeader("对话参数")
         HintText(
             "上下文长度决定窗口预算：进度环、预算与压缩阈值都用它换算；历史不会按长度裁剪，" +
-                "只在实测占用超过窗口 90% 时把较早轮次摘要成一段（保留最近 2 轮原文）。",
+                "只在实测占用超过窗口 90% 时把较早轮次摘要成一段（保留最近 2 轮原文）。" +
+                "网络中断、429 限流与 5xx 会自动指数退避重试（最多 4 次，单次等待封顶 8 秒）；" +
+                "401/404 这类重发也不会变的错误直接报出，不会让您白等。",
         )
-        FormRow("Temperature:", hint = "取值 0.0 - 2.0，越大回复越随机") {
+        FormRow("Temperature:", hint = "取值 0.0 - 2.0，越大回复越随机。Anthropic 协议上限 1.0；部分 Claude 模型只接受默认值，被拒时会自动不再发送该字段") {
             NarrowField {
                 SettingsTextField(
                     value = page.temperature,

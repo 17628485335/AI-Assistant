@@ -140,6 +140,9 @@ object TurnContextBuilder {
             // Open Tabs 已移除：标签页列表对定位问题的帮助有限，还会挤占上下文预算。
             // appendList(sb, "Open Tabs", editor.openTabs)
             appendList(sb, "Diagnostics in Active File", editor.diagnostics)
+            // 诊断也会过期：项目模型没同步时，「无法解析」报错不是代码错。
+            // 不标可信度，模型就把诊断当事实，直接去改本来正确的代码（实测会去改 .iml）。
+            appendField(sb, "Diagnostics Caveat", unresolvedCaveat(editor.diagnostics))
             // 诊断类型直接决定首步该用哪个工具：这一步不写，模型就会去读生成物拼证据。
             appendField(sb, "First Step Strategy", unresolvedStrategy(editor.diagnostics))
             // 多段选区时每段补上文件路径：此时 Active File 未必是选中代码所在的文件。
@@ -226,6 +229,21 @@ object TurnContextBuilder {
     }
 
     /**
+     * 诊断的可信度说明：只对「无法解析符号」类报错给出。
+     *
+     * 这类报错有两种截然不同的根因（真缺依赖 / 项目模型没同步），未经验证前不能当事实用；
+     * 语法、类型不匹配这类诊断与项目模型无关，不需要额外说明，否则成了每轮都有的噪声。
+     */
+    private fun unresolvedCaveat(diagnostics: List<String>): String? {
+        if (!hasUnresolved(diagnostics)) return null
+        return "「无法解析 / Cannot resolve」多数是 IDE 项目模型未同步时的残余报错，不等于代码有错；" +
+            "先用 project_dependencies 分辨，未确认前不要改代码，也不要改 .iml"
+    }
+
+    private fun hasUnresolved(diagnostics: List<String>): Boolean =
+        diagnostics.any { line -> UNRESOLVED_MARKERS.any { line.contains(it, true) } }
+
+    /**
      * 「找不到符号」类报错的首步策略。
      *
      * 实测这类问题里模型会先读 .iml、`ls ~/.m2`、grep jar 路径反复拼证据（同一件事验了七遍，
@@ -233,11 +251,12 @@ object TurnContextBuilder {
      * 所以把判断顺序写进现场快照，第一步就不用猜。
      */
     private fun unresolvedStrategy(diagnostics: List<String>): String? {
-        val hit = diagnostics.any { line -> UNRESOLVED_MARKERS.any { line.contains(it, true) } }
-        if (!hit) return null
+        if (!hasUnresolved(diagnostics)) return null
         return "当前文件有「无法解析符号」类报错。先调 project_dependencies 查这个包/库是否在模块 classpath 里：" +
             "在 → 是代码问题，直接看引用处怎么改；不在 → 是项目模型没同步，" +
-            "请用户在 Maven/Gradle 面板点 Reload；不要读 .iml、也不要去 ~/.m2 找 jar 拼证据。"
+            "请用户在 Maven/Gradle 面板点 Reload；不要读 .iml、也不要去 ~/.m2 找 jar 拼证据。" +
+            "若 classpath 整体为空（IDE 没导入任何依赖），它就是根因：给结论 + 让用户 Reload 即可收尾；" +
+            "不要再用「编译能过 / 测试能过」来反证代码没问题——编译走的是构建工具，与 IDE 索引是两套。"
     }
 
     private fun appendList(sb: StringBuilder, label: String, values: List<String>) {

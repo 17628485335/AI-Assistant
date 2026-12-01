@@ -34,7 +34,7 @@ class ApplyEditTool(private val project: Project) {
     fun handle(args: Map<String, Any?>): String {
         val target = ToolPaths.resolveFile(project, args[ToolParams.CWD], args["path"])
         val oldText = args["old_text"] as? String ?: throw IllegalArgumentException("缺少 old_text 参数")
-        val newText = args["new_text"] as? String ?: throw IllegalArgumentException("缺少 new_text 参数")
+        var newText = args["new_text"] as? String ?: throw IllegalArgumentException("缺少 new_text 参数")
         if (oldText.isEmpty()) throw ToolFailure("old_text 不能为空")
         val replaceAll = args["replace_all"] as? Boolean ?: false
 
@@ -42,12 +42,22 @@ class ApplyEditTool(private val project: Project) {
         val text = readText(file)
 
         // CRLF 文件里 old_text 通常是模型按 read_file 的输出（LF）拼的，先原样试，失败再按文件换行符归一。
-        val needle = when {
-            text.contains(oldText) -> oldText
-            text.contains("\r\n") -> oldText.replace("\r\n", "\n").replace("\n", "\r\n")
-            else -> oldText
+        var needle = normalizeEol(oldText, text)
+        var hits = occurrences(text, needle)
+        // read_file 正文每行带 `L12: ` 前缀，模型常整段复制过来：先剥行号再试一次。
+        // 不处理就会回「未找到 old_text」，模型只能再读一遍文件（实测正是如此）。
+        var strippedNumbers = false
+        if (hits.isEmpty()) {
+            val stripped = ToolText.stripLineNumbers(oldText)?.let { normalizeEol(it, text) }
+            if (stripped != null && stripped != needle) {
+                val retry = occurrences(text, stripped)
+                if (retry.isNotEmpty()) {
+                    needle = stripped
+                    hits = retry
+                    strippedNumbers = true
+                }
+            }
         }
-        val hits = occurrences(text, needle)
         if (hits.isEmpty()) {
             throw ToolFailure(
                 "未找到 old_text（第一行：${oldText.lineSequence().firstOrNull()?.trim()?.take(80)}）。" +
@@ -64,6 +74,10 @@ class ApplyEditTool(private val project: Project) {
             )
         }
 
+        // 与 old_text 同理：从 read_file 输出整段复制的多行块也带行号，写进去就是往源码里插 `L12: `。
+        // old_text 已经证明是从工具输出来的（剥过行号），单行 new_text 也一并处理。
+        ToolText.stripLineNumbers(newText, minLines = if (strippedNumbers) 1 else 2)?.let { newText = it }
+
         val updated = if (replaceAll) {
             text.replace(needle, newText)
         } else {
@@ -78,10 +92,11 @@ class ApplyEditTool(private val project: Project) {
         // 改在 .iml / .idea / build 目录里的内容会被重新导入或重新构建覆盖：
         // 不提醒的话，模型会把「波浪线消失了」当成问题已修好（实测正是如此）。
         val generated = ToolFiles.generatedNote(ToolPaths.root(project), target)?.let { "\n$it" }.orEmpty()
+        val numberNote = if (strippedNumbers) "（old_text 的行号前缀已自动去掉）" else ""
         return if (replaceAll) {
-            "已更新 $relative：替换 ${hits.size} 处（首个在第 $line 行）" + position(relative, line) + generated
+            "已更新 $relative：替换 ${hits.size} 处（首个在第 $line 行）$numberNote" + position(relative, line) + generated
         } else {
-            "已更新 $relative（第 $line 行）" + position(relative, line) + generated
+            "已更新 $relative（第 $line 行）$numberNote" + position(relative, line) + generated
         }
     }
 }
@@ -106,7 +121,9 @@ class EditLinesTool(private val project: Project) {
         val target = ToolPaths.resolveFile(project, args[ToolParams.CWD], args["path"])
         val start = (args["start_line"] as? Number)?.toInt() ?: throw IllegalArgumentException("缺少 start_line 参数")
         val end = (args["end_line"] as? Number)?.toInt() ?: start
-        val newText = args["new_text"] as? String ?: throw IllegalArgumentException("缺少 new_text 参数")
+        val newText = (args["new_text"] as? String ?: throw IllegalArgumentException("缺少 new_text 参数"))
+            // read_file 的正文带 `L<行号>: ` 前缀，整段复制过来会把行号当代码写进去。
+            .let { ToolText.stripLineNumbers(it, minLines = 2) ?: it }
         if (start < 1 || end < start) throw ToolFailure("行号不合法：start_line=$start, end_line=$end（应为 1 ≤ start ≤ end）")
 
         val file = localFile(target)
@@ -162,6 +179,16 @@ private fun writeText(file: VirtualFile, text: String, project: Project) {
             file.setBinaryContent(text.toByteArray(Charsets.UTF_8))
         }
     }
+}
+
+/**
+ * 按文件换行符归一模型给的文本：CRLF 文件里 old_text 通常是照 read_file（LF）拼的。
+ * 已经在原文件里能直接命中时保持原样，避免把本来匹配的混合行尾改坏。
+ */
+private fun normalizeEol(raw: String, fileText: String): String = when {
+    fileText.contains(raw) -> raw
+    fileText.contains("\r\n") -> raw.replace("\r\n", "\n").replace("\n", "\r\n")
+    else -> raw
 }
 
 /** old_text 在全文中的所有命中位置。 */

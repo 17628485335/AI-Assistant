@@ -1,5 +1,6 @@
 package com.example.ide.tools
 
+import com.example.core.agent.subagent.DispatchSubAgentTool
 import com.example.core.tool.Tool
 import com.example.core.tool.ToolContext
 import com.example.core.tool.ToolProvider
@@ -7,8 +8,9 @@ import com.intellij.openapi.project.Project
 
 class PsiTools : ToolProvider {
     override fun provide(context: ToolContext): List<Tool> {
-        val project = (context as? IdeToolContext)?.project ?: return emptyList()
-        return listOf(
+        val ideContext = context as? IdeToolContext ?: return emptyList()
+        val project = ideContext.project
+        val tools = mutableListOf(
             Tool.of<ReadFileTool> { ReadFileTool(project).handle(it) },
             Tool.of<ReadImageTool> { ReadImageTool(project).handle(it) },
             Tool.of<ApplyEditTool> { ApplyEditTool(project).handle(it) },
@@ -52,5 +54,9 @@ class PsiTools : ToolProvider {
             // 关闭时由工具自己返回「未写入」，模型不会重试。
             Tool.of<MemoryWriteTool> { MemoryWriteTool(project).handle(it) },
         )
+        // 编排层：子代理需要运行期的模型客户端与工具表，只能由装配方（AgentPoolService）
+        // 通过 IdeToolContext 传进派发器；没有派发器就不注册，免得模型对它反复重试。
+        ideContext.subAgents?.let { tools += DispatchSubAgentTool.tool(it) }
+        return tools
     }
 }

@@ -8,7 +8,7 @@ package com.example.ide.chat
  * 于是「小节名」与「列表」在视觉上同级，长回复的层级直接塌成一整片。
  * 这里在渲染前做一次保守升级，让 [ChatComposePanel] 里为 H3 配的上下 padding 真正生效。
  *
- * 规则保持保守：
+ * 规则保持保守（标记字符统一取自 [ChatInline]，改语法不用逐处找）：
  * - 整行（去掉首尾空白）以 `**` 开头、以 `**` 结尾；
  * - 中间不再出现 `**`（`**A**：**B**` 这类多段加粗是行文强调，不是小节名）；
  * - 去掉标记后的长度不超过 [MAX_TITLE_CHARS]（超长的大段加粗是强调句）；
@@ -21,7 +21,7 @@ object MarkdownSectionTitles {
     private const val MAX_TITLE_CHARS = 48
 
     fun reduce(text: String): String {
-        if (!text.contains("**")) return text
+        if (!text.contains(ChatInline.BOLD)) return text
         return try {
             transform(text)
         } catch (_: Exception) {
@@ -35,7 +35,7 @@ object MarkdownSectionTitles {
         return lines.joinToString("\n") { line ->
             val trimmed = line.trim()
             when {
-                trimmed.startsWith("```") -> {
+                trimmed.startsWith(ChatInline.FENCE) -> {
                     inFence = !inFence
                     line
                 }
@@ -51,13 +51,14 @@ object MarkdownSectionTitles {
 
     /** 返回可升级成标题的正文（已去掉外层 `**`）；不该升级时返回 null。 */
     private fun titleOf(trimmed: String): String? {
-        // `**x**` 至少 5 个字符。
-        if (trimmed.length < 5) return null
-        if (!trimmed.startsWith("**") || !trimmed.endsWith("**")) return null
+        val mark = ChatInline.BOLD
+        // `**x**` 至少比一对标记多一个字。
+        if (trimmed.length < mark.length * 2 + 1) return null
+        if (!trimmed.startsWith(mark) || !trimmed.endsWith(mark)) return null
         if (trimmed.startsWith("#")) return null
-        val inner = trimmed.substring(2, trimmed.length - 2)
+        val inner = trimmed.substring(mark.length, trimmed.length - mark.length)
         if (inner.isBlank()) return null
-        if (inner.contains("**")) return null
+        if (inner.contains(mark)) return null
         if (inner.length > MAX_TITLE_CHARS) return null
         // 行内自带块级标记时说明它仍属于上一层的结构，不参与升级。
         val head = inner.trimStart()

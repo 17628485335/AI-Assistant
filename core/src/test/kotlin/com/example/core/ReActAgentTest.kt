@@ -1,5 +1,7 @@
 package com.example.core
 import com.example.core.agent.Agent
+import com.example.core.agent.PlanApproval
+import com.example.core.agent.PlanSnapshot
 import com.example.core.agent.ReActAgent
 import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmResponse
@@ -72,9 +74,14 @@ class ReActAgentTest {
         assertEquals(0, writes)
     }
 
-    /** 计划只是推进（勾状态、条目不变多）时同批写操作照常执行，不能把正常推进拦成多一轮。 */
+    /**
+     * 计划只是推进（勾状态、条目不变多）时写操作照常执行，不能把正常推进拦成多一轮。
+     *
+     * 推进发生在用户回应之后：第一轮写出计划就该停在这里等确认，
+     * 下一次 run 才是「用户已回应」，这时同一批里勾进度 + 改文件应当放行。
+     */
     @Test
-    fun `allows writes when the plan only progresses`() {
+    fun `allows writes when the plan only progresses after the user responds`() {
         val registry = ToolRegistry()
         var writes = 0
         registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
@@ -86,6 +93,8 @@ class ReActAgentTest {
         val client = FakeClient(
             listOf(
                 LlmResponse("", listOf(ToolCall("1", "todo_write", """{"items":"[ ] a\n[ ] b\n[ ] c"}"""))),
+                LlmResponse("计划写好了，等你确认"),
+                // 用户回应后的同一批：勾掉一步再继续改文件，属于已确认计划内的推进。
                 LlmResponse(
                     "",
                     listOf(
@@ -96,8 +105,10 @@ class ReActAgentTest {
                 LlmResponse("final answer"),
             ),
         )
+        val agent: Agent = ReActAgent(client, registry)
 
-        ReActAgent(client, registry).run("do it")
+        agent.run("do it")
+        agent.run("开始执行")
 
         assertEquals(1, writes)
     }
@@ -197,6 +208,36 @@ class ReActAgentTest {
     }
 
     /**
+     * 零命中的搜索结果同样是「没有收获」。
+     *
+     * 实测浪费形态：搜 `cors|CORS|跨域` 零命中 → 换个词再搜 → 仍然零命中，来回好几轮；
+     * 这类输出长度够长、每次又都不同，按指纹判重永远抓不到，于是每轮都被当成一步进展。
+     */
+    @Test
+    fun `counts zero-hit searches as no information`() {
+        val registry = ToolRegistry()
+        var executed = 0
+        registry.register(
+            ToolSpec("search_code", "Search text", mapOf("query" to ToolSpec.ParameterSpec())),
+        ) { _ ->
+            executed++
+            ToolOutput(
+                "(没有匹配结果)\n\n[搜索范围：src——只在这个范围内搜过]\n（零命中就是结论）",
+                noNewInfo = true,
+            )
+        }
+        val client = FakeClient(List(3) { i -> LlmResponse("", listOf(ToolCall("$i", "search_code", """{"query":"q$i"}"""))) })
+        val agent: Agent = ReActAgent(client, registry, maxSteps = 25, softSteps = 15)
+
+        val result = agent.run("question")
+
+        // 第 2 轮就要求换思路，第 3 轮判定无收获并收尾。
+        assertEquals(3, executed)
+        assertEquals(4, result.steps)
+        assertTrue(client.receivedMessages[2].any { it.content?.contains("没有带来任何新信息") == true })
+    }
+
+    /**
      * 成功的写操作永远算进展，哪怕回执文案逐字相同。
      *
      * 同一文件连改三处时，回执只是行号不同，而指纹会把数字抹掉——
@@ -274,6 +315,132 @@ class ReActAgentTest {
     }
 
     /**
+     * 结论短路只在结论后的几步内生效，之后放行。
+     *
+     * 用户可能在结论给出后重新导入了项目模型，这时同一份取证会得出不同答案；
+     * 永久封死就再没有拿到新结果的机会。但窗口也不能只有一步：实测结论往往与一批
+     * 「再确认一下」的读取排在同一批或多走一步，只拦一步时后面照样把文件读满。
+     */
+    @Test
+    fun `lets the model re-probe once the conclusion window expires`() {
+        val registry = ToolRegistry()
+        var probes = 0
+        var reads = 0
+        registry.register(
+            ToolSpec("project_dependencies", "List deps", mapOf("filter" to ToolSpec.ParameterSpec())),
+        ) { _ ->
+            probes++
+            ToolOutput("模块 classpath 里一个库都没有", conclusive = true)
+        }
+        registry.register(ToolSpec("read_file", "Read file", mapOf("path" to ToolSpec.ParameterSpec()))) { _ ->
+            reads++
+            "文件内容{$reads}"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "project_dependencies", """{"filter":"spring"}"""))),
+                // 第 2、3、4 步都在窗口内（CONCLUSION_WINDOW = 3）：全部被拦。
+                // 换文件名而不是换行范围：同参数的重复调用会被逐字节判重拦掉，混淆了要验证的这道门。
+                LlmResponse("", listOf(ToolCall("2", "read_file", """{"path":"a.iml"}"""))),
+                LlmResponse("", listOf(ToolCall("3", "read_file", """{"path":"b.iml"}"""))),
+                LlmResponse("", listOf(ToolCall("4", "read_file", """{"path":"c.iml"}"""))),
+                // 窗口已过期（第 5 步）：放行。
+                LlmResponse("", listOf(ToolCall("5", "read_file", """{"path":"d.iml"}"""))),
+                LlmResponse("final answer"),
+            ),
+        )
+
+        ReActAgent(client, registry).run("why cannot resolve")
+
+        assertEquals(1, probes)
+        assertEquals(1, reads)
+    }
+
+    /**
+     * 结论之后整份读构建脚本属同类取证，按行范围或按关键字取一段照读。
+     *
+     * 实测：project_dependencies 报零依赖后紧接一步整份读 pom（4.3k 字符），
+     * 而声明已经在工具输出里；反过来，准备改动构建脚本时的定点读不该被拦。
+     */
+    @Test
+    fun `blocks bulk reads of build scripts after a conclusive answer`() {
+        val registry = ToolRegistry()
+        registry.register(
+            ToolSpec("project_dependencies", "List deps", mapOf("filter" to ToolSpec.ParameterSpec())),
+        ) { _ -> ToolOutput("模块 classpath 里一个库都没有", conclusive = true) }
+        var reads = 0
+        registry.register(
+            ToolSpec(
+                "read_file",
+                "Read file",
+                mapOf(
+                    "path" to ToolSpec.ParameterSpec(),
+                    "range" to ToolSpec.ParameterSpec(),
+                    "pattern" to ToolSpec.ParameterSpec(),
+                ),
+            ),
+        ) { _ ->
+            reads++
+            "文件内容"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "project_dependencies", """{"filter":"spring"}"""))),
+                LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("2", "read_file", """{"path":"pom.xml"}"""),
+                        ToolCall("3", "read_file", """{"path":"pom.xml","range":"1-40"}"""),
+                        ToolCall("4", "read_file", """{"path":"build.gradle"}"""),
+                    ),
+                ),
+                LlmResponse("final answer"),
+            ),
+        )
+
+        ReActAgent(client, registry).run("why cannot resolve")
+
+        // 整份读被拦下，带 range 的定点读照执行。
+        assertEquals(1, reads)
+    }
+
+    /**
+     * 结论刚出时跑测试：照常执行，但结果里补一句「这不能反证」。
+     *
+     * 对应实测里的浪费形态：已确认「IDE 模型未同步」后，模型仍把 57 个用例全跑了一遍来自证，
+     * 结论一个字没变。不拦执行（改过代码确实要验证），只把这一点说清楚。
+     */
+    @Test
+    fun `marks build self-check that runs right after a conclusive answer`() {
+        val registry = ToolRegistry()
+        registry.register(
+            ToolSpec("project_dependencies", "List deps", mapOf("filter" to ToolSpec.ParameterSpec())),
+        ) { _ -> ToolOutput("模块 classpath 里一个库都没有", conclusive = true) }
+        var ran = 0
+        registry.register(ToolSpec("run_tests", "Run tests", mapOf("target" to ToolSpec.ParameterSpec()))) { _ ->
+            ran++
+            "57 tests passed"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "project_dependencies", """{"filter":"spring"}"""))),
+                LlmResponse("", listOf(ToolCall("2", "run_tests", """{"target":"*"}"""))),
+                LlmResponse("final answer"),
+            ),
+        )
+
+        val result = ReActAgent(client, registry).run("why cannot resolve")
+
+        // 照常执行：改动后确实需要验证，这里只加提醒，不拦。
+        assertEquals(1, ran)
+        val toolMessage = result.messages.first { it.role == Role.TOOL && it.content?.contains("57 tests passed") == true }
+        assertTrue(toolMessage.content!!.contains("与 IDE 索引是否同步无关"))
+    }
+
+    /**
      * 同一目标反复查（同一文件的不同行范围）计入停滞。
      *
      * 逐字节判重兜不住这种形态：参数确实不同，但拿到的还是同一件事。
@@ -304,6 +471,47 @@ class ReActAgentTest {
         val result = ReActAgent(client, registry, maxSteps = 25, softSteps = 15).run("question")
 
         // 第 3 次开始提示换目标，第 5 次判定停滞：第 5 次仍然执行，第 6 轮收尾不再执行。
+        assertEquals(5, reads)
+        assertEquals(6, result.steps)
+        assertTrue(client.receivedMessages[3].any { it.content?.contains("同一个目标") == true })
+    }
+
+    /**
+     * `read_file` 换个 pattern 再问一遍，仍是同一份证据。
+     *
+     * 实测同一份 89 行的配置类被读了三次：整读 → pattern 查关键字 → 换 pattern 再查。
+     * 旧判定把 pattern 算进目标键，三次都被当成「不同目标」，第 3 次零命中还被当成新发现。
+     */
+    @Test
+    fun `counts reads with different patterns as the same target`() {
+        val registry = ToolRegistry()
+        var reads = 0
+        registry.register(
+            ToolSpec(
+                "read_file",
+                "Read file",
+                mapOf("path" to ToolSpec.ParameterSpec(), "pattern" to ToolSpec.ParameterSpec()),
+            ),
+        ) { args ->
+            reads++
+            // 每次输出连数字抹掉后也不同：让结果指纹不参与判定，单独验证「同一目标」这一道。
+            val marker = 'a' + reads
+            "$marker pattern=${args["pattern"]} " + "内容".repeat(100)
+        }
+
+        val patterns = listOf("PUBLIC_PATHS", "anyRequest", "csrf", "permitAll", "formLogin", "cors")
+        val client = FakeClient(
+            List(6) { i ->
+                LlmResponse(
+                    "",
+                    listOf(ToolCall("$i", "read_file", """{"path":"SecurityConfig.java","pattern":"${patterns[i]}"}""")),
+                )
+            },
+        )
+
+        val result = ReActAgent(client, registry, maxSteps = 25, softSteps = 15).run("question")
+
+        // 与「同文件不同行段」一致：第 3 次提示换目标，第 5 次判定停滞，第 6 轮不再执行。
         assertEquals(5, reads)
         assertEquals(6, result.steps)
         assertTrue(client.receivedMessages[3].any { it.content?.contains("同一个目标") == true })
@@ -357,5 +565,240 @@ class ReActAgentTest {
         val result = agent.run("question")
 
         assertTrue(result.messages.any { it.content?.contains("Unknown tool") == true })
+    }
+
+    /**
+     * 计划刚写出、用户还没确认：后续写操作必须拦下。
+     *
+     * 旧版只拦「同一批」，模型下一批直接派 executor 就绕过了确认环节。
+     */
+    @Test
+    fun `blocks writes while the plan waits for approval`() {
+        val registry = ToolRegistry()
+        var executorRuns = 0
+        registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
+        registry.register(
+            ToolSpec("dispatch_subagent", "sub agent", mapOf("type" to ToolSpec.ParameterSpec())),
+        ) {
+            executorRuns++
+            "改完了"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "todo_write", """{"items":"[ ] a\n[ ] b"}"""))),
+                LlmResponse("", listOf(ToolCall("2", "dispatch_subagent", """{"type":"executor"}"""))),
+                LlmResponse("plan ready"),
+            ),
+        )
+
+        val result = ReActAgent(client, registry).run("do it")
+
+        assertEquals(0, executorRuns)
+        assertTrue(result.messages.any { it.content?.contains("用户还没有确认") == true })
+    }
+
+    /**
+     * 已确认的计划被改写成另一份：同批写操作必须重新拦下。
+     *
+     * 用户确认的是具体内容；把第 2 步改成另一件事、再顺手照着改文件，
+     * 等于拿没被看过的计划去动工作区。只看「条目数有没有变多」漏掉了这一类。
+     */
+    @Test
+    fun `blocks writes when the approved plan is rewritten in the same batch`() {
+        val registry = ToolRegistry()
+        var writes = 0
+        registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
+        registry.register(ToolSpec("write_demo", "write", mapOf("text" to ToolSpec.ParameterSpec()))) {
+            writes++
+            "written"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "todo_write", """{"items":"[ ] a\n[ ] b\n[ ] c"}"""))),
+                LlmResponse("plan ready"),
+                // 用户回应后计划被改写（条目数一样、正文不同）：同批写必须被拦。
+                LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("2", "todo_write", """{"items":"[ ] a\n[ ] 换成 X\n[ ] c"}"""),
+                        ToolCall("3", "write_demo", """{"text":"x"}"""),
+                    ),
+                ),
+                LlmResponse("final answer"),
+            ),
+        )
+        val agent: Agent = ReActAgent(client, registry)
+
+        agent.run("do it")
+        agent.run("换成 X")
+
+        assertEquals(0, writes)
+    }
+
+    /**
+     * explorer 返回后还没据此写计划就派 executor：必须拦下。
+     *
+     * 实测最容易被绕过的形态——探索报告一回来，模型顺手就派执行子代理，
+     * 用户第一次看到计划时文件已经改完。用户回应之后，同一份计划的执行才放行。
+     */
+    @Test
+    fun `blocks executor until the exploration is turned into a confirmed plan`() {
+        val registry = ToolRegistry()
+        var executorRuns = 0
+        registry.register(
+            ToolSpec("dispatch_subagent", "sub agent", mapOf("type" to ToolSpec.ParameterSpec())),
+        ) { args ->
+            if (args["type"] == "executor") executorRuns++
+            "探索结论：核心入口在 ChatComposePanel"
+        }
+        registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
+        registry.register(ToolSpec("ask_user", "ask", mapOf("question" to ToolSpec.ParameterSpec()))) { _ ->
+            ToolOutput("按这个计划执行吗？", stop = true)
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "dispatch_subagent", """{"type":"explorer","task":"摸清入口"}"""))),
+                // 探索回来直接派执行：被拦。
+                LlmResponse("", listOf(ToolCall("2", "dispatch_subagent", """{"type":"executor","task":"改入口"}"""))),
+                // 改走「计划 + 确认」：这一批照常执行，ask_user 结束本轮。
+                LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("3", "todo_write", """{"items":"[ ] 改入口\n[ ] 跑测试"}"""),
+                        ToolCall("4", "ask_user", """{"question":"按这个计划执行吗？"}"""),
+                    ),
+                ),
+                // 用户确认后的下一轮：执行放行。
+                LlmResponse("", listOf(ToolCall("5", "dispatch_subagent", """{"type":"executor","task":"改入口"}"""))),
+                LlmResponse("done"),
+            ),
+        )
+        val agent: Agent = ReActAgent(client, registry)
+
+        val planned = agent.run("看看入口，然后改")
+
+        assertEquals(0, executorRuns)
+        assertTrue(planned.messages.any { it.content?.contains("explorer 已经把现状查清") == true })
+        assertTrue(planned.awaitingUserInput)
+
+        agent.run("开始执行")
+
+        assertEquals(1, executorRuns)
+    }
+
+    /**
+     * 重建后的 agent 接着上次的进度继续：已确认计划里勾进度 + 改文件照常放行。
+     *
+     * 恢复的是原文（含标记），条目数由它现算。若条目数没恢复（当成 0），
+     * 这一批就会被误判成「新计划」而多问一次——多问还能忍，真正要防的是相反方向。
+     */
+    @Test
+    fun `keeps step progress across a rebuild`() {
+        val registry = ToolRegistry()
+        var writes = 0
+        registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
+        registry.register(ToolSpec("write_demo", "write", mapOf("text" to ToolSpec.ParameterSpec()))) {
+            writes++
+            "written"
+        }
+
+        val snapshots = mutableListOf<PlanSnapshot>()
+        val client = FakeClient(
+            listOf(
+                LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("1", "todo_write", """{"items":"[x] a\n[x] b\n[ ] c"}"""),
+                        ToolCall("2", "write_demo", """{"text":"x"}"""),
+                    ),
+                ),
+                LlmResponse("final answer"),
+            ),
+        )
+        val agent: Agent = ReActAgent(
+            client,
+            registry,
+            initialPlan = PlanSnapshot("[x] a\n[~] b\n[ ] c", PlanApproval.APPROVED),
+            onPlanChanged = { snapshots += it },
+        )
+
+        agent.run("继续")
+
+        assertEquals(1, writes)
+        // 勾完的那一步也落了盘：step 进度不是只活在内存里的。
+        assertTrue(snapshots.last().items.contains("[x] b"))
+    }
+
+    /**
+     * 重建时恢复「探索完、还没写计划」：直接派 executor 必须被拦。
+     *
+     * 这个标记不依赖用户回应：用户没看到过任何计划，就算这次重启后的第一句话是
+     * 「开始改」，模型也不能拿探索报告当许可。
+     */
+    @Test
+    fun `blocks executor restored as exploration without a plan`() {
+        val registry = ToolRegistry()
+        var executorRuns = 0
+        registry.register(
+            ToolSpec("dispatch_subagent", "sub agent", mapOf("type" to ToolSpec.ParameterSpec())),
+        ) {
+            executorRuns++
+            "改完了"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "dispatch_subagent", """{"type":"executor","task":"改入口"}"""))),
+                LlmResponse("done"),
+            ),
+        )
+        val agent: Agent = ReActAgent(
+            client,
+            registry,
+            initialPlan = PlanSnapshot(items = "", approval = PlanApproval.NONE, exploredSincePlan = true),
+        )
+
+        val result = agent.run("开始执行")
+
+        assertEquals(0, executorRuns)
+        assertTrue(result.messages.any { it.content?.contains("explorer 已经把现状查清") == true })
+    }
+
+    /**
+     * 重启后处于「待确认」：用户这句话就是回应，解锁并落盘 approved。
+     *
+     * 解锁只改审批状态，计划正文（含 step 进度）原样保留——否则重启一次就从第 1 步重来。
+     */
+    @Test
+    fun `restored pending plan is approved by the next turn`() {
+        val registry = ToolRegistry()
+        var writes = 0
+        registry.register(ToolSpec("write_demo", "write", mapOf("text" to ToolSpec.ParameterSpec()))) {
+            writes++
+            "written"
+        }
+
+        val snapshots = mutableListOf<PlanSnapshot>()
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "write_demo", """{"text":"x"}"""))),
+                LlmResponse("done"),
+            ),
+        )
+        val agent: Agent = ReActAgent(
+            client,
+            registry,
+            initialPlan = PlanSnapshot("[x] a\n[~] b", PlanApproval.PENDING),
+            onPlanChanged = { snapshots += it },
+        )
+
+        agent.run("开始执行")
+
+        assertEquals(1, writes)
+        assertEquals(PlanApproval.APPROVED, snapshots.first().approval)
+        assertEquals("[x] a\n[~] b", snapshots.first().items)
     }
 }

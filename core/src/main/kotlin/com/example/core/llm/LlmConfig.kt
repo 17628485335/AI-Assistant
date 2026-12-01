@@ -25,4 +25,10 @@ data class LlmConfig(
      * 网关不认识这个字段时会自动去掉重试，并在这份 client 上记住，后续不再重发。
      */
     val reasoningEffort: String? = null,
+    /**
+     * 接口协议：默认 OpenAI 兼容（历史行为），选 Anthropic 时改用 Messages API。
+     *
+     * 放在末尾且带默认值：现有调用点都是按位置传前三个参数，加在尾部不会改变它们。
+     */
+    val protocol: LlmProtocol = LlmProtocol.OPENAI,
 )

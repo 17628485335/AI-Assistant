@@ -10,12 +10,32 @@ data class Tool(
     fun execute(argumentsJson: String): ToolResult = try {
         val args = gson.fromJson<Map<String, Any?>>(argumentsJson, MAP_TYPE) ?: emptyMap()
         val output = handler(args)
-        ToolResult(true, output.text, output.images, output.stop, output.conclusive)
+        ToolResult(
+            ok = true,
+            content = output.text,
+            images = output.images,
+            stop = output.stop,
+            conclusive = output.conclusive,
+            noNewInfo = output.noNewInfo,
+            changes = output.changes,
+        )
     } catch (failure: ToolFailure) {
         // 工具主动上报的失败（如命令退出码非 0）：内容原样回给模型，不加框架前缀。
-        ToolResult(false, failure.message.orEmpty())
+        // 失败也要带上已经落地的改动：多文件补丁改到一半失败时，宿主仍需把它们列进变更列表。
+        ToolResult(false, failure.message.orEmpty(), changes = failure.changes)
     } catch (e: Exception) {
         ToolResult(false, "Tool '${spec.name}' failed: ${e.message}")
+    } catch (linkage: LinkageError) {
+        // 类加载级失败（NoClassDefFoundError、ZipException 包在里面的那种）：
+        // 插件 jar 在运行中被就地替换（热更新 / 构建任务覆盖）才会出现，一次请求里的其他步骤其实没问题。
+        // 它是 Error 而不是 Exception，不在这里接住就会穿透到协程，把整轮对话崩成一段堆栈，
+        // 模型连「换个工具继续」的机会都没有。
+        ToolResult(
+            false,
+            "Tool '${spec.name}' 无法执行：类加载失败（${linkage.javaClass.simpleName}: ${linkage.message}）。" +
+                "这是插件 jar 在运行中被替换后才会出现的环境问题，不是参数写错；" +
+                "不要重试本工具，也不要换个参数重试：请先重启 IDE，再继续当前任务。",
+        )
     }
 
     companion object {
@@ -26,7 +46,8 @@ data class Tool(
          * 注册一个工具。
          *
          * handler 返回 `String` 或 [ToolOutput] 均可：绝大多数工具只需要一段文本，
-         * 只有带图（read_image）或要结束本轮（ask_user）的工具才需要构造后者。
+         * 带图（read_image）、要结束本轮（ask_user）、或零命中要声明「没有信息」（search_code）
+         * 的工具才需要构造后者。
          */
         inline fun <reified C : Any> of(
             noinline handler: (Map<String, Any?>) -> Any,
@@ -57,5 +78,11 @@ data class Tool(
  *
  * 与普通异常的区别：消息会原样作为 tool 输出回到模型，不带 `Tool 'x' failed:` 前缀，
  * 让「命令退出码非 0」这类业务失败保持可读，同时把 `ok=false` 传给 agent 的终止判断。
+ *
+ * [changes] 是失败前已经落地的文件变更：子代理的一步可能改了两个文件才被第三个文件卡住，
+ * 这些改动真实存在，界面必须看得到、也允许撤销。
  */
-class ToolFailure(message: String) : RuntimeException(message)
+class ToolFailure(
+    message: String,
+    val changes: List<ToolFileChange> = emptyList(),
+) : RuntimeException(message)

@@ -1,5 +1,6 @@
 package com.example.core.agent
 
+import com.example.core.llm.LlmRetryNotice
 import com.example.core.message.Message
 import com.example.core.message.Role
 import com.example.core.tool.ToolSpec
@@ -7,6 +8,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
 interface Agent {
+
+    /**
+     * 安装模型请求重试的通知器；null = 移除。
+     *
+     * 默认空实现：不关心进度的 Agent（测试替身、旁路 agent）直接忽略。
+     * 回调跑在请求线程上，实现必须自行切到 UI 线程。
+     */
+    fun setRetryListener(listener: ((LlmRetryNotice) -> Unit)?) {}
 
     /**
      * 每次请求随 tools 字段重发的工具声明开销（token）。

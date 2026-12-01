@@ -2,9 +2,13 @@ package com.example.core.llm
 
 import java.io.IOException
 import java.io.InputStream
+import java.net.ConnectException
+import java.net.NoRouteToHostException
 import java.net.http.HttpClient
+import java.net.http.HttpConnectTimeoutException
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.time.Duration
 import kotlin.random.Random
 
@@ -48,8 +52,14 @@ internal object LlmHttp {
      *
      * 返回值可能是 2xx，也可能是重试用尽后仍失败的那份响应——错误正文留给调用方读，
      * 各协议的报错文案不同，不该在这里统一。
+     *
+     * @param onRetry 每次退避等待**开始前**回调一次（跑在当前请求线程上，实现需自行切 UI 线程）。
+     *   界面靠它把状态行从「等待模型响应」变成「连接失败，2 秒后重试（2/4）」。
      */
-    fun send(request: HttpRequest): HttpResponse<InputStream> {
+    fun send(
+        request: HttpRequest,
+        onRetry: (LlmRetryNotice) -> Unit = {},
+    ): HttpResponse<InputStream> {
         var attempt = 0
         while (true) {
             val response = try {
@@ -58,14 +68,14 @@ internal object LlmHttp {
                 // HttpTimeoutException / ConnectException 都是 IOException：一个字节都没收到，
                 // 重发不会产生重复内容。
                 if (attempt >= maxRetries) throw networkFailure(attempt, e)
-                pause(attempt++, null)
+                pause(attempt++, null, networkReason(e), onRetry)
                 continue
             }
             if (response.statusCode() !in RETRYABLE_STATUS) return response
             // 重试前必须把这份响应的流关掉，否则连接会一直挂在服务端这边。
             if (attempt >= maxRetries) return response
             runCatching { response.body().close() }
-            pause(attempt++, retryAfterMillis(response))
+            pause(attempt++, retryAfterMillis(response), statusReason(response.statusCode()), onRetry)
         }
     }
 
@@ -75,13 +85,23 @@ internal object LlmHttp {
      * 服务端给了 `Retry-After` 就听它的（但封顶 [MAX_RETRY_AFTER_MILLIS]，别让一个
      * 夸张的头把界面卡住几分钟）；没给就按 base * 2^n 走，再叠加半档随机抖动，
      * 避免多标签页同时被限流后又一齐撞上来。
+     *
+     * @param attempt 已经重试过几轮（0 = 刚失败的是首次请求）。
      */
-    private fun pause(attempt: Int, retryAfterMillis: Long?) {
+    private fun pause(
+        attempt: Int,
+        retryAfterMillis: Long?,
+        reason: String,
+        onRetry: (LlmRetryNotice) -> Unit,
+    ) {
         val exponential = baseDelayMillis shl attempt
         val jittered = exponential + Random.nextLong(0, baseDelayMillis + 1)
         val delay = retryAfterMillis
             ?.coerceAtMost(MAX_RETRY_AFTER_MILLIS)
             ?: jittered.coerceAtMost(MAX_DELAY_MILLIS)
+        // 先通知再睡：用户看到的应该是「N 秒后重试」，而不是等完了才被告知。
+        // 回调包一层 runCatching——状态行报错不该把整轮请求带下去。
+        runCatching { onRetry(LlmRetryNotice(attempt + 1, maxRetries, delay, reason)) }
         try {
             Thread.sleep(delay)
         } catch (e: InterruptedException) {
@@ -89,6 +109,21 @@ internal object LlmHttp {
             Thread.currentThread().interrupt()
             throw e
         }
+    }
+
+    /** 网络层失败的中文说法：区分「连不上」与「连上了但不回」对用户排查有用。 */
+    private fun networkReason(e: IOException): String = when (e) {
+        is HttpConnectTimeoutException -> "连接超时"
+        is HttpTimeoutException -> "等待响应超时"
+        is ConnectException -> "连接失败"
+        is NoRouteToHostException -> "网络不可达"
+        else -> "网络错误"
+    }
+
+    private fun statusReason(status: Int): String = when (status) {
+        408 -> "服务端等待超时（HTTP 408）"
+        429 -> "请求被限流（HTTP 429）"
+        else -> "服务暂时不可用（HTTP $status）"
     }
 
     /** `Retry-After` 只认秒数形式；HTTP-date 形式在网关里几乎见不到，认不出来就走指数退避。 */

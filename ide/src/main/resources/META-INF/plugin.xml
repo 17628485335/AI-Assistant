@@ -32,6 +32,11 @@
             displayName="Praxis"/>
         <applicationConfigurable
             parentId="praxis"
+            instance="com.example.ide.settings.GeneralConfigurable"
+            id="praxis.general"
+            displayName="通用"/>
+        <applicationConfigurable
+            parentId="praxis"
             instance="com.example.ide.settings.LlmConfigurable"
             id="praxis.llm"
             displayName="模型设置"/>

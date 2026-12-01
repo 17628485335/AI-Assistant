@@ -172,6 +172,9 @@ class ReActAgent(
         var noInfoStreak = 0
         // 工具显式要求结束本轮（ask_user）：把它的内容作为本轮回答，不再请求模型。
         var stopWith: String? = null
+        // 本轮是否执行过 ask_user（成功与否都算）：执行过就说明选择已经交到用户手里，
+        // 收尾时不再补确认卡片——否则界面上会并排出现两张同类提问。
+        var askedUser = false
         // 本轮已附带的图片张数：图片每轮都随历史重发，不设上限时多次读图能把预算吃穿。
         var attachedImages = 0
         // 工具是否刚给出过结论（如 project_dependencies 零命中 = 项目模型没同步），记的是步号。
@@ -419,6 +422,7 @@ class ReActAgent(
                         attachedImages += toolResult.images.size
                     }
                 }
+                if (call.name == ASK_USER_TOOL) askedUser = true
                 if (toolResult.stop && stopWith == null) stopWith = toolResult.content
                 emit(
                     AgentStreamEvent.ToolExecuted(
@@ -448,6 +452,27 @@ class ReActAgent(
             if (stalled) forceSummary = true
         }
 
+        // 计划写出来了、用户还没点头，但这一轮收尾没有把选择交出去（模型把「A 还是 B」写进了正文）：
+        // 由框架补一张确认卡片。正文里的问题在界面上没有可点的选项，用户只能打字，
+        // 而打字会被当成新一轮任务——同一轮的计划与变更当场被切成两半。
+        // 事件形状与真正的 ask_user 完全一致，界面按同一条路径渲染、按同一条路径回答；
+        // 唯一的区别是不写进 conversation：历史里凭空多一条 tool 消息而没有对应的 tool_calls，
+        // 网关会直接判 400（工具结果只能来自模型自己那次调用）。
+        val autoAsked = planApproval == PlanApproval.PENDING && stopWith == null && !askedUser
+        if (autoAsked) {
+            val arguments = approvalArguments()
+            emit(AgentStreamEvent.ToolCallStarted(ASK_USER_TOOL, arguments, APPROVAL_CALL_ID))
+            emit(
+                AgentStreamEvent.ToolExecuted(
+                    name = ASK_USER_TOOL,
+                    content = approvalPrompt(),
+                    ok = true,
+                    arguments = arguments,
+                    callId = APPROVAL_CALL_ID,
+                ),
+            )
+        }
+
         emit(
             AgentStreamEvent.Complete(
                 AgentResult(
@@ -456,7 +481,7 @@ class ReActAgent(
                     steps,
                     finishReason,
                     // ask_user 这类工具结束本轮时，问题就是本轮的全部输出，没有「最终回答」是正常的。
-                    awaitingUserInput = stopWith != null,
+                    awaitingUserInput = stopWith != null || autoAsked,
                 ),
             ),
         )
@@ -950,10 +975,18 @@ class ReActAgent(
         private const val LAST_STEP_HINT =
             "信息已经足够。请立即基于已有的观察结果给出最终回答，不要再调用任何工具。"
 
-        /** 到达软上限后的收敛提示：先回顾已有结果，再决定是否真的还需要工具。 */
+        /**
+         * 到达软上限后的收敛提示：先回顾已有输出，再决定是否真的还需要工具。
+         *
+         * 必须单独给 `ask_user` 留一句口子：实测模型把「不要再调用工具」读成连提问都算，
+         * 于是把「A 还是 B」写进正文末尾——界面上没有可点的选项，用户只能打字，
+         * 而打字在界面上会被当成新一轮任务。ask_user 本来就结束本轮，不会多花一次请求。
+         */
         private const val SOFT_STEP_HINT =
             "已经执行了很多步工具调用。请先回顾已有输出：如果问题已经定位，请直接给出结论；" +
-                "只有确实缺少关键信息时才继续调用工具，并避免重复之前执行过的命令。"
+                "只有确实缺少关键信息时才继续调用工具，并避免重复之前执行过的命令。" +
+                "需要用户拍板的事（范围、方案选择、确认计划）例外：仍要用 ask_user 提出并结束本轮，" +
+                "不要写成正文末尾的一句话——正文里的问题没有可点的选项，用户只能打字，会被当成新一轮任务。"
 
         /** 死循环或硬上限后的收尾提示：这一轮只允许写结论。 */
         private const val FORCE_SUMMARY_HINT =
@@ -1086,6 +1119,43 @@ class ReActAgent(
         private const val APPROVAL_PENDING_NOTE =
             "计划刚写出，用户还没有确认。先用 ask_user 把这份计划交给用户确认" +
                 "（问题如「按这个计划执行吗？」，选项「开始执行|先调整计划」），用户回应后才能动手。"
+
+        /** 提问工具名，与 `AskUserTool` 的 `@ToolMeta(name)` 保持一致。 */
+        private const val ASK_USER_TOOL = "ask_user"
+
+        /**
+         * 兜底确认卡片的内容：与 [APPROVAL_PENDING_NOTE] 里要求模型说的那一套逐字一致。
+         *
+         * 文案固定在这里而不是让模型再生成一次：模型的确认句句式每次不同，
+         * 而这两个选项是闸门的语义（点头 = 解锁写操作），不能随措辞漂移。
+         */
+        private const val APPROVAL_QUESTION = "按这个计划执行吗？"
+        private const val APPROVAL_OPTIONS = "开始执行|先调整计划"
+
+        /**
+         * 兜底确认卡片的调用 id。
+         *
+         * 固定值而不是随机：它从不进历史，也不需要与模型的 tool_call 配对；
+         * 会话里每轮重新出现同一个 id，界面按「本次请求内的 callId」配对即可。
+         */
+        private const val APPROVAL_CALL_ID = "plan-approval"
+
+        /** 兜底确认卡片的参数：与 `AskUserTool` 收到的 JSON 同形（question + options）。 */
+        private fun approvalArguments(): String =
+            """{"question":"$APPROVAL_QUESTION","options":"$APPROVAL_OPTIONS"}"""
+
+        /**
+         * 兜底确认卡片的工具结果正文。
+         *
+         * 卡片本身只用参数渲染，这段是「复制卡片」与历史回看时能看懂的那个版本，
+         * 因此与 ask_user 的真实输出排成同一个形状（一句问题 + 编号选项 + 回复方式）。
+         */
+        private fun approvalPrompt(): String {
+            val options = APPROVAL_OPTIONS.split('|')
+                .mapIndexed { index, option -> "${index + 1}) $option" }
+                .joinToString("\n")
+            return "$APPROVAL_QUESTION\n\n$options\n回复序号即可，也可以直接说你的想法。"
+        }
 
         /** explorer 刚返回、还没有据此写计划时，写操作的统一回执。 */
         private const val EXPLORED_NOTE =

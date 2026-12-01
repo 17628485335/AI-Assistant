@@ -3,6 +3,7 @@ import com.example.core.context.ContextPolicy
 import com.example.core.context.TokenCounter
 import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmResponse
+import com.example.core.llm.LlmRetryNotice
 import com.example.core.llm.LlmStreamEvent
 import com.example.core.message.ToolCall
 import kotlinx.coroutines.flow.Flow
@@ -23,6 +24,11 @@ abstract class BaseAgent(
         TokenCounter.estimateTools(tools.map { it.spec }, contextBudget.model)
 
     override fun toolSpecs(): List<ToolSpec> = tools.map { it.spec }
+
+    /** 转给模型客户端：子代理与父 agent 共用同一份 client，所以两边都能收到。 */
+    override fun setRetryListener(listener: ((LlmRetryNotice) -> Unit)?) {
+        client.setRetryListener(listener)
+    }
 
     protected fun chat(messages: List<Message>, onToken: (String) -> Unit): LlmResponse =
         client.chat(messages, tools.map { it.spec }, onToken)

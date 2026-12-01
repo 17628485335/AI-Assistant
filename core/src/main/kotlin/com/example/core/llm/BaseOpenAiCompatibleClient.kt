@@ -36,6 +36,18 @@ abstract class BaseOpenAiCompatibleClient(
         }
 
     /**
+     * 重试进度通知器：界面状态行用。
+     *
+     * 一份 client 同一时刻只服务一轮请求，单槽就够；改由 [setRetryListener] 管理。
+     */
+    @Volatile
+    private var retryListener: ((LlmRetryNotice) -> Unit)? = null
+
+    override fun setRetryListener(listener: ((LlmRetryNotice) -> Unit)?) {
+        retryListener = listener
+    }
+
+    /**
      * 网关是否接受 `reasoning` 字段：null = 还没试过，true = 接受过，false = 拒过。
      *
      * 只在这份 client 上记忆：换了模型或网关就会被上层换成新实例，
@@ -260,7 +272,9 @@ abstract class BaseOpenAiCompatibleClient(
             .timeout(Duration.ofSeconds(config.timeoutSeconds))
             .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
             .build()
-        return LlmHttp.send(request)
+        // 取一次快照：回调可能在这期间被清掉（本轮结束），不该对着 null 调用。
+        val listener = retryListener
+        return LlmHttp.send(request) { notice -> listener?.invoke(notice) }
     }
 
     protected open fun messageToJson(message: Message): JsonObject = JsonObject().apply {

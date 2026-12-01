@@ -10,6 +10,7 @@ import org.junit.jupiter.api.assertThrows
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -106,6 +107,40 @@ class LlmRetryTest {
         } finally {
             server.close()
         }
+    }
+
+    @Test
+    fun `retry progress is reported before each backoff`() = withFastRetry {
+        val notices = CopyOnWriteArrayList<LlmRetryNotice>()
+        val hits = AtomicInteger()
+        withServer { server ->
+            server.createContext("/v1/chat/completions") { exchange ->
+                exchange.requestBody.close()
+                if (hits.incrementAndGet() <= 2) {
+                    exchange.sendResponseHeaders(503, -1)
+                    exchange.close()
+                } else {
+                    exchange.reply(200, OK_SSE)
+                }
+            }
+            val client = clientFor(server)
+            client.setRetryListener { notices += it }
+
+            assertEquals("ok", client.chat(listOf(Message.user("hi"))).content)
+        }
+
+        // 每次退避前一条：界面靠它把状态行换成「N 秒后重试」。
+        assertEquals(listOf(1, 2), notices.map { it.attempt })
+        assertTrue(
+            notices.all { it.maxAttempts == 4 && it.reason.contains("503") && it.delayMillis > 0 },
+            notices.toString(),
+        )
+    }
+
+    @Test
+    fun `notice text uses seconds and milliseconds`() {
+        assertEquals("连接失败，2 秒后重试（2/4）", LlmRetryNotice(2, 4, 2_000, "连接失败").describe())
+        assertEquals("网络错误，500 毫秒后重试（1/4）", LlmRetryNotice(1, 4, 500, "网络错误").describe())
     }
 
     private fun clientFor(server: HttpServer) =

@@ -530,6 +530,25 @@ class ReActAgentTest {
         assertTrue(client.receivedMessages[2].any { it.content?.contains("先回顾已有输出") == true })
     }
 
+    /**
+     * 收敛提示不能把「需要用户拍板」一起禁掉。
+     *
+     * 实测模型把它读成「这一轮不许再调工具」，于是把「A 还是 B」写进正文末尾：
+     * 界面上没有可点的选项，用户从输入框回答会被当成新一轮任务。
+     */
+    @Test
+    fun `soft step hint still allows asking the user`() {
+        val infinite = LlmResponse("", listOf(ToolCall("1", "unknown", "{}")))
+        val client = FakeClient(List(20) { infinite })
+        val agent: Agent = ReActAgent(client, ToolRegistry(), maxSteps = 10, softSteps = 3)
+
+        agent.run("question")
+
+        val hint = client.receivedMessages[2].lastOrNull { it.role == Role.SYSTEM }?.content.orEmpty()
+        assertTrue(hint.contains("ask_user"))
+        assertTrue(hint.contains("不要写成正文末尾"))
+    }
+
     @Test
     fun `tool failure is reported with ok false`() {
         val registry = ToolRegistry()

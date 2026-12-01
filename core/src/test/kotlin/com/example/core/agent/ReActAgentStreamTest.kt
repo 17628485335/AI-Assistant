@@ -9,6 +9,7 @@ import com.example.core.llm.LlmUsage
 import com.example.core.message.Message
 import com.example.core.message.Role
 import com.example.core.message.ToolCall
+import com.example.core.tool.ToolOutput
 import com.example.core.tool.ToolSpec
 import com.example.core.tool.ToolRegistry
 import kotlinx.coroutines.flow.Flow
@@ -211,5 +212,77 @@ class ReActAgentStreamTest {
 
         assertEquals(listOf("a", "b"), tokens)
         assertEquals("ab", result.answer)
+    }
+
+    /**
+     * 计划写出来了、模型却把确认问题写进了正文：框架自己补一张确认卡片。
+     *
+     * 正文里的问题没有可点的选项，用户只能打字，而打字在界面上会被当成新一轮任务，
+     * 刚写好的计划与变更当场被切开。卡片必须与真正的 ask_user 同形，界面才不用区分两者。
+     */
+    @Test
+    fun `asks for plan approval when the model ends with prose`() = runBlocking {
+        val registry = ToolRegistry()
+        registry.register(
+            ToolSpec("todo_write", "Plan", mapOf("items" to ToolSpec.ParameterSpec())),
+        ) { "计划已保存" }
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("1", "todo_write", """{"items":"[ ] a\n[ ] b"}""")),
+                ),
+                listOf("范围是 A 还是 B？") to LlmResponse("有一件事必须你定：范围是 A 还是 B？"),
+            ),
+        )
+        val agent = ReActAgent(client, registry)
+
+        val events = agent.runStream("重构").toList()
+
+        val prompted = events.filterIsInstance<AgentStreamEvent.ToolExecuted>().filter { it.name == "ask_user" }
+        assertEquals(1, prompted.size)
+        assertEquals("plan-approval", prompted.single().callId)
+        assertTrue(prompted.single().arguments.contains("开始执行|先调整计划"))
+        // 卡片必须排在正文之后：先给结论、再请用户拍板。
+        assertEquals(
+            listOf("ToolCallStarted", "ToolExecuted", "Complete"),
+            events.takeLast(3).map { it::class.simpleName },
+        )
+        val complete = events.last() as AgentStreamEvent.Complete
+        assertTrue(complete.result.awaitingUserInput)
+        // 卡片只走界面，不进历史：凭空多一条 tool 消息而没有对应的 tool_calls，网关会判 400。
+        assertTrue(complete.result.messages.none { it.content?.contains("开始执行") == true })
+    }
+
+    /** 模型自己调了 ask_user：它那张就是入口，不能再补一张。 */
+    @Test
+    fun `does not add a second prompt when the model asked itself`() = runBlocking {
+        val registry = ToolRegistry()
+        registry.register(
+            ToolSpec("todo_write", "Plan", mapOf("items" to ToolSpec.ParameterSpec())),
+        ) { "计划已保存" }
+        registry.register(
+            ToolSpec("ask_user", "Ask", mapOf("question" to ToolSpec.ParameterSpec())),
+        ) { ToolOutput("按这个计划执行吗？", stop = true) }
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("1", "todo_write", """{"items":"[ ] a\n[ ] b"}""")),
+                ),
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("2", "ask_user", """{"question":"按这个计划执行吗？"}""")),
+                ),
+            ),
+        )
+        val agent = ReActAgent(client, registry)
+
+        val events = agent.runStream("重构").toList()
+
+        val prompted = events.filterIsInstance<AgentStreamEvent.ToolExecuted>().filter { it.name == "ask_user" }
+        assertEquals(1, prompted.size)
+        assertEquals("2", prompted.single().callId)
+        assertEquals(2, client.callCount)
     }
 }

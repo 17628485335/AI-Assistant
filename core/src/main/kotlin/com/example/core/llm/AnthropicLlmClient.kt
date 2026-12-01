@@ -36,6 +36,14 @@ import java.time.Duration
  */
 class AnthropicLlmClient(protected val config: LlmConfig) : LlmClient {
 
+    /** 重试进度通知器：界面状态行用；单槽就够（一份 client 同一时刻只服务一轮请求）。 */
+    @Volatile
+    private var retryListener: ((LlmRetryNotice) -> Unit)? = null
+
+    override fun setRetryListener(listener: ((LlmRetryNotice) -> Unit)?) {
+        retryListener = listener
+    }
+
     /**
      * 被网关接受过的输出额度：null = 还没降过档，使用默认值。
      *
@@ -425,7 +433,9 @@ class AnthropicLlmClient(protected val config: LlmConfig) : LlmClient {
             .timeout(Duration.ofSeconds(config.timeoutSeconds))
             .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
             .build()
-        return LlmHttp.send(request)
+        // 取一次快照：回调可能在这期间被清掉（本轮结束），不该对着 null 调用。
+        val listener = retryListener
+        return LlmHttp.send(request) { notice -> listener?.invoke(notice) }
     }
 
     /**

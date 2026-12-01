@@ -44,6 +44,11 @@ private class OverviewEntry(
 
 private val overviewEntries = listOf(
     OverviewEntry(
+        title = "通用",
+        description = "调整对话页面的整体字体大小等界面偏好",
+        configurable = GeneralConfigurable::class.java,
+    ),
+    OverviewEntry(
         title = "模型设置",
         description = "选择默认使用的模型，管理模型名称与 API Key",
         configurable = LlmConfigurable::class.java,

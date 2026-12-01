@@ -131,6 +131,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -142,6 +143,7 @@ import com.example.core.agent.AgentStreamEvent
 import com.example.core.agent.subagent.SubAgentType
 import com.example.core.llm.LlmClients
 import com.example.core.llm.LlmConfig
+import com.example.core.llm.LlmRetryNotice
 import com.example.core.llm.LlmUsage
 import com.example.core.llm.LlmProtocol
 import com.example.core.message.HumanMessage
@@ -177,6 +179,7 @@ import com.example.ide.tools.readFileText
 import com.example.ide.tools.writableFiles
 import com.example.ide.ui.SvgIcon
 import com.example.ide.ui.themeColor
+import com.example.ide.settings.GeneralSettings
 import com.example.ide.settings.LlmConfigurable
 import com.example.ide.settings.LlmSettings
 import com.intellij.icons.AllIcons
@@ -275,7 +278,11 @@ class ChatComposePanel(private val project: Project) {
         // 行距对齐参考稿：13sp 正文配 21sp 行高（≈1.6 倍），比原来的 20sp 更松一档。
         // 列表的圆点/序号必须复用同一条 TextStyle：Jewel 的列表项是顶部对齐的 Row，
         // 只有字号与行高都和首行正文一致，标记才会落在同一条基线上。
-        val bodyTextStyle = TextStyle(fontFamily = bodyFont, fontSize = 13.sp, lineHeight = 21.sp)
+        val bodyTextStyle = TextStyle(
+            fontFamily = bodyFont,
+            fontSize = CHAT_BODY_FONT_SIZE.sp,
+            lineHeight = CHAT_BODY_LINE_HEIGHT.sp,
+        )
         // 行内样式统一入口：标题的字号/字重只能靠「换掉 textStyle 的 inlines」来表达
         // （原因见下方 heading 处的注释），所以把构建过程抽成函数，正文与各级标题共用一份定义。
         fun inlinesWith(textStyle: TextStyle): InlinesStyling = InlinesStyling.create(
@@ -460,7 +467,16 @@ class ChatComposePanel(private val project: Project) {
             )
         }
         ProvideMarkdownStyling(project, styling, markdownBlockRenderer = blockRenderer) {
-            ChatScreen(this@ChatComposePanel, model, styling, blockRenderer)
+            // 对话页面整体字号（设置 → 通用）：只放大 sp 的缩放系数，density 原样不动，
+            // 所以间距、卡片宽度、图标这些 dp 尺寸不受影响，布局不会跟着走形。
+            // 包在最外层：正文、输入框、工具卡片、计划列表、历史浮层一起缩放。
+            val baseDensity = LocalDensity.current
+            val fontScale = GeneralSettings.getInstance().chatFontScale
+            CompositionLocalProvider(
+                LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * fontScale),
+            ) {
+                ChatScreen(this@ChatComposePanel, model, styling, blockRenderer)
+            }
         }
     }
 
@@ -603,6 +619,14 @@ private class UiSession(val id: String) {
     /** 当前所处阶段（仅生成中有值）；消息列表底部与状态行据此显示进度。 */
     var phase by mutableStateOf<AgentPhase?>(null)
 
+    /**
+     * 请求失败、正在等待重试时的提示（null = 正常）。
+     *
+     * 只活到这次等待结束：文案是「N 秒后重试」，等完了就不再成立（见状态行的倒计时）。
+     * 重试仍然失败时不靠它报错——那是错误气泡的事。
+     */
+    var retryNotice by mutableStateOf<LlmRetryNotice?>(null)
+
     /** 正在执行那一轮的取消句柄；null 表示当前还没有可取消的请求。 */
     var indicator: ProgressIndicator? = null
 
@@ -628,6 +652,13 @@ private class QueuedTurn(
     val text: String,
     val images: List<String>,
     val mode: String,
+    /**
+     * 这句是对提问卡片（ask_user）的回答。
+     *
+     * 只影响两件事：把那张卡片标成「已回答」，以及气泡按「回答」的样式显示（缩进 + 连接线）。
+     * 轮次不受影响：一轮 = 用户发一次请求到模型给出最终回复，回答与普通提问一样是新的一轮。
+     */
+    val answersAskUser: Boolean = false,
     /** 引用名 → 真实路径（发送时快照）：输入框随后会被清空，解析只能靠这份副本。 */
     val mentionResolution: Map<String, String>,
     /** 输入框里还留着的文件块名字（气泡高亮用），与 [mentionResolution] 同一时刻快照。 */
@@ -676,6 +707,15 @@ private sealed interface UiItem {
          * 有这份快照就能直接按路径定位。历史会话恢复的提问没有该信息，回退按文件名查找。
          */
         val mentionPaths: Map<String, String> = emptyMap(),
+        /**
+         * 这句是对上一条 ask_user 的回答（点选项、卡片里自由回答、直接在底部输入框说都算）。
+         *
+         * 只决定显示：气泡按「回答」的样式排在提问卡片下方（缩进 + 连接线 + 标签），
+         * 让读者看出它在回上面那个问题。轮次不因此改变——
+         * 一轮 = 用户发一次请求到模型给出最终回复，回答是这一轮的开头，不是上一轮的尾巴
+         * （判据见 `awaitingAnswer`，历史恢复见 restoreAskUserAnswers）。
+         */
+        var answering: Boolean = false,
     ) : UiItem {
         /** 本轮实际注入的 turn_context；历史会话恢复的消息没有该信息，因此可空。 */
         var context by mutableStateOf<String?>(null)
@@ -865,6 +905,14 @@ private enum class AgentPhase(val label: String) {
     WaitingModel("等待模型响应..."),
     RunningTool("工具执行中..."),
 }
+
+/**
+ * 「N 秒后重试」在等待结束后再留一小会儿。
+ *
+ * 退避结束时更新状态本身是准的，但两行文字紧挨着切换会闪；多留 400ms 让用户看清楚
+ * 「已经在重试了」，而不是以为提示只是跳了一下。
+ */
+private const val RETRY_NOTICE_LINGER_MILLIS = 400L
 
 private class ChatModel(val project: Project) {
 
@@ -1412,8 +1460,14 @@ private class ChatModel(val project: Project) {
         )
     }
 
-    /** 轮次序号（1-based），与卡片上「本轮」的口径一致：最后一条提问排在前面时取的是它的序号。 */
-    private fun roundIndexOf(session: UiSession): Int = session.items.count { it is UiItem.User }
+    /**
+     * 轮次序号（1-based），与卡片上「本轮」的口径一致：最后一条提问排在前面时取的是它的序号。
+     *
+     * 一轮 = 用户发一次请求到模型给出最终回复。ask_user 的回答也是一次发送，
+     * 因而同样是一轮的开头，一起计数（见 [UiItem.User.answering]：那里只影响气泡样式）。
+     */
+    private fun roundIndexOf(session: UiSession): Int =
+        session.items.count { it is UiItem.User }
 
     private fun restore(session: UiSession, stored: List<StoredMessage>) {
         // 图片只落文件名，字节另存：这里统一读回 data URL，气泡缩略图与下一轮请求共用同一份。
@@ -1655,6 +1709,8 @@ private class ChatModel(val project: Project) {
         }
         val dropped = session.queue.size
         session.queue.clear()
+        // 取消意味着不再重试：那句「N 秒后重试」立刻收回，不跟下一轮混淆。
+        session.retryNotice = null
         if (dropped > 0) notify("已取消当前轮次，并清掉 $dropped 条排队消息")
     }
 
@@ -2100,6 +2156,7 @@ private class ChatModel(val project: Project) {
     private fun requestSessionTitle(session: UiSession, firstUserText: String, manual: Boolean) {
         if (!manual) {
             if (session.title != ChatSessionStore.DEFAULT_TITLE) return
+            // 只在「第一条提问」时自动起名：回答也是一次发送，同样计入。
             if (session.items.count { it is UiItem.User } != 1) return
             if (!autoTitleRequested.add(session.id)) return
         }
@@ -2222,6 +2279,8 @@ private class ChatModel(val project: Project) {
             val prefix = if (text.isNotEmpty() && !text.last().isWhitespace()) " " else ""
             val merged = text + prefix + option
             input = TextFieldValue(merged, TextRange(merged.length))
+            // 用户选了选项但想在主输入框里再补一句：发出去时仍算对卡片的回答
+            // （判据只看「末尾还挂着待回答的卡片」，见 [awaitingAnswer]），只是气泡按回答样式显示。
             inputFocusTick++
             return true
         }
@@ -2248,6 +2307,8 @@ private class ChatModel(val project: Project) {
         val draftMentions = HashMap(mentionResolution)
         val draftImages = HashMap(imageChips)
         input = TextFieldValue(answer, TextRange(answer.length))
+        // 这张卡片里写的就是对上一条 ask_user 的回答（由 [awaitingAnswer] 判定）：
+        // 只影响卡片是否标为已回答与气泡样式；轮次上它和普通提问一样开新的一轮。
         send()
         if (inputText.isBlank() && draft.text.isNotBlank()) {
             input = draft
@@ -2271,6 +2332,20 @@ private class ChatModel(val project: Project) {
     }
 
     /**
+     * 消息流末尾是否还挂着一张没回答的 ask_user 卡片。
+     *
+     * 只有这种情况才算「在答那张卡片」：ask_user 结束的是模型那一轮，用户接下来说的任何一句
+     * 都是这张卡片的答案——从底部输入框打字也一样。与历史恢复同一口径
+     * （见 `restoreAskUserAnswers`：「ask_user 之后的第一句」就是答案）。
+     *
+     * 它不决定轮次：一轮 = 用户发一次请求到模型给出最终回复，回答也是新的一轮的开头。
+     */
+    private fun awaitingAnswer(session: UiSession): Boolean {
+        val last = session.items.lastOrNull() as? UiItem.Tool ?: return false
+        return last.name == "ask_user" && last.answer == null
+    }
+
+    /**
      * 发送当前输入框里的提问。
      *
      * 不再等上一轮结束：提问先入本会话的队列，会话空闲时立刻开始，
@@ -2278,12 +2353,18 @@ private class ChatModel(val project: Project) {
      * 于是不同标签页可以同时跑，同一标签页也能连发多条。
      */
     fun send() {
+        val session = activeSession
         // 图片块只是输入框里的占位：发出去的是图片本身，正文里把 `@截图.png` 抹掉，
         // 否则模型会去找一个不存在的文件（也会被当成文件引用）。
         val text = textWithoutImageChips(inputText.trim())
         // 只贴图不写字也是合法提问（「这个界面哪里不对」）。
         val images = imagesIn(inputText)
         if (text.isEmpty() && images.isEmpty()) return
+        // 末尾还挂着一张没回答的提问卡片时，这句话就是它的答案：ask_user 结束的是模型那一轮，
+        // 用户接下来说的任何一句都是在答它，从底部输入框打字也一样。这一判定只用来把卡片标成
+        // 已回答、气泡按回答样式显示；不再拿「句子里含着回填的选项」当条件——
+        // 那个限制会让手敲的答案既答不上卡片也看不出归属。
+        val answers = awaitingAnswer(session)
         val settings = LlmSettings.getInstance().settings
         if (settings.getActiveModel().apiKey.isBlank()) {
             notify("请先在设置中配置模型 API Key")
@@ -2297,7 +2378,6 @@ private class ChatModel(val project: Project) {
             )
         }
 
-        val session = activeSession
         // 输入框的现场全部先快照：入队后输入框立刻清空，轮到这一条时这些值早已不在。
         // 编辑器快照同样只在此刻可靠：用户点进输入框后编辑器选区就消失了。
         val liveSnapshot = TurnContextBuilder.captureEditor(
@@ -2308,6 +2388,7 @@ private class ChatModel(val project: Project) {
             text = text,
             images = images,
             mode = mode,
+            answersAskUser = answers,
             mentionResolution = HashMap(mentionResolution),
             mentionNames = mentionNames,
             editorSnapshot = editorSnapshotWith(liveSnapshot),
@@ -2342,8 +2423,12 @@ private class ChatModel(val project: Project) {
         session.generating = true
         session.stopRequested = false
         session.phase = AgentPhase.WaitingModel
+        // 回答也是一次新发送：不沿用上一段的步号，本次请求内从第 1 轮重新数。
         // 带着前一条的回答重新取一次历史，与逐条手动发送完全一致。
-        val view = addRound(session, turn.text, turn.images, turn.mentionNames, turn.mentionResolution)
+        val view = addRound(
+            session, turn.text, turn.images, turn.mentionNames, turn.mentionResolution,
+            answering = turn.answersAskUser,
+        )
         scrollToBottomTick++
         // 首次提问后异步生成标签页标题；独立请求，不阻塞本轮回答。
         if (turn.text.isNotBlank()) generateSessionTitle(session, turn.text)
@@ -2361,16 +2446,28 @@ private class ChatModel(val project: Project) {
         val images = turn.images
         val settings = LlmSettings.getInstance().settings
         val profile = settings.getActiveModel()
-        // 这一句同样是上一条 ask_user 的答案（包括手动输入的自由回答）：
+        // 这一句就是上一条 ask_user 的答案（点选项、卡片里自由回答，或直接在底部输入框里说）：
         // 不标记的话，卡片会一直停在「等你回答」，选项还能再点一次。
         // 放在执行时而不是点击时判断：排队期间前面那轮可能才刚产出 ask_user 卡片。
-        settlePendingAskUser(session, text)
+        if (turn.answersAskUser) settlePendingAskUser(session, text)
         // 新一轮开始：上一轮留在输入框上方的计划/变更卡片到此为止（上一轮成为「非最后一段」，
         // 它的变更会在本轮落盘时归档成消息流里的折叠块），清空待确认列表与本轮处理结果后重新累积。
+        // 回答卡片的那一句同样是新的一轮，不例外。
         session.pendingChanges.clear()
         session.settledChanges.clear()
         val agent = AgentPoolService.getInstance(project)
             .agent(settings, readOnly = turn.mode.equals("Chat", ignoreCase = true), owner = session.id)
+        // 模型请求失败重试的进度：客户端在每次退避开始前回调，这里切回 EDT 写状态行。
+        // 通知器挂在被缓存的 agent（以及共享的 client）上，本轮结束时必须摘掉，
+        // 否则这份 lambda 会把 session 一直留住。
+        agent.setRetryListener { notice ->
+            uiLater {
+                // 已经点过停止就不再提示：这一轮马上以「已取消」收尾，
+                // 再显示「N 秒后重试」会自相矛盾（退避期间的取消收不到中断，只能挡住文案）。
+                val canceled = session.stopRequested || session.indicator?.isCanceled == true
+                if (!canceled) session.retryNotice = notice
+            }
+        }
         // 用完整历史（含 assistant / tool 消息），不能用视图条目拼。
         // 注意：本轮用户消息要等 turn_context 渲染完再写入，保证「写进历史的内容 === 请求里的内容」，
         // 这样历史只追加不重写，前缀缓存才能逐轮命中。
@@ -2478,6 +2575,7 @@ private class ChatModel(val project: Project) {
                             if (indicator.isCanceled) throw com.intellij.openapi.progress.ProcessCanceledException()
                             when (event) {
                                 is AgentStreamEvent.LlmCallStarted -> {
+                                    // 步号就是本次请求内的模型调用序号：每轮从第 1 轮开始数。
                                     round = event.round
                                     roundThinking.setLength(0)
                                     roundContent.setLength(0)
@@ -2768,16 +2866,28 @@ private class ChatModel(val project: Project) {
                     // 最终回答挂上用量快照：回复底部的 token / 耗时 chip 重启后靠它还原。
                     // 其余消息（提问、工具、过程说明）没有 chip，不必多存一份。
                     val answerRecordIndex = roundRecords.indexOfLast { it.role == Role.ASSISTANT }
+                    val historyRecords = roundRecords.mapIndexed { index, message ->
+                        // 轮次只挂在最终回答上：恢复后的「第 N 轮」标题与摘要里的
+                        // 「N 次模型调用」都靠它；其余消息的轮次已由 thinking / tool 投影记录，
+                        // 两条投影各记一次会让同一个轮次被算两次。
+                        val isAnswer = index == answerRecordIndex
+                        message.toStored(round = if (isAnswer) round else 0).also { stored ->
+                            if (isAnswer) stored.usage = answerStoredUsage
+                        }
+                    }
+                    // 末尾那张还没回答的提问卡片要排在最终回答之后，与显示顺序一致：
+                    // 计划待确认的兜底卡片是模型给完结论才补上来的（见 ReActAgent 的 autoAsked），
+                    // 按「过程记录在前」写盘会让重开的会话把它排回结论上面，
+                    // 而且消息流末尾就查不到这张待回答的卡片（见 awaitingAnswer），打字又被当成新一轮。
+                    val tailPrompt = processRecords.lastOrNull()?.takeIf {
+                        it.kind == StoredMessage.KIND_TOOL && it.toolName == "ask_user"
+                    }
                     store.appendMessages(
                         session.id,
-                        processRecords + roundRecords.mapIndexed { index, message ->
-                            // 轮次只挂在最终回答上：恢复后的「第 N 轮」标题与摘要里的
-                            // 「N 次模型调用」都靠它；其余消息的轮次已由 thinking / tool 投影记录，
-                            // 两条投影各记一次会让同一个轮次被算两次。
-                            val isAnswer = index == answerRecordIndex
-                            message.toStored(round = if (isAnswer) round else 0).also { stored ->
-                                if (isAnswer) stored.usage = answerStoredUsage
-                            }
+                        if (tailPrompt == null) {
+                            processRecords + historyRecords
+                        } else {
+                            processRecords.dropLast(1) + historyRecords + tailPrompt
                         },
                     )
                 } catch (e: Exception) {
@@ -2821,9 +2931,13 @@ private class ChatModel(val project: Project) {
                         persistUsage(session.id)
                     }
                 } finally {
+                    // 必须先摘通知器：下一轮在 startNextTurn 里会重新注册，
+                    // 放到下面的 uiLater 里才清就会把新一轮的通知也一并抹掉。
+                    agent.setRetryListener(null)
                     uiLater {
                         session.generating = false
                         session.phase = null
+                        session.retryNotice = null
                         session.indicator = null
                         session.stopRequested = false
                         // 队列里还有就接着跑下一条：同会话的多条提问按顺序执行，
@@ -2849,8 +2963,10 @@ private class ChatModel(val project: Project) {
         images: List<String> = emptyList(),
         names: List<String> = mentionNames,
         paths: Map<String, String> = HashMap(mentionResolution),
+        /** true = 这是 ask_user 的回答：只影响气泡样式，轮次上它和其他提问一样是新的一轮。 */
+        answering: Boolean = false,
     ): RoundView {
-        val user = UiItem.User(text, images, names, paths)
+        val user = UiItem.User(text, images, names, paths, answering)
         session.items += user
         // 不再预置空的 Assistant 占位：条目按事件真实顺序追加，
         // 否则最终返回会固定出现在思考/工具之前。
@@ -3273,6 +3389,18 @@ private val chatContentPadding: Dp = 20.dp
 /** 消息列的最大内容宽度：用户气泡、回答正文、工具/变更卡片共用同一列宽，宽屏下左右边界一致。 */
 private val chatContentMaxWidth: Dp = 820.dp
 
+/**
+ * 对话正文的字号与行高（sp）。
+ *
+ * 设置页的字号预览直接引用这两个值：预览与真实渲染共用一套基准，
+ * 以后调正文排版时预览不会悄悄跑偏。
+ */
+internal const val CHAT_BODY_FONT_SIZE = 13f
+internal const val CHAT_BODY_LINE_HEIGHT = 21f
+
+/** 次要信息（工具卡片、计划行、状态行）的字号，同样给设置页的预览引用。 */
+internal const val CHAT_META_FONT_SIZE = 12f
+
 @Composable
 private fun ChatScreen(
     panel: ChatComposePanel,
@@ -3289,7 +3417,18 @@ private fun ChatScreen(
             val active = model.activeSession
             val phase = active.phase
             val queued = active.queue.size
+            val retry = active.retryNotice
+            // 「N 秒后重试」只在等待期间成立：等完了就收回，重新显示常规阶段
+            // （重试成功就是「等待模型响应」，重试也失败则会有错误气泡接管）。
+            LaunchedEffect(retry) {
+                if (retry != null) {
+                    delay(retry.delayMillis + RETRY_NOTICE_LINGER_MILLIS)
+                    if (active.retryNotice === retry) active.retryNotice = null
+                }
+            }
             val statusLabel = when {
+                retry != null && queued > 0 -> "${retry.describe()}（另有 $queued 条排队）"
+                retry != null -> retry.describe()
                 phase != null && queued > 0 -> "${phase.label}（另有 $queued 条排队）"
                 phase != null -> phase.label
                 queued > 0 -> "$queued 条消息排队中..."
@@ -4125,6 +4264,9 @@ private sealed interface RenderUnit {
  * 判定边界：一条用户提问之后、下一条提问之前为一轮；轮内 isFinal 的助手正文是最终回复，
  * 保持可见，其余（思考、过程说明、工具调用、步骤提示）全部进同一个组，不拆成多块。
  * streaming 为 true 时最后一轮不折叠——生成过程中必须实时可见。
+ *
+ * 一轮 = 用户发一次请求到模型给出最终回复：ask_user 的回答同样是一轮的开头，
+ * 因此它和普通提问一样夺走归属，上一段的计划/变更也随之归档。
  */
 private fun buildRenderUnits(
     items: List<UiItem>,
@@ -4135,9 +4277,16 @@ private fun buildRenderUnits(
     val buffer = ArrayList<UiItem>()
     var owner: UiItem.User? = null
 
-    fun flush(isLastSegment: Boolean) {
+    /**
+     * 产出一段内容。
+     *
+     * @param roundOver true = 这一段确实是一轮的结尾（下一条是新的提问）：除折叠组外
+     *   再把计划与变更归档成常驻块；false = 正在跑的当前轮，或轮中间的 ask_user 停顿。
+     * @param live true = 正在生成的那一段：不折叠，过程要实时可见。
+     */
+    fun flush(roundOver: Boolean, live: Boolean) {
         if (buffer.isEmpty()) return
-        if (streaming && isLastSegment) {
+        if (streaming && live) {
             buffer.forEach { result += RenderUnit.Single(it) }
             buffer.clear()
             return
@@ -4145,8 +4294,12 @@ private fun buildRenderUnits(
         // 失败/取消的轮次：提示本身就是 isFinal 的助手正文（默认值），
         // 因此走 finalAnswers 分支保持可见，不会被过程组吞掉。
         // ask_user 是「在等你回答」的控件，不是可收起的执行细节：
-        // 折进过程组会让问题随组一起消失。它保持独立，排在过程组之后。
-        val prompts = buffer.filterIsInstance<UiItem.Tool>().filter { it.name == "ask_user" }
+        // 折进过程组会让问题随组一起消失。它保持独立，并且与最终回复一起按原始顺序输出：
+        // 计划待确认的兜底卡片是正文之后才补上来的（见 ReActAgent 的 autoAsked），
+        // 固定「提问在前」会把它排到结论上面，看起来像先问再解释。
+        val visible = buffer.filter {
+            it.isFinalAnswer() || (it is UiItem.Tool && it.name == "ask_user")
+        }
         val finalAnswers = buffer.filter { it.isFinalAnswer() }
         val process = buffer.filterNot {
             it.isFinalAnswer() || (it is UiItem.Tool && it.name == "ask_user")
@@ -4162,15 +4315,14 @@ private fun buildRenderUnits(
                 process.forEach { result += RenderUnit.Single(it) }
             }
         }
-        prompts.forEach { result += RenderUnit.Single(it) }
-        finalAnswers.forEach { result += RenderUnit.Single(it) }
+        visible.forEach { result += RenderUnit.Single(it) }
         // 计划还挂在没回答的确认卡片上时不归档：用户确认之前不摆进度，
         // 否则「任务进度」会和提问卡片同时出现，看起来像已经开工。
         // 回答之后（点选项或直接发下一条）answer 变非空，重组时会照常归档。
         val pendingApproval = buffer.any { it is UiItem.Tool && it.name == "ask_user" && it.answer == null }
         // 计划进度只归档「已经过去的轮次」：当前轮由输入框上方的实时卡片负责，
         // 两处同时出现会让同一份计划在一屏里重复两次。
-        if (!isLastSegment && user != null && !pendingApproval) {
+        if (roundOver && user != null && !pendingApproval) {
             buffer.filterIsInstance<UiItem.Tool>()
                 .lastOrNull { it.name == "todo_write" && it.ok != false }
                 ?.let { todoItemsOf(it) }
@@ -4180,7 +4332,7 @@ private fun buildRenderUnits(
         // 已结束的轮次把变更归档成折叠块：只统计主对话自己工具卡记录的变更，
         // 保留/撤销不影响归档结果；最后一段（当前轮）不归档，交给输入框上方的卡片。
         // 子代理的改动不进来：它在自己的卡片里单独回看，混进来会被当成「本轮变更」。
-        if (!isLastSegment && user != null) {
+        if (roundOver && user != null) {
             val archived = ArrayList<FileChangeUi>()
             buffer.filterIsInstance<UiItem.Tool>()
                 .filter { it.name != SUBAGENT_TOOL }
@@ -4194,14 +4346,15 @@ private fun buildRenderUnits(
 
     items.forEach { item ->
         if (item is UiItem.User) {
-            flush(isLastSegment = false)
+            // 每条提问都是一轮的开头（ask_user 的回答也是）：先把上一段归档，再换归属。
+            flush(roundOver = true, live = false)
             result += RenderUnit.Single(item)
             owner = item
         } else {
             buffer += item
         }
     }
-    flush(isLastSegment = true)
+    flush(roundOver = false, live = true)
     return result
 }
 
@@ -4516,7 +4669,11 @@ private fun stageOf(item: UiItem): ReplyStage? = when (item) {
 /**
  * 把一轮回答里的条目重排为「按轮分块」：
  * 每个 ReAct 轮次自成一块，块内严格保持 深度思考 → 过程说明 → 工具调用；
- * 最终返回（`isFinal`）统一排在整段回答的最后，不属于任何轮次块。
+ * 收尾内容（最终返回 `isFinal` 与 ask_user 提问卡片）统一排在整段回答的最后，不属于任何轮次块。
+ *
+ * ask_user 卡片跟着最终返回走：它是用户要动手回答的地方，不能排在结论上面。
+ * 两者之间保持原有先后——计划待确认的兜底卡片是模型给完结论才补上来的（见 ReActAgent 的 autoAsked），
+ * 固定「提问在前」会把它排到那段结论之上，读起来像先问再解释。
  *
  * 以用户提问为分段边界；块内同阶段保持原有先后顺序（多个工具调用的相对次序不变）。
  */
@@ -4524,11 +4681,12 @@ private fun orderedItems(items: List<UiItem>): List<UiItem> {
     val result = ArrayList<UiItem>(items.size)
     val segment = ArrayList<UiItem>()
 
-    fun isFinalAnswer(item: UiItem): Boolean = item is UiItem.Assistant && item.isFinal
+    fun isTail(item: UiItem): Boolean =
+        (item is UiItem.Assistant && item.isFinal) || (item is UiItem.Tool && item.name == "ask_user")
 
     fun flush() {
         if (segment.isEmpty()) return
-        segment.filterNot(::isFinalAnswer)
+        segment.filterNot(::isTail)
             .groupBy { it.round }
             .toSortedMap()
             .forEach { (_, roundItems) ->
@@ -4536,7 +4694,7 @@ private fun orderedItems(items: List<UiItem>): List<UiItem> {
                     roundItems.forEach { item -> if (stageOf(item) == stage) result += item }
                 }
             }
-        segment.filter(::isFinalAnswer).forEach { result += it }
+        segment.filter(::isTail).forEach { result += it }
         segment.clear()
     }
 
@@ -4563,6 +4721,19 @@ private fun StageDivider() {
     )
 }
 
+/**
+ * 回答气泡的缩进：比正文多缩一档，读起来是上面那张提问卡片的子项。
+ */
+private val ANSWER_INDENT: Dp = 12.dp
+
+/**
+ * 连接线向上多画的距离。
+ *
+ * 消息列表的条目间距是 8dp（见 LazyColumn 的 `Arrangement.spacedBy`），
+ * 不从条目里补上这一段，线就浮在卡片下方，看着像另一件东西。
+ */
+private val ANSWER_CONNECTOR_BLEED: Dp = 8.dp
+
 @Composable
 private fun UserBubble(item: UiItem.User, project: Project) {
     // 从历史提问列表跳转过来时，气泡短暂加深做定位反馈；
@@ -4579,9 +4750,31 @@ private fun UserBubble(item: UiItem.User, project: Project) {
     // 悬停区域是整条消息而不是单个气泡，指在气泡左侧空白也算指在这条消息上。
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    // 回答从属于上方的提问卡片：整块向右缩进、改成左对齐，并在最左侧画一条连接线，
+    // 与底部输入框发出的（贴右、无可挂靠）提问拉开层级。
+    val answering = item.answering
+    val connectorColor = borderColor.copy(alpha = 0.7f)
     Column(
-        Modifier.fillMaxWidth().hoverable(interaction),
-        horizontalAlignment = Alignment.End,
+        Modifier
+            .fillMaxWidth()
+            .then(
+                if (answering) {
+                    Modifier.drawBehind {
+                        // 向上补掉一个条目间距：卡片下沿与这条线之间不该断开。
+                        val bleed = ANSWER_CONNECTOR_BLEED.toPx()
+                        drawRect(
+                            color = connectorColor,
+                            topLeft = Offset(0f, -bleed),
+                            size = GeometrySize(1.dp.toPx(), size.height + bleed),
+                        )
+                    }
+                } else {
+                    Modifier
+                },
+            )
+            .padding(start = if (answering) ANSWER_INDENT else 0.dp)
+            .hoverable(interaction),
+        horizontalAlignment = if (answering) Alignment.Start else Alignment.End,
     ) {
         if (item.images.isNotEmpty()) {
             // 图片排在气泡上方：气泡宽度上限留给文字，图片统一缩到 96dp 等比显示。
@@ -4592,32 +4785,22 @@ private fun UserBubble(item: UiItem.User, project: Project) {
         }
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
+            horizontalArrangement = if (answering) Arrangement.Start else Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // 复制用户看得见的那份：引用块标签只给模型，粘到别处不该带着 XML。
-            CopyIconButton(splitQuotedAnswers(item.text).first, size = 12.dp, visible = hovered)
-            Spacer(Modifier.width(4.dp))
-            Box(
-                Modifier
-                    .widthIn(max = 340.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(bubbleColor.value)
-                    .then(
-                        if (item.highlighted) {
-                            Modifier.border(1.dp, textPrimary.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
-                        } else {
-                            Modifier
-                        },
-                    )
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                BasicText(
-                    text = remember(project, item.text, item.mentions, item.mentionPaths) {
-                        userTextWithMentions(project, item.text, item.mentions, item.mentionPaths)
-                    },
-                    style = TextStyle(fontSize = 13.sp, color = textPrimary),
-                )
+            // 按钮永远在气泡外侧：普通提问贴右（按钮在左），回答贴左（按钮在右）。
+            if (!answering) {
+                CopyIconButton(splitQuotedAnswers(item.text).first, size = 12.dp, visible = hovered)
+                Spacer(Modifier.width(4.dp))
+            } else {
+                // 靠顶对齐跟着首行走：长回答折成多行时，标签不会浮在气泡侧边的正中间。
+                AnswerTag(Modifier.align(Alignment.Top).padding(top = 5.dp, end = 5.dp))
+            }
+            UserBubbleBody(item, project, bubbleColor.value)
+            if (answering) {
+                Spacer(Modifier.width(4.dp))
+                CopyIconButton(splitQuotedAnswers(item.text).first, size = 12.dp, visible = hovered)
             }
         }
         // 本轮实际注入的现场快照：界面展示原文，模型看到的是原文 + 该快照，
@@ -4667,6 +4850,57 @@ private fun UserBubble(item: UiItem.User, project: Project) {
                 }
             }
         }
+    }
+}
+
+/**
+ * 提问气泡本体：回答与普通提问共用同一块（宽度、圆角、底色、正文）。
+ *
+ * 两者的区别只在位置：回答缩进贴左、外侧左侧是「回答」小签；普通提问贴右、外侧左侧是复制按钮。
+ */
+@Composable
+private fun UserBubbleBody(item: UiItem.User, project: Project, background: Color) {
+    Box(
+        Modifier
+            .widthIn(max = 340.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(background)
+            .then(
+                if (item.highlighted) {
+                    Modifier.border(1.dp, textPrimary.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        BasicText(
+            text = remember(project, item.text, item.mentions, item.mentionPaths) {
+                userTextWithMentions(project, item.text, item.mentions, item.mentionPaths)
+            },
+            style = TextStyle(fontSize = 13.sp, color = textPrimary),
+        )
+    }
+}
+
+/**
+ * 提问气泡左侧的「回答」小签。
+ *
+ * ask_user 的回答与底部输入框发出的提问在消息流里长得一模一样，但读的人需要一眼看出
+ * 它是在回上面那张卡片。缩进与连接线（见 [UserBubble]）已经把它挂在卡片下了，
+ * 小签只是把这份从属关系再写成字；描边浅底、挂在气泡外侧，不改正文与底色：
+ * 回答本身就是用户的原话，不该被装饰打扰。
+ */
+@Composable
+private fun AnswerTag(modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(composerShell)
+            .border(1.dp, borderColor, RoundedCornerShape(4.dp))
+            .padding(horizontal = 4.dp, vertical = 1.dp),
+    ) {
+        BasicText("回答", style = TextStyle(fontSize = 10.sp, color = textMuted))
     }
 }
 
@@ -4728,6 +4962,24 @@ private fun todoItemsOf(item: UiItem.Tool): List<TodoWriteTool.Item> {
 }
 
 /**
+ * 当前轮对话的起点：最后一条用户提问。
+ *
+ * 一轮 = 用户发一次请求到模型给出最终回复，ask_user 的回答也是一次发送，
+ * 因而同样是新一轮的起点（见 [UiItem.User.answering]：那里只决定气泡样式）。
+ * 找不到提问时返回 -1（调用方自己决定当成「什么都没有」处理）。
+ */
+private fun currentRoundStart(items: List<UiItem>): Int =
+    items.indexOfLast { it is UiItem.User }
+
+/**
+ * 当前轮归属的提问：卡片（计划/变更/子代理）的展开态存在它身上。
+ *
+ * 与 [currentRoundStart] 同一口径：回答也是新一轮的起点，归属随之换到它上面。
+ */
+private fun roundOwner(items: List<UiItem>): UiItem.User? =
+    items.lastOrNull { it is UiItem.User } as? UiItem.User
+
+/**
  * 本轮是否还挂着一个没回答的提问。
  *
  * 计划要等用户确认后才算数：模型写完计划立刻弹确认时，把「任务进度」摆出来
@@ -4736,7 +4988,7 @@ private fun todoItemsOf(item: UiItem.Tool): List<TodoWriteTool.Item> {
  */
 private fun awaitingApproval(session: UiSession): Boolean {
     val items = session.items
-    val start = items.indexOfLast { it is UiItem.User }
+    val start = currentRoundStart(items)
     if (start < 0) return false
     // 只看本轮：上一轮的提问轮到下一轮时必然已经被结算成回答。
     var pending = false
@@ -4755,7 +5007,7 @@ private fun awaitingApproval(session: UiSession): Boolean {
  */
 private fun currentRoundPlan(session: UiSession): List<TodoWriteTool.Item> {
     val items = session.items
-    val start = items.indexOfLast { it is UiItem.User }
+    val start = currentRoundStart(items)
     if (start < 0) return emptyList()
     for (index in items.lastIndex downTo start) {
         val item = items[index]
@@ -4775,7 +5027,7 @@ private fun currentRoundPlan(session: UiSession): List<TodoWriteTool.Item> {
  */
 private fun currentRoundChanges(session: UiSession): List<FileChangeUi> {
     val items = session.items
-    val start = items.indexOfLast { it is UiItem.User }
+    val start = currentRoundStart(items)
     if (start < 0) return emptyList()
     val merged = ArrayList<FileChangeUi>()
     for (index in start until items.size) {
@@ -4794,7 +5046,7 @@ private fun currentRoundChanges(session: UiSession): List<FileChangeUi> {
  */
 private fun currentRoundSubAgents(session: UiSession): List<SubAgentUi> {
     val items = session.items
-    val start = items.indexOfLast { it is UiItem.User }
+    val start = currentRoundStart(items)
     if (start < 0) return emptyList()
     // 本轮是否还在跑：决定「没有结果」是「正在跑」还是「被打断了」。
     val active = session.phase != null
@@ -4875,7 +5127,7 @@ private fun TodoSummaryCard(model: ChatModel) {
     val allDone = done == plan.size
     // 展开态挂在提问上，与归档块共用同一字段：切会话或消息流重建后仍是用户刚才的选择；
     // 没动过就按默认：本轮还有未完成项时展开，全部完成后收起（默认值是算出来的，不需要 effect）。
-    val owner = session.items.lastOrNull { it is UiItem.User } as? UiItem.User
+    val owner = roundOwner(session.items)
     val expanded = owner?.todosExpanded ?: !allDone
     val shape = RoundedCornerShape(10.dp)
     Column(
@@ -5055,7 +5307,7 @@ private fun SubAgentSummaryCard(model: ChatModel) {
     if (agents.isEmpty()) return
     val running = agents.count { it.state == SubAgentState.RUNNING }
     // 默认展开：胶囊本来就只有一两行，默认收起会让用户多一次点击才看到谁在跑。
-    val owner = session.items.lastOrNull { it is UiItem.User } as? UiItem.User
+    val owner = roundOwner(session.items)
     val expanded = owner?.subAgentsExpanded ?: true
     val shape = RoundedCornerShape(10.dp)
     Column(
@@ -5211,7 +5463,7 @@ private fun FileChangeSummaryCard(model: ChatModel) {
     if (changes.isEmpty()) return
     val waiting = session.pendingChanges.mapTo(HashSet()) { it.absolutePath }
     // 折叠行为与计划卡片同构：默认按「还有没有待确认」推导，用户点过之后记在提问上。
-    val owner = session.items.lastOrNull { it is UiItem.User } as? UiItem.User
+    val owner = roundOwner(session.items)
     val expanded = owner?.changesExpanded ?: waiting.isNotEmpty()
     // 全部处理完收起一次；之后再点开是用户自己的选择，切走再回来不会被重新盖掉。
     var wasWaiting by remember(owner) { mutableStateOf(waiting.isNotEmpty()) }
@@ -6370,6 +6622,9 @@ private fun askUserCopyText(prompt: AskUserPrompt): String = buildString {
  *
  * 存储里没有「用户选了哪一项」，但 ask_user 结束本轮，用户的下一条消息就是答案。
  * 每条用户消息只回答它前面的最后一个提问（连发两次提问时不会串到同一句上）。
+ *
+ * 顺带把那条消息标成 [UiItem.User.answering]：气泡按「回答」显示，与普通提问区分开；
+ * 轮次不受影响——它同样是新一轮的开头。
  */
 private fun restoreAskUserAnswers(items: List<UiItem>) {
     var pending: UiItem.Tool? = null
@@ -6379,7 +6634,10 @@ private fun restoreAskUserAnswers(items: List<UiItem>) {
             is UiItem.User -> {
                 val tool = pending
                 pending = null
-                if (tool != null) tool.answer = askUserAnswerOf(tool, item.text.trim())
+                if (tool != null) {
+                    tool.answer = askUserAnswerOf(tool, item.text.trim())
+                    item.answering = true
+                }
             }
             else -> Unit
         }
@@ -6994,8 +7252,9 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
                 }
                 if (historyOpen) {
                     HistoryQuestionPopup(
-                        // 与消息列表同一套排序规则，序号即显示顺序。
-                        questions = orderedItems(model.activeSession.items).filterIsInstance<UiItem.User>(),
+                        // 与消息列表同一套排序规则，序号即显示顺序；每条提问都是一轮，回答也上榜。
+                        questions = orderedItems(model.activeSession.items)
+                            .filterIsInstance<UiItem.User>(),
                         selected = model.selectedHistoryQuestion,
                         onDismiss = { historyOpen = false },
                         onPick = { question ->

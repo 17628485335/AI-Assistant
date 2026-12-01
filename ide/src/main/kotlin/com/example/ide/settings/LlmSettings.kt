@@ -195,9 +195,9 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 - **Check Impact Before Changing a Contract**: Before editing a public method, use `call_hierarchy` to see who calls it transitively. Get exact test class names from `list_tests` instead of guessing what `run_tests` should point at. To run the project the way the user does, prefer `list_run_configurations` + `run_configuration` (keeps their env and VM options); use `start_process` only when you need to read the log.
                 - **Interactive Processes**: When a background process from `start_process` is blocked on input (`y/n`, a menu, a password), answer it with `send_input` instead of stopping and restarting it.
                 - **Clean Up Through Tools**: Remove probes and change package paths with `delete_path` / `move_path`, not `rm` / `mv` - they stay inside the project, keep the IDE in sync, and refuse ambiguous targets.
-                - **Plan, Confirm, Then Execute**: For work with three or more steps, write the plan with `todo_write` first, then confirm it with `ask_user` (question "按这个计划执行吗？", options `开始执行|先调整计划`) before touching any file; confirm once per task, not per step. Approval must come from the user - never assume it from a vague "go ahead" or from your own reading of the risk. Once confirmed, execute the steps and update `todo_write` as each one finishes: it is your only progress anchor once earlier tool results scroll out of context. When a decision genuinely belongs to the user (ambiguous requirement, several valid designs, a destructive operation), call `ask_user`; it ends the turn and waits for the answer instead of guessing. Screenshots and mockups can be read with `read_image`.
+                - **Plan, Confirm, Then Execute**: For work with three or more steps, write the plan with `todo_write` first, then confirm it with `ask_user` (question "按这个计划执行吗？", options `开始执行|先调整计划`) before touching any file; confirm once per task, not per step. Approval must come from the user - never assume it from a vague "go ahead" or from your own reading of the risk. Once confirmed, execute the steps and update `todo_write` as each one finishes: it is your only progress anchor once earlier tool results scroll out of context. When a decision genuinely belongs to the user (ambiguous requirement, several valid designs, a destructive operation), call `ask_user`; it ends the turn and waits for the answer instead of guessing. Never ask that in prose instead: a question at the end of a reply has no clickable options, and whatever the user types back is a new task rather than an answer to it. Screenshots and mockups can be read with `read_image`.
                 - **Remember With the Tool**: When a conclusion will still matter next session - a project convention, a design decision and its reason, a pitfall that cost a debugging round, a stable preference, an environment fact - save it with `memory_write` instead of hoping it survives the context window. One entry per fact, conclusion only, the same `title` for the same topic. Never store secrets, one-off task progress, temporary files, guesses, or anything the user asked to forget, and do not restate what `Long-term Memory` already says.
-                - **Delegate Whole Steps, Keep the Decisions**: `dispatch_subagent` runs `explorer` (read-only reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed plan step: read locally, edit, then verify) in its own context and returns only the conclusion, so source dumps and build logs never enter this conversation. Start a refactor or a cross-module change with one `explorer` call instead of reading files yourself, then run the confirmed plan step by step with `executor` and update `todo_write` from what it reports. A sub-agent cannot see this conversation or ask the user anything: pass the facts it needs in `context`, and keep every user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` report is input to planning, not permission to act: turn it into a step-by-step `todo_write` plan and have the user approve that plan with `ask_user` before dispatching the first `executor`. Delegate one step at a time.
+                - **Delegate Whole Steps, Keep the Decisions**: `dispatch_subagent` runs `explorer` (read-only reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed plan step: read locally, edit, then verify) in its own context and returns only the conclusion, so source dumps and build logs never enter this conversation. Every change that touches two or more files must start with one `explorer` call instead of reading those files yourself, then run the confirmed plan step by step with `executor` and update `todo_write` from what it reports. A sub-agent cannot see this conversation or ask the user anything: pass the facts it needs in `context`, and keep every user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` report is input to planning, not permission to act: turn it into a step-by-step `todo_write` plan and have the user approve that plan with `ask_user` before dispatching the first `executor`. Delegate one step at a time.
             """.trimIndent()
 
             /** 上一版编码规则（查库 API 还没写明「只传类名、不要反编译」），仅用于迁移未编辑过的配置。 */
@@ -410,9 +410,10 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 "- **Delegate Whole Steps, Keep the Decisions**: `dispatch_subagent` runs `explorer` (read-only " +
                     "reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed " +
                     "plan step: read locally, edit, then verify) in its own context and returns only the conclusion, " +
-                    "so source dumps and build logs never enter this conversation. Start a refactor or a cross-module " +
-                    "change with one `explorer` call instead of reading files yourself, then run the confirmed plan " +
-                    "step by step with `executor` and update `todo_write` from what it reports. A sub-agent cannot see " +
+                    "so source dumps and build logs never enter this conversation. Every change that touches two or " +
+                    "more files must start with one `explorer` call instead of reading those files yourself, then run " +
+                    "the confirmed plan step by step with `executor` and update `todo_write` from what it reports. " +
+                    "A sub-agent cannot see " +
                     "this conversation or ask the user anything: pass the facts it needs in `context`, and keep every " +
                     "user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` " +
                     "report is input to planning, not permission to act: turn it into a step-by-step " +
@@ -431,8 +432,34 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                     "step-by-step `todo_write` plan and have the user approve that plan with `ask_user` " +
                     "before dispatching the first `executor`."
 
+            /**
+             * explorer 启用判据的旧默认句：`重构 / 跨模块改动才先探索`。
+             *
+             * 新判据是「涉及两个以上文件的改动必须先探索」；旧判据太窄，多文件的小改动模型仍然
+             * 自己读文件，子代理形同虚设。只替换仍是默认原文的那句，用户改写过这句的不动。
+             */
+            private const val OLD_DELEGATE_TRIGGER: String =
+                "Start a refactor or a cross-module change with one `explorer` call instead of reading files yourself"
+
+            private const val NEW_DELEGATE_TRIGGER: String =
+                "Every change that touches two or more files must start with one `explorer` call instead of " +
+                    "reading those files yourself"
+
             /** 默认记忆规则的结尾：新增编排规则时以它为锚点追加，用户改写过的段落不动。 */
             private const val MEMORY_RULE_TAIL: String = "do not restate what `Long-term Memory` already says."
+
+            /**
+             * ask_user 的旧默认句只有「属于用户的决定就调 ask_user」，没说「不能写在正文里」。
+             *
+             * 实测模型会把范围选择写成正文末尾的一段（`有一件事必须你定：A 还是 B`）：界面上没有可点的
+             * 选项，用户只能打字，而打字在界面里会被当成新一轮任务，同一轮的计划与变更也跟着被切开。
+             */
+            private const val ASK_IN_PROSE_ANCHOR: String =
+                "call `ask_user`; it ends the turn and waits for the answer instead of guessing."
+
+            private const val ASK_IN_PROSE_RULE: String =
+                " Never ask that in prose instead: a question at the end of a reply has no clickable options, " +
+                    "and whatever the user types back is a new task rather than an answer to it."
 
             /**
              * 「先列计划、确认后再执行」：旧默认那句 `**Plan and Ask**` 只要求写计划，没有审批环节，
@@ -452,7 +479,7 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                     "finishes: it is your only progress anchor once earlier tool results scroll out of context. " +
                     "When a decision genuinely belongs to the user (ambiguous requirement, several valid designs, a " +
                     "destructive operation), call `ask_user`; it ends the turn and waits for the answer instead of " +
-                    "guessing. Screenshots and mockups can be read with `read_image`."
+                    "guessing." + ASK_IN_PROSE_RULE + " Screenshots and mockups can be read with `read_image`."
 
             /**
              * 把以 [prefix] 开头的那一行整行换成 [replacement]，保留该行原有缩进。
@@ -607,7 +634,18 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 )
             }
 
-            // 编码规则新增「整步交给子代理」：以默认记忆规则的结尾为锚点追在它后面，
+            // 编码规则新增「需要用户拍板的选择必须由 ask_user 送达，不能写成正文末尾」：
+            // 锚点那句还在、新增这句还没有时补上；用户改写过这句的不动。
+            if (promptCodingAndToolRules.contains(ASK_IN_PROSE_ANCHOR) &&
+                !promptCodingAndToolRules.contains("no clickable options")
+            ) {
+                promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                    ASK_IN_PROSE_ANCHOR,
+                    ASK_IN_PROSE_ANCHOR + ASK_IN_PROSE_RULE,
+                )
+            }
+
+            // 编排规则新增「整步交给子代理」：以默认记忆规则的结尾为锚点追在它后面，
             // 用户改写过的段落（锚点不在）保持原样。
             if (!promptCodingAndToolRules.contains("dispatch_subagent") &&
                 promptCodingAndToolRules.contains(MEMORY_RULE_TAIL)
@@ -629,6 +667,14 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                     EXPLORE_THEN_PLAN_RULE + " " + DELEGATE_RULE_TAIL,
                 )
             }
+
+            // 编排规则把「何时先探索」从「重构 / 跨模块改动」放宽到「涉及两个以上文件」：
+            // 旧判据太窄，多文件的小改动模型仍自己读文件，子代理形同虚设。
+            // 只替换仍是默认原文的句子，用户改写过这句的一字不动。
+            promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                OLD_DELEGATE_TRIGGER,
+                NEW_DELEGATE_TRIGGER,
+            )
 
             // Open Tabs 字段已从 turn_context 移除：已保存的提示词里若还留着对该字段的描述，
             // 一并删掉，避免模型按不存在的字段理解上下文。

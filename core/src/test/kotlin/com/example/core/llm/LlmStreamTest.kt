@@ -133,4 +133,57 @@ class LlmStreamTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `side channel limits are absent until configured`() = runBlocking {
+        // 主路径靠「不写这两个字段」保持请求体与改造前逐字节相同：
+        // 多一个空数组也会让服务端的前缀缓存失效，所以只能为空时不输出。
+        val bodies = requestBodies { url ->
+            OpenAiLlmClient(LlmConfig(url, "k", "m")).chat(listOf(Message.user("hi")))
+            OpenAiLlmClient(LlmConfig(url, "k", "m", maxTokens = 160, stop = listOf("\n")))
+                .chat(listOf(Message.user("hi")))
+        }
+
+        val plain = JsonParser.parseString(bodies[0]).asJsonObject
+        assertTrue(!plain.has("max_tokens") && !plain.has("stop"))
+        val limited = JsonParser.parseString(bodies[1]).asJsonObject
+        assertEquals(160, limited.get("max_tokens").asInt)
+        assertEquals("\n", limited.getAsJsonArray("stop")[0].asString)
+    }
+
+    @Test
+    fun `prediction request keeps the main request as an exact prefix`() = runBlocking {
+        // 轮末预测靠「主请求 messages 是预测请求 messages 的逐字节前缀」吃缓存，
+        // 尾部追加一条指令不会动到前面任何一个字节。
+        val main = listOf(Message.system("RULES"), Message.user("q"), Message.assistant("a"))
+        val bodies = requestBodies { url ->
+            val client = OpenAiLlmClient(LlmConfig(url, "k", "m"))
+            client.chat(main)
+            client.chat(main + Message.system("PREDICT"))
+        }
+
+        val first = JsonParser.parseString(bodies[0]).asJsonObject.getAsJsonArray("messages").toString()
+        val second = JsonParser.parseString(bodies[1]).asJsonObject.getAsJsonArray("messages").toString()
+        // 去掉收尾的 `]` 后，第二个数组应以第一个数组的全部内容开头。
+        assertTrue(second.startsWith(first.dropLast(1)), "prefix drifted: $second")
+    }
+
+    /** 起一个本地网关，按顺序收集每个请求的请求体，再用 [calls] 发请求。 */
+    private fun requestBodies(calls: (String) -> Unit): List<String> {
+        val bodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        server.createContext("/v1/chat/completions") { exchange ->
+            bodies += exchange.requestBody.bufferedReader(StandardCharsets.UTF_8).readText()
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.use { it.write("data: [DONE]\n\n".toByteArray(StandardCharsets.UTF_8)) }
+        }
+        server.start()
+        try {
+            calls("http://localhost:${server.address.port}/v1")
+        } finally {
+            server.stop(0)
+        }
+        return bodies
+    }
 }

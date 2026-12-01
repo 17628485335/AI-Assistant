@@ -66,6 +66,18 @@ object ToolPaths {
             .toString()
             .replace(File.separatorChar, '/')
 
+    /**
+     * agent 把超大工具结果溢出到的目录（见 ReActAgent.capToolContent）。
+     *
+     * 它在项目之外，但必须读得回来：工具结果里会写「完整输出已写入 …，可用 read_file 查看」，
+     * 范围校验如果把它拦下来，模型只能反复碰壁。只放行这一个子目录，其余项目外路径仍拒绕。
+     */
+    private val spillDirectory: Path by lazy {
+        Paths.get(System.getProperty("java.io.tmpdir"), "praxis-tool-output")
+            .toAbsolutePath()
+            .normalize()
+    }
+
     private fun resolveCwd(root: Path, cwd: Any?): Path {
         val raw = cwd as? String ?: return root
         if (raw.isBlank()) return root
@@ -90,7 +102,9 @@ object ToolPaths {
             base.resolve(candidate).normalize()
         }
 
-        require(target.startsWith(root)) { "路径超出项目范围: $target" }
+        require(target.startsWith(root) || target.startsWith(spillDirectory)) {
+            "路径超出项目范围: $target"
+        }
         return target
     }
 }

@@ -198,9 +198,9 @@ class ReActAgent(
             }
 
             if (pending.isNotEmpty()) {
-                // 只读工具之间没有先后依赖，一次调用多个时并发执行，缩短往返；
+                // 只读且互不干扰的工具之间没有先后依赖，一次调用多个时并发执行，缩短往返；
                 // 写类工具仍按模型给出的顺序串行执行，避免后一个覆盖前一个的结果。
-                val computed = if (pending.size > 1 && pending.all { toolCalls[it].name in READ_ONLY_TOOLS }) {
+                val computed = if (pending.size > 1 && pending.all { toolCalls[it].name in PARALLEL_SAFE_TOOLS }) {
                     coroutineScope {
                         pending.map { i -> async { runTool(toolCalls[i]) } }.awaitAll()
                     }
@@ -276,7 +276,18 @@ class ReActAgent(
             if (stalled) forceSummary = true
         }
 
-        emit(AgentStreamEvent.Complete(AgentResult(conversation, answer, steps, finishReason)))
+        emit(
+            AgentStreamEvent.Complete(
+                AgentResult(
+                    conversation,
+                    answer,
+                    steps,
+                    finishReason,
+                    // ask_user 这类工具结束本轮时，问题就是本轮的全部输出，没有「最终回答」是正常的。
+                    awaitingUserInput = stopWith != null,
+                ),
+            ),
+        )
     }.flowOn(Dispatchers.IO)
 
     /**
@@ -370,7 +381,7 @@ class ReActAgent(
                 "当前是 Chat 模式（只读），不允许调用 ${call.name}。请切换到 Craft 模式再执行修改。",
             )
         }
-        // 只读工具每次都真正执行：文件内容会变，缓存结果会变成幻觉。
+        // 白名单里的工具每次都真正执行：文件内容会变、计划每轮都要落一次，缓存结果会变成幻觉。
         if (call.name in READ_ONLY_TOOLS) return executeTool(call)
 
         val key = call.name + '\u0000' + call.arguments
@@ -497,12 +508,28 @@ class ReActAgent(
         private val DIGITS = Regex("\\d+")
         private val WHITESPACE = Regex("\\s+")
 
-        /** 无副作用、可并发的工具；不在集合里的工具一律串行执行。 */
+        /**
+         * 只读工具白名单：Chat（只读）模式下只有它们能执行，且结果不进 [executedWrites] 缓存。
+         *
+         * 判据是「不改动工作区」，而不是「完全不产生状态」：`todo_write` 只写计划、
+         * `ask_user` 只问一句就结束本轮，两者都不碰文件，所以 Chat 模式下也应该可用
+         * ——否则「先列计划、等用户确认」这条流程在只读模式里第一步就断了。
+         */
         private val READ_ONLY_TOOLS = setOf(
             "read_file", "list_directory", "glob_files", "search_code",
             "find_symbol", "file_outline", "find_references", "read_diagnostics",
             "web_search", "fetch_url", "git_info", "library_api", "read_log",
             "read_image", "call_hierarchy", "list_tests", "list_run_configurations",
+            "todo_write", "ask_user",
         )
+
+        /**
+         * 同一轮里可以并发执行、结果互不干扰的工具。
+         *
+         * 与 [READ_ONLY_TOOLS] 分开：只读只是「不改文件」，不代表并发安全。
+         * `todo_write` 整份覆盖计划，同一轮并发两次谁最后落地不确定；
+         * `ask_user` 本就要结束本轮，并发没有意义。两者一律串行。
+         */
+        private val PARALLEL_SAFE_TOOLS = READ_ONLY_TOOLS - setOf("todo_write", "ask_user")
     }
 }

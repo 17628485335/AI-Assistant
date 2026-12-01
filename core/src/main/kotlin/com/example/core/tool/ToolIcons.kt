@@ -182,4 +182,110 @@ object ToolIcons {
   <path d="M19 18.5V21H6.5"/>
   <path d="M8.5 7.5h7"/>
 </svg>"""
+
+    /** 删除：垃圾桶。 */
+    const val DELETE: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 7h16"/>
+  <path d="M9 7V4.5h6V7"/>
+  <path d="M6.5 7l1 13h9l1-13"/>
+  <path d="M10.5 11v5"/>
+  <path d="M13.5 11v5"/>
+</svg>"""
+
+    /** 移动/重命名：文件夹加箭头。 */
+    const val MOVE: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 8a2 2 0 0 1 2-2h4l2 2h4"/>
+  <path d="M3 8v10a2 2 0 0 0 2 2h8"/>
+  <path d="M14 14h7"/>
+  <path d="m18 11 3 3-3 3"/>
+</svg>"""
+
+    /** 写进程 stdin：终端 + 回车箭头。 */
+    const val SEND_INPUT: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="2"/>
+  <path d="m7 10 3 2.5-3 2.5"/>
+  <path d="M12.5 15h4.5"/>
+  <path d="M17 8.5v3"/>
+</svg>"""
+
+    /** 调用链：自上而下的分支。 */
+    const val CALL_HIERARCHY: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <rect x="9" y="2.5" width="6" height="5" rx="1"/>
+  <rect x="2.5" y="16.5" width="6" height="5" rx="1"/>
+  <rect x="15.5" y="16.5" width="6" height="5" rx="1"/>
+  <path d="M12 7.5v4"/>
+  <path d="M5.5 16.5v-2.5h13v2.5"/>
+</svg>"""
+
+    /** 计划清单：勾选框列表。 */
+    const val TODO: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3.5" y="4" width="5" height="5" rx="1"/>
+  <path d="m4.8 6.4 1.3 1.3 2-2.2"/>
+  <rect x="3.5" y="15" width="5" height="5" rx="1"/>
+  <path d="M11.5 6.5h9"/>
+  <path d="M11.5 17.5h9"/>
+</svg>"""
+
+    /** 向用户提问：对话气泡 + 问号。 */
+    const val ASK_USER: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <path d="M21 12a8 8 0 0 1-8 8H8l-5 3V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/>
+  <path d="M10.2 9.3a1.9 1.9 0 1 1 2.6 1.8c-.6.3-.8.8-.8 1.4"/>
+  <path d="M12 15.4h.01"/>
+</svg>"""
+
+    /** 测试清单：放大镜 + 对钩。 */
+    const val LIST_TESTS: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="10.5" cy="10.5" r="6.5"/>
+  <path d="m15.5 15.5 5 5"/>
+  <path d="m7.8 10.4 1.9 1.9 3.4-3.6"/>
+</svg>"""
+
+    /** 读取图片：相框 + 山峦。 */
+    const val IMAGE: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4.5" width="18" height="15" rx="2"/>
+  <circle cx="8.5" cy="9.5" r="1.6"/>
+  <path d="m3.5 17 5-5 4 4 3-2.5 5 4.5"/>
+</svg>"""
+
+    /** 运行配置：播放按钮 + 下拉列表。 */
+    const val RUN_CONFIGURATION: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="9.5" cy="9.5" r="6.5"/>
+  <path d="m8 7 4.2 2.5L8 12z"/>
+  <path d="M18 12.5V21"/>
+  <path d="m15 18 3 3 3-3"/>
+</svg>"""
+
+    /** 长期记忆：芯片形状，外圈引脚表示「可被取回」。 */
+    const val MEMORY: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="6" width="12" height="12" rx="2"/>
+  <path d="M9.5 3v3"/>
+  <path d="M14.5 3v3"/>
+  <path d="M9.5 18v3"/>
+  <path d="M14.5 18v3"/>
+  <path d="M3 9.5h3"/>
+  <path d="M3 14.5h3"/>
+  <path d="M18 9.5h3"/>
+  <path d="M18 14.5h3"/>
+  <path d="M9.5 12h5"/>
+</svg>"""
 }

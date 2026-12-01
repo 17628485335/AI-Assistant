@@ -2,10 +2,27 @@ package com.example.core.agent
 
 import com.example.core.message.Message
 import com.example.core.message.Role
+import com.example.core.tool.ToolSpec
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
 interface Agent {
+
+    /**
+     * 每次请求随 tools 字段重发的工具声明开销（token）。
+     *
+     * 界面在发请求前估算上下文用量时必须把它算进去：只算 messages 会低估几个千 token，
+     * 显示的用量会低于实际发出量。
+     */
+    fun toolSchemaTokens(): Int = 0
+
+    /**
+     * 本次请求随 tools 字段发出的工具声明。
+     *
+     * 旁路请求（如轮末的下一句预测）要和主请求共用一份缓存前缀，tools 必须逐字节相同——
+     * 它也是前缀的一部分，少一个工具整段命中就没了。
+     */
+    fun toolSpecs(): List<ToolSpec> = emptyList()
 
     /** 追加式入口：把 [userInput] 包装成 user 消息追加到 [initialContext] 之后。 */
     fun run(

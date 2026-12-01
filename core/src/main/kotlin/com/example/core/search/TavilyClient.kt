@@ -39,7 +39,8 @@ class TavilyClient(private val apiKey: String) {
                 val item = element.asJsonObject
                 val title = item.get("title")?.asString.orEmpty()
                 val url = item.get("url")?.asString.orEmpty()
-                val content = item.get("content")?.asString.orEmpty().take(400)
+                // 每条摘要 300 字符：足够判断相关性，再多模型也不需要。
+                val content = item.get("content")?.asString.orEmpty().take(300)
                 "${i + 1}. $title\n$url\n$content"
             }.orEmpty()
 

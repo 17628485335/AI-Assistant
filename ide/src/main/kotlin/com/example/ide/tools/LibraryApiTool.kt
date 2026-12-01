@@ -88,7 +88,38 @@ class LibraryApiTool(private val project: Project) {
     private fun withLocated(className: String, includeSource: Boolean, member: String): String {
         val located = locate(className) ?: return notFoundHint(className)
         return "jar: ${located.root}（${located.origin}）\n" +
+            versionMismatchHint(located) +
             signaturesOf(located, className, includeSource, member)
+    }
+
+    /**
+     * 缓存命中但项目用的是另一个版本时的警示。
+     *
+     * 项目依赖里没有这个类、只剩缓存可选时，~/.m2 与 Gradle 缓存往往并存多个版本，
+     * 按文件名匹配很容易拿旧版（实测命中过 5.5.8，而项目用的是 6.x）：
+     * 签名本身读得到，模型照着写却会编译失败。这里只说事实与下一步。
+     */
+    private fun versionMismatchHint(located: Located): String {
+        if (located.origin != ORIGIN_CACHE) return ""
+        val stem = artifactStem(located.root.fileName?.toString()) ?: return ""
+        val projectJar = ProjectLibraries.roots(project)
+            .map { it.root }
+            .firstOrNull { jar ->
+                jar != located.root && artifactStem(jar.fileName?.toString()) == stem
+            } ?: return ""
+        return "注意：项目依赖里的同一构件是 ${projectJar.fileName}，本次命中的是缓存中的另一版本，" +
+            "签名可能对不上；要看项目实际用的那份请传 jar=\"$projectJar\"。\n"
+    }
+
+    /**
+     * jar 文件名里的构件名：去掉版本号与扩展名（`spring-web-5.5.8.jar` → `spring-web`）。
+     *
+     * 不带版本号的文件（`lombok.jar`）不做提示：拿不到版本就无从判断对不对得上。
+     */
+    private fun artifactStem(fileName: String?): String? {
+        val name = fileName?.removeSuffix(".jar") ?: return null
+        val versionStart = Regex("""-\d[\w.\-]*$""").find(name)?.range?.first ?: return null
+        return name.take(versionStart).takeIf { it.isNotBlank() }
     }
 
     /**
@@ -113,7 +144,7 @@ class LibraryApiTool(private val project: Project) {
         for (jar in candidateJars(className)) {
             if (tried >= MAX_JARS_TRIED || System.currentTimeMillis() > deadline) break
             tried++
-            if (containsEntry(jar, entries)) return Located(jar, sourcesOf(jar), "缓存自动定位")
+            if (containsEntry(jar, entries)) return Located(jar, sourcesOf(jar), ORIGIN_CACHE)
         }
 
         // 依赖里确实没有才退回 IDE 自带那份，并写明版本可能对不上。
@@ -528,6 +559,9 @@ class LibraryApiTool(private val project: Project) {
         /** 自动定位的预算：最多开这么多个 jar、最多花这么久，超过就回退到「找不到」提示。 */
         const val MAX_JARS_TRIED = 300
         const val LOCATE_BUDGET_MILLIS = 5_000L
+
+        /** 命中来源标记：缓存命中需要额外提示版本可能对不上（见 versionMismatchHint）。 */
+        const val ORIGIN_CACHE = "缓存自动定位"
 
         /** 在项目依赖里按类名搜索的预算：正常 JVM 项目几十个库，几百毫秒就能扫完。 */
         const val SEARCH_BUDGET_MILLIS = 4_000L

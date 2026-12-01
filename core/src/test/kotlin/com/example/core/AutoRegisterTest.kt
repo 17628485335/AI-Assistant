@@ -38,7 +38,7 @@ class AutoRegisterTest {
         assertEquals("打招呼", tool.spec.description)
         assertEquals(ToolParamType.STRING, tool.spec.parameters["who"]?.type)
         assertEquals(listOf("who"), tool.spec.required)
-        assertEquals("hi bob", tool.handler(mapOf("who" to "bob")))
+        assertEquals("hi bob", tool.handler(mapOf("who" to "bob")).text)
     }
 
     @Test

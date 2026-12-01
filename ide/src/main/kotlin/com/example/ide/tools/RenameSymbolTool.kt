@@ -77,7 +77,8 @@ class RenameSymbolTool(private val project: Project) {
                 RenameProcessor(project, target, newName, false, false).run()
             }
         }
-        return "已把 '$name' 重命名为 '$newName'，共影响 $affected 处（含声明）。"
+        // 新名称已在参数里，只回影响面：它是模型判断「要不要再验证」的依据。
+        return "已重命名，影响 $affected 处（含声明）。"
     }
 
     private fun ownerName(element: PsiElement): String? = when (element) {

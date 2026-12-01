@@ -28,6 +28,10 @@ import java.util.concurrent.TimeUnit
  * 保留策略：每轮快照随当轮用户消息永久保留（历史只追加、不重写，前缀缓存才能逐轮命中）；
  * 体积超预算时由 ContextPolicy 按整轮折叠，界面展示时用
  * [ConversationContextBuilder.stripTurnContext] 去掉快照。
+ *
+ * 长期记忆（[LongTermMemory]）也放在这里而不是静态 SystemMessage：
+ * 它可能在对话中途被写入，放进 system 会让整段前缀失效；
+ * 作为快照字段则只影响新增的那条用户消息，旧消息逐字节不变。
  */
 object TurnContextBuilder {
 
@@ -94,8 +98,12 @@ object TurnContextBuilder {
     /** 扫描子模块构建文件时跳过的构建产物/缓存目录。 */
     private val BUILD_SCAN_SKIP = setOf("build", "out", "target", "node_modules", "gradle")
 
-    fun build(project: Project?, options: Options = Options()): String =
-        render(project, options, captureEditor(project, options), captureGit(project?.basePath))
+    fun build(
+        project: Project?,
+        options: Options = Options(),
+        /** 当轮生效的长期记忆行；默认取当前设置，预览与实际请求保持一致。 */
+        memory: List<String> = LongTermMemory.lines(project?.basePath),
+    ): String = render(project, options, captureEditor(project, options), captureGit(project?.basePath), memory)
 
     /** 一次性渲染：编辑器快照在 EDT、git 在后台分别采集后传入。 */
     fun render(
@@ -103,6 +111,7 @@ object TurnContextBuilder {
         options: Options,
         editor: EditorSnapshot?,
         git: GitSnapshot?,
+        memory: List<String> = emptyList(),
     ): String {
         val sb = StringBuilder(OPEN)
 
@@ -139,6 +148,8 @@ object TurnContextBuilder {
         }
 
         appendList(sb, "Mentioned Files", options.mentionedFiles.map { displayPath(project, it) })
+        // 长期记忆放在最后：它是「本轮随请求带上的背景知识」，与前面的现场快照分开展示。
+        appendList(sb, "Long-term Memory", memory)
 
         sb.append('\n').append(CLOSE)
         return sb.toString()

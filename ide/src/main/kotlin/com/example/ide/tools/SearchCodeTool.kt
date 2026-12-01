@@ -49,7 +49,8 @@ class SearchCodeTool(private val project: Project) {
         }
         val needle = if (caseSensitive) query else query.lowercase()
 
-        val results = mutableListOf<String>()
+        val results = LinkedHashMap<String, MutableList<String>>()
+        var hits = 0
         Files.walk(base).use { stream: Stream<Path> ->
             stream
                 .filter { Files.isRegularFile(it) }
@@ -57,11 +58,12 @@ class SearchCodeTool(private val project: Project) {
                 .filter { ToolFiles.isProbablyText(it) }
                 .filter { fileMatcher == null || fileMatcher.matches(base.relativize(it)) }
                 .forEach { file ->
-                    if (results.size >= maxResults) return@forEach
+                    if (hits >= maxResults) return@forEach
                     // 单个文件读失败（编码异常、遍历途中被删除）只跳过它，不能中断整次搜索。
                     val lines = runCatching { ToolText.readLines(file) }.getOrNull() ?: return@forEach
+                    val bucket = results.getOrPut(ToolPaths.relative(base, file)) { mutableListOf() }
                     lines.forEachIndexed { index, line ->
-                        if (results.size >= maxResults) return@forEachIndexed
+                        if (hits >= maxResults) return@forEachIndexed
                         val matched = if (regex != null) {
                             regex.containsMatchIn(line)
                         } else {
@@ -69,12 +71,14 @@ class SearchCodeTool(private val project: Project) {
                             target.contains(needle)
                         }
                         if (matched) {
-                            results += "${ToolPaths.relative(base, file)}:${index + 1}: ${line.trim()}"
+                            bucket += "L${index + 1}: ${line.trim()}"
+                            hits++
                         }
                     }
                 }
         }
 
-        return ToolText.truncate(results.joinToString("\n").ifEmpty { "(没有匹配结果)" })
+        if (hits == 0) return "(没有匹配结果)"
+        return ToolText.truncate(ToolText.renderGrouped(results), ToolText.SEARCH_MAX_CHARS)
     }
 }

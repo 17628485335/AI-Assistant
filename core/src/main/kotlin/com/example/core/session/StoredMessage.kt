@@ -23,6 +23,12 @@ data class StoredMessage(
     var toolArgs: String? = null,
     var round: Int = 0,
     var changes: List<StoredFileChange> = emptyList(),
+    /**
+     * 本条回答的用量附注（token / 耗时）；只挂在最终回答那一条上，其余消息为 null。
+     *
+     * 独立成字段而不是塞进 [content]：拼提示词时逐字取 content，混进来会污染前缀缓存。
+     */
+    var usage: StoredUsage? = null,
 ) {
     companion object {
         const val KIND_MESSAGE = "message"
@@ -82,6 +88,27 @@ data class StoredMessage(
 }
 
 /**
+ * 一条回答的用量快照：回复底部 token / 耗时 chip 的全部数据来源。
+ *
+ * 字段口径与 [com.example.core.llm.LlmUsage] 一致：缓存明细拿不到时用 -1 表示未知，
+ * 而不是 0——两者在明细卡片上显示成「—」与「0」。
+ * 用 [measured] 而不是「所有字段是否为零」来区分来源：网关返回了 usage 但没给缓存明细时，
+ * 字段全零与本地估算看起来一样，只有这个标记能分清。
+ */
+data class StoredUsage(
+    var promptTokens: Int = 0,
+    var completionTokens: Int = 0,
+    var cachedTokens: Int = 0,
+    var cacheMissTokens: Int = -1,
+    var cacheWriteTokens: Int = 0,
+    var reasoningTokens: Int = 0,
+    /** 本轮往返耗时（秒）；0 表示没算（旧数据或异常收尾）。 */
+    var seconds: Double = 0.0,
+    /** true = 网关返回过 usage；false = 本地 tiktoken 估算，明细卡片要标注估算值。 */
+    var measured: Boolean = false,
+)
+
+/**
  * 一条落盘的写文件变更摘要。
  *
  * 只存展示与回看所需的最小集合：路径、状态、增删统计与行级 diff。
@@ -106,6 +133,21 @@ data class StoredFileChange(
  * 保持原样写入，避免把同一工具的不同轮次误当成重复。
  */
 fun StoredMessage.isToolRecord(): Boolean = kind == StoredMessage.KIND_TOOL && !toolCallId.isNullOrBlank()
+
+/**
+ * 去重键：UI 投影（kind=tool）与历史投影（role=TOOL 的普通消息）各算一份。
+ *
+ * 一次工具调用会落两条记录：kind=tool 供界面恢复卡片（工具名/参数/变更），
+ * role=TOOL 的普通消息供历史恢复（下一轮请求要用）。两条投影必须都留，
+ * 同一 callId 在它们之间并存是设计，不能互相当成重复。
+ * 但同一条投影内部重复落盘（中断后重跑、事件重放）会让历史里出现两个
+ * 相同 tool_call_id 的 tool 消息，请求直接被服务端判 400：所以按投影分别去重。
+ */
+fun StoredMessage.dedupeKey(): String? = when {
+    isToolRecord() -> "ui:$toolCallId"
+    role == Role.TOOL && !toolCallId.isNullOrBlank() -> "msg:$toolCallId"
+    else -> null
+}
 
 
 fun Message.toStored(createdAt: Long = System.currentTimeMillis()): StoredMessage = StoredMessage(

@@ -15,7 +15,7 @@ import com.intellij.openapi.project.Project
     params = [
         ToolParam(name = ToolParams.CWD, description = ToolParams.CWD_DESCRIPTION),
         ToolParam(name = "path", description = "目标文件", required = true),
-        ToolParam(name = "max_items", type = ToolParamType.INTEGER, description = "最多返回条目，默认 200"),
+        ToolParam(name = "max_items", type = ToolParamType.INTEGER, description = "最多返回条目，默认 120"),
     ],
 )
 class FileOutlineTool(private val project: Project) {
@@ -23,14 +23,15 @@ class FileOutlineTool(private val project: Project) {
     fun handle(args: Map<String, Any?>): String {
         val cwd = args[ToolParams.CWD] as? String
         val path = args["path"] as? String ?: throw IllegalArgumentException("缺少 path 参数")
-        val maxItems = (args["max_items"] as? Number)?.toInt()?.coerceIn(10, 500) ?: 200
+        val maxItems = (args["max_items"] as? Number)?.toInt()?.coerceIn(10, 500) ?: 120
         val file = ToolPaths.resolveFile(project, cwd, path)
         val lines = ToolText.readLines(file)
         val rules = rulesFor(file.fileName.toString().substringAfterLast('.', ""))
         if (rules.isEmpty()) return "不支持的文件类型: ${file.fileName}（支持 kt/java/py/js/ts/tsx/go/rs）"
 
         val out = StringBuilder()
-        out.appendLine("file: ${ToolPaths.relative(ToolPaths.root(project), file)} (${lines.size} lines)")
+        // 不重复 path（已在参数里），只留行数：它是判断「要不要分段读」的关键信息。
+        out.appendLine("${lines.size} lines")
         var shown = 0
         for ((index, line) in lines.withIndex()) {
             if (shown >= maxItems) break
@@ -42,7 +43,7 @@ class FileOutlineTool(private val project: Project) {
         }
         if (shown == 0) out.appendLine("(没有识别到声明)")
         if (shown >= maxItems) out.appendLine("... [已达上限 $maxItems 条，可增大 max_items]")
-        return out.toString()
+        return ToolText.truncate(out.toString().trimEnd(), ToolText.LIST_MAX_CHARS)
     }
 
     /** 每种语言一组「声明行」正则，命中即输出该行；不做完整语法解析，但足以建立结构印象。 */

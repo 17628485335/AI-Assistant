@@ -2,7 +2,10 @@ package com.example.ide.session
 
 import com.example.core.session.ChatSessionStore
 import com.example.core.session.JsonlChatSessionStore
+import com.example.core.session.SessionChangeState
 import com.example.core.session.SessionMeta
+import com.example.core.session.SessionSummary
+import com.example.core.session.SessionUsage
 import com.example.core.session.StoredMessage
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.PathManager
@@ -30,6 +33,14 @@ class ChatSessionStoreService(private val project: Project) : ChatSessionStore, 
         store().replaceMessages(sessionId, messages)
     override fun clearMessages(sessionId: String) = store().clearMessages(sessionId)
     override fun deleteSession(sessionId: String) = store().deleteSession(sessionId)
+    override fun readSummary(sessionId: String): SessionSummary? = store().readSummary(sessionId)
+    override fun writeSummary(sessionId: String, summary: SessionSummary) =
+        store().writeSummary(sessionId, summary)
+    override fun readUsage(sessionId: String): SessionUsage? = store().readUsage(sessionId)
+    override fun writeUsage(sessionId: String, usage: SessionUsage) = store().writeUsage(sessionId, usage)
+    override fun readChangeState(sessionId: String): SessionChangeState? = store().readChangeState(sessionId)
+    override fun writeChangeState(sessionId: String, state: SessionChangeState) =
+        store().writeChangeState(sessionId, state)
 
     override fun dispose() {
         delegate?.close()

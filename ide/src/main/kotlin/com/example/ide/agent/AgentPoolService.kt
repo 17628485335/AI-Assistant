@@ -22,7 +22,7 @@ class AgentPoolService(private val project: Project) : Disposable {
     fun agent(settings: LlmSettings.State, readOnly: Boolean = false): Agent {
         val profile = settings.getActiveModel()
         val key = listOf(
-            profile.displayName, profile.name, profile.baseUrl, profile.apiKey,
+            profile.displayName, profile.name, profile.baseUrl, profile.apiKey, profile.reasoningEffort,
             settings.temperature.toString(), settings.contextLength.toString(),
             settings.reserveForAnswer.toString(), settings.charsPerToken.toString(),
             settings.tavilyApiKey, readOnly.toString(),
@@ -30,10 +30,18 @@ class AgentPoolService(private val project: Project) : Disposable {
 
         return pool.getOrCreate(key) {
             val client: LlmClient = OpenAiLlmClient(
-                LlmConfig(profile.baseUrl, profile.apiKey, profile.name, settings.temperature)
+                LlmConfig(
+                    profile.baseUrl, profile.apiKey, profile.name, settings.temperature,
+                    // 「关闭」不传字段，其余原样交给客户端；网关不认该字段时由客户端自己退化。
+                    reasoningEffort = profile.reasoningEffort.trim().lowercase()
+                        .takeIf { it.isNotEmpty() && it != "off" },
+                )
             )
             val registry = ToolRegistry().also {
                 it.autoRegister(IdeToolContext(project, settings.tavilyApiKey))
+                // 只读模式不暴露记忆写入：否则模型看得到工具、每次必在 runTool 拦下来，
+                // 既白占一条工具声明的 token，又容易诱发「换个参数再试」。
+                if (readOnly) it.unregister(MEMORY_WRITE_TOOL)
             }
             ReActAgent(
                 client, registry,
@@ -41,6 +49,8 @@ class AgentPoolService(private val project: Project) : Disposable {
                     maxTokens = settings.contextLength,
                     reserveForAnswer = settings.reserveForAnswer,
                     charsPerToken = settings.charsPerToken,
+                    // 预算按 tiktoken 计数：编码要跟当前模型对齐，否则中文会话会估小一半。
+                    model = profile.name,
                 ),
                 // 两级步数上限：软上限先要求收敛，硬上限强制收尾。
                 maxSteps = MAX_AGENT_STEPS,
@@ -58,6 +68,9 @@ class AgentPoolService(private val project: Project) : Disposable {
     }
 
     companion object {
+        /** 与 `MemoryWriteTool` 的 `@ToolMeta(name)` 保持一致。 */
+        private const val MEMORY_WRITE_TOOL = "memory_write"
+
         /**
          * 软上限：到这一步先注入「请收敛」提示，模型通常会在下一轮直接给结论。
          */

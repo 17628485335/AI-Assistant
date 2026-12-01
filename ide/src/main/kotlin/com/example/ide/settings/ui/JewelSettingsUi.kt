@@ -47,6 +47,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ide.ui.themeColor
 import com.intellij.ui.JBColor
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
@@ -67,8 +68,8 @@ internal val settingsMuted: Color get() = Color(UIUtil.getInactiveTextColor().rg
 internal val settingsPageBackground: Color get() = Color(JBColor.PanelBackground.rgb)
 internal val settingsFieldBackground: Color get() = Color(JBColor.background().rgb)
 internal val settingsBorder: Color get() = Color(JBColor.border().rgb)
-internal val settingsAccent: Color get() = Color(JBColor.namedColor("Praxis.accent", JBColor(0x2F6FED, 0x5B8CFF)).rgb)
-internal val settingsSelection: Color get() = Color(JBColor.namedColor("Praxis.selection", JBColor(0xE8F0FE, 0x2E436E)).rgb)
+internal val settingsAccent: Color get() = themeColor(0xFF2F6FED, 0xFF5B8CFF)
+internal val settingsSelection: Color get() = themeColor(0xFFE8F0FE, 0xFF2E436E)
 
 /** 标签列宽度：所有设置页共用，保证不同页面控件左边界一致。 */
 private val labelColumnWidth = 132.dp
@@ -117,9 +118,9 @@ fun SettingsPage(content: @Composable ColumnScope.() -> Unit) {
 /** 页面顶部的风险提示条：浅色底 + 描边，用于提醒谨慎修改会影响模型行为的配置。 */
 @Composable
 fun WarningBanner(text: String) {
-    val background = Color(JBColor.namedColor("Praxis.warning.background", JBColor(0xFFF6E5, 0x3B2F1E)).rgb)
-    val borderColor = Color(JBColor.namedColor("Praxis.warning.border", JBColor(0xE3B767, 0x7A6034)).rgb)
-    val foreground = Color(JBColor.namedColor("Praxis.warning.text", JBColor(0x8A5B00, 0xE0B15C)).rgb)
+    val background = themeColor(0xFFFFF6E5, 0xFF3B2F1E)
+    val borderColor = themeColor(0xFFE3B767, 0xFF7A6034)
+    val foreground = themeColor(0xFF8A5B00, 0xFFE0B15C)
     val shape = RoundedCornerShape(4.dp)
     Box(
         Modifier

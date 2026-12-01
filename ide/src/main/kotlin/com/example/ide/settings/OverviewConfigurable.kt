@@ -54,14 +54,14 @@ private val overviewEntries = listOf(
         configurable = PromptConfigurable::class.java,
     ),
     OverviewEntry(
-        title = "上下文",
-        description = "设置上下文窗口容量与消息裁剪策略",
-        configurable = ContextConfigurable::class.java,
-    ),
-    OverviewEntry(
         title = "联网搜索",
         description = "配置 Tavily Key，让 AI 在对话中联网检索",
         configurable = SearchConfigurable::class.java,
+    ),
+    OverviewEntry(
+        title = "记忆",
+        description = "维护长期记忆，管理参与对话的项目知识",
+        configurable = MemoryConfigurable::class.java,
     ),
 )
 

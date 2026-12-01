@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -14,14 +15,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ide.agent.AgentPoolService
+import com.example.ide.context.ProjectCustomRules
 import com.example.ide.context.SystemPromptBuilder
 import com.example.ide.context.TurnContextBuilder
 import com.example.ide.settings.ui.FormRow
@@ -35,14 +39,18 @@ import com.example.ide.settings.ui.Separator
 import com.example.ide.settings.ui.SettingsPage
 import com.example.ide.settings.ui.SettingsTextArea
 import com.example.ide.settings.ui.WarningBanner
+import com.example.ide.settings.ui.chooseMarkdownFile
 import com.example.ide.settings.ui.jewelSettingsPanel
 import com.example.ide.settings.ui.settingsBorder
+import com.example.ide.settings.ui.settingsFieldBackground
 import com.example.ide.settings.ui.settingsMuted
+import com.example.ide.settings.ui.settingsText
 import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.project.ProjectManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.io.File
 import javax.swing.JComponent
 
 /**
@@ -60,6 +68,9 @@ private class PromptPageState(settings: LlmSettings.State) {
     var contextAndTokenDiscipline by mutableStateOf(settings.promptContextAndTokenDiscipline)
     var outputFormat by mutableStateOf(settings.promptOutputFormat)
 
+    /** 项目自定义文档：只存文件路径，正文在拼提示词时现读。 */
+    var customRulesFile by mutableStateOf(settings.promptCustomRulesFile)
+
     fun load(settings: LlmSettings.State) {
         role = settings.promptRole
         communicationRules = settings.promptCommunicationRules
@@ -68,6 +79,7 @@ private class PromptPageState(settings: LlmSettings.State) {
         safetyAndBoundaries = settings.promptSafetyAndBoundaries
         contextAndTokenDiscipline = settings.promptContextAndTokenDiscipline
         outputFormat = settings.promptOutputFormat
+        customRulesFile = settings.promptCustomRulesFile
     }
 
     fun isDirty(settings: LlmSettings.State): Boolean =
@@ -77,7 +89,8 @@ private class PromptPageState(settings: LlmSettings.State) {
             modePolicy != settings.promptModePolicy ||
             safetyAndBoundaries != settings.promptSafetyAndBoundaries ||
             contextAndTokenDiscipline != settings.promptContextAndTokenDiscipline ||
-            outputFormat != settings.promptOutputFormat
+            outputFormat != settings.promptOutputFormat ||
+            customRulesFile != settings.promptCustomRulesFile
 
     fun valueOf(field: PromptFieldSpec): String = when (field) {
         PromptFieldSpec.Role -> role
@@ -140,7 +153,7 @@ private enum class PromptFieldSpec(
     ),
     OutputFormat(
         title = "输出格式:",
-        hint = "output_format：约束回复结构，例如结论先行、代码块标注语言与文件路径；改动文件由工具卡片展示，回复中不逐文件罗列。",
+        hint = "output_format：约束回复结构，例如结论先行、代码块标注语言与文件路径、代码名词用反引号包裹；改动文件由工具卡片展示，回复中不逐文件罗列。",
         defaultValue = LlmSettings.State.DEFAULT_OUTPUT_FORMAT,
     ),
 }
@@ -167,6 +180,7 @@ class PromptConfigurable : Configurable {
         val page = state ?: return
         val settings = LlmSettings.getInstance().settings
         PromptFieldSpec.entries.forEach { field -> writePromptField(settings, field, page.valueOf(field)) }
+        settings.promptCustomRulesFile = page.customRulesFile.trim()
         // 对话框的「应用」可能一次改了多段，同样需要重建静态提示词缓存。
         SystemPromptBuilder.invalidate()
         invalidateAgents()
@@ -181,6 +195,13 @@ class PromptConfigurable : Configurable {
 private fun persistPromptField(field: PromptFieldSpec, value: String) {
     writePromptField(LlmSettings.getInstance().settings, field, value)
     // 保存后立刻丢弃静态提示词缓存，下一轮请求即使用新内容重建。
+    SystemPromptBuilder.invalidate()
+    invalidateAgents()
+}
+
+/** 写入自定义文档路径：缓存键含文档正文，invalidate 后下一轮即用新内容重建。 */
+private fun persistCustomRulesFile(path: String) {
+    LlmSettings.getInstance().settings.promptCustomRulesFile = path.trim()
     SystemPromptBuilder.invalidate()
     invalidateAgents()
 }
@@ -212,7 +233,7 @@ private fun PromptPage(page: PromptPageState) {
         )
         Spacer(Modifier.height(12.dp))
         PageDescription(
-            "维护 Praxis 的系统提示词：可编辑的七段按顺序拼接后随每次对话发送，" +
+            "维护 Praxis 的系统提示词：可编辑的七段静态规则 + 引用格式硬约束 + 项目自定义文档按顺序拼接后随每次对话发送，" +
                 "轮次上下文由程序动态生成。",
         )
         SectionHeader("提示词内容")
@@ -247,9 +268,15 @@ private fun PromptPage(page: PromptPageState) {
                 Spacer(Modifier.height(2.dp))
             }
         }
+        Spacer(Modifier.height(2.dp))
+        Separator()
+        Spacer(Modifier.height(2.dp))
+        CustomRulesRow(page)
         Spacer(Modifier.height(8.dp))
         // 粗略按 4 字符/token 估算：系统提示词越长，留给历史消息的预算越少。
-        val promptChars = fields.sumOf { page.valueOf(it).length }
+        // 自定义文档也要算进去：它与各段同属于静态前缀。
+        val promptChars = fields.sumOf { page.valueOf(it).length } +
+            (ProjectCustomRules.load(page.customRulesFile)?.length ?: 0)
         HintText(
             "当前提示词共 $promptChars 字符（约 ${promptChars / 4} token）。" +
                 "系统提示词过长会挤压历史消息预算，建议控制在 4000 字符以内。",
@@ -276,7 +303,76 @@ private fun PromptPage(page: PromptPageState) {
 }
 
 /**
- * 完整示例：包含当前环境里可能缺失的 Git Branch / Dirty Files 与 Mentioned Files，
+ * 「项目自定义文档」：用系统文件选择框挑一份 Markdown，正文拼在静态规约各段之后。
+ *
+ * 设置里只存路径而不存正文：文档本身在工程里跟着 git 走，这里只记住位置；
+ * 改了文件，下一轮请求就是新内容（[SystemPromptBuilder] 的缓存键含文档正文）。
+ * 与自动发现的 AGENTS.md / CLAUDE.md 不冲突：那些进的是 `<project_rules>`，
+ * 这里进的是 `<project_custom_rules>`，两者可以同时存在，后者排在更后面。
+ */
+@Composable
+private fun CustomRulesRow(page: PromptPageState) {
+    FormRow(
+        label = "项目自定义文档:",
+        hint = "正文包在 <project_custom_rules> 里拼在静态规约末尾，支持 {{cwd}} / {{os}} / {{shell}} 占位符；" +
+            "单次最多 6000 字符，超出自动截断。路径为空或文件不存在时整段跳过。",
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            PathBox(page.customRulesFile, Modifier.weight(1f))
+            HGap(8.dp)
+            // 系统原生选择框（macOS 上是访达面板），只在 EDT 上弹，记得把当前路径传进去做起始目录。
+            SecondaryButton("选择文件…") {
+                chooseMarkdownFile(null, "选择项目自定义文档", page.customRulesFile)
+                    ?.let { page.customRulesFile = it }
+            }
+            HGap(8.dp)
+            SecondaryButton("清除") { page.customRulesFile = "" }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            HintText(describeRulesFile(page.customRulesFile), Modifier.weight(1f))
+            HGap(16.dp)
+            PrimaryButton("保存") { persistCustomRulesFile(page.customRulesFile) }
+        }
+    }
+}
+
+/** 只读的路径显示：和输入框同尺寸同边框，但没有光标语义。 */
+@Composable
+private fun PathBox(path: String, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(4.dp)
+    val text = path.trim()
+    Box(
+        modifier
+            .heightIn(min = 28.dp)
+            .clip(shape)
+            .background(settingsFieldBackground)
+            .border(1.dp, settingsBorder, shape)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        BasicText(
+            text = text.ifEmpty { "未选择（留空则不注入）" },
+            style = TextStyle(fontSize = 12.sp, color = if (text.isEmpty()) settingsMuted else settingsText),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** 把路径状态翻译成一句人话：选没选、文件在不在、能读多少字符。 */
+private fun describeRulesFile(path: String): String {
+    val trimmed = path.trim()
+    if (trimmed.isEmpty()) return "未选择文件，不注入任何内容。"
+    val file = File(trimmed)
+    if (!file.isFile) return "文件不存在，整段跳过；请确认路径仍然有效。"
+    val text = ProjectCustomRules.load(trimmed)
+    if (text.isNullOrBlank()) return "文件内容为空，不注入任何内容。"
+    return "已读取 ${file.name}，计入 ${text.length} 字符；保存后下一轮请求生效。"
+}
+
+/**
+ * 完整示例：包含当前环境里可能缺失的 Git Branch / Dirty Files、Mentioned Files 与 Long-term Memory，
  * 用于说明字段顺序与取值格式，与实际生成结果无关。
  */
 private val TurnContextExample = """
@@ -301,6 +397,8 @@ private val TurnContextExample = """
     ```
     - Mentioned Files:
       - ide/src/main/kotlin/com/example/ide/context/TurnContextBuilder.kt
+    - Long-term Memory:
+      - 上下文预算：预留回复 token 固定 1024，超预算时按整轮折叠最老的历史
     </turn_context>
 """.trimIndent()
 

@@ -27,4 +27,15 @@ sealed interface AgentStreamEvent {
         val callId: String = "",
     ) : AgentStreamEvent
     data class Complete(val result: AgentResult) : AgentStreamEvent
+
+    /**
+     * 较早的轮次已被压成摘要。
+     *
+     * [summary] 是摘要正文，[anchor] 是未摘要历史的起点指纹。
+     * 调用方应把两者覆写进该会话的摘要文件，重启后据此拼回同一份上下文。
+     */
+    data class HistorySummarized(
+        val summary: String,
+        val anchor: String,
+    ) : AgentStreamEvent
 }

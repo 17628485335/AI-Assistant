@@ -70,7 +70,7 @@ class ApplyPatchTool(private val project: Project) {
             }
         }
 
-        return "已应用补丁，涉及 ${pending.size} 个文件"
+        return "已应用补丁（${pending.size} 个文件）"
     }
 
     private data class Pending(val path: Path, val content: String?)

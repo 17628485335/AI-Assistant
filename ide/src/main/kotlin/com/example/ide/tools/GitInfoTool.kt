@@ -16,7 +16,7 @@ import com.intellij.openapi.project.Project
         ToolParam(name = ToolParams.CWD, description = ToolParams.CWD_DESCRIPTION),
         ToolParam(name = "action", description = "status/diff/log/branch，默认 status"),
         ToolParam(name = "path", description = "限定文件或目录（status/diff 生效）"),
-        ToolParam(name = "max_lines", type = ToolParamType.INTEGER, description = "最多输出行数，默认 200"),
+        ToolParam(name = "max_lines", type = ToolParamType.INTEGER, description = "最多输出行数，默认 120"),
     ],
 )
 class GitInfoTool(private val project: Project) {
@@ -25,7 +25,7 @@ class GitInfoTool(private val project: Project) {
         val cwd = args[ToolParams.CWD] as? String
         val action = (args["action"] as? String ?: "status").lowercase()
         val path = (args["path"] as? String)?.takeIf { it.isNotBlank() }
-        val maxLines = (args["max_lines"] as? Number)?.toInt()?.coerceIn(10, 2_000) ?: 200
+        val maxLines = (args["max_lines"] as? Number)?.toInt()?.coerceIn(10, 2_000) ?: 120
         val dir = ToolPaths.resolveDirectory(project, cwd, ".")
 
         val command = when (action) {
@@ -40,10 +40,14 @@ class GitInfoTool(private val project: Project) {
         val result = ProcessRunner.run(dir, command, 20_000, 200_000)
         val lines = result.output.lines()
         val shown = lines.take(maxLines)
-        return buildString {
-            appendLine("git $action (exit=${result.exitCode})")
-            append(shown.joinToString("\n").trimEnd())
-            if (lines.size > maxLines) append("\n... [已截断，共 ${lines.size} 行]")
-        }.trimEnd()
+        return ToolText.truncate(
+            buildString {
+                // 成功（exit=0）时退出码没有信息量：action 已在参数里，不重复写这两项。
+                if (result.exitCode != 0) appendLine("exit=${result.exitCode}")
+                append(shown.joinToString("\n").trimEnd().ifEmpty { "(无输出)" })
+                if (lines.size > maxLines) append("\n... [已截断，共 ${lines.size} 行]")
+            }.trimEnd(),
+            ToolText.SEARCH_MAX_CHARS,
+        )
     }
 }

@@ -43,25 +43,29 @@ class FindSymbolTool(private val project: Project) {
         }
         val regex = Regex(declaration)
 
-        val results = mutableListOf<String>()
+        val results = LinkedHashMap<String, MutableList<String>>()
+        var hits = 0
         Files.walk(base).use { stream: Stream<Path> ->
             stream
                 .filter { Files.isRegularFile(it) }
                 .filter { !ToolFiles.isSkipped(it) }
                 .filter { it.fileName.toString().endsWith(".kt") || it.fileName.toString().endsWith(".java") }
                 .forEach { file ->
-                    if (results.size >= maxResults) return@forEach
+                    if (hits >= maxResults) return@forEach
                     // 同理：单个文件的编码/IO 异常不应中断整个符号搜索。
                     val lines = runCatching { ToolText.readLines(file) }.getOrNull() ?: return@forEach
+                    val bucket = results.getOrPut(ToolPaths.relative(base, file)) { mutableListOf() }
                     lines.forEachIndexed { index, line ->
-                        if (results.size >= maxResults) return@forEachIndexed
+                        if (hits >= maxResults) return@forEachIndexed
                         if (regex.containsMatchIn(line)) {
-                            results += "${ToolPaths.relative(base, file)}:${index + 1}: ${line.trim()}"
+                            bucket += "L${index + 1}: ${line.trim()}"
+                            hits++
                         }
                     }
                 }
         }
 
-        return ToolText.truncate(results.joinToString("\n").ifEmpty { "(没有找到符号)" })
+        if (hits == 0) return "(没有找到符号)"
+        return ToolText.truncate(ToolText.renderGrouped(results), ToolText.SEARCH_MAX_CHARS)
     }
 }

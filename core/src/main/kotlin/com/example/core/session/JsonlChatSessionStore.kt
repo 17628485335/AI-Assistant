@@ -1,5 +1,6 @@
 package com.example.core.session
 
+import com.example.core.message.Role
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
@@ -18,6 +19,8 @@ import java.util.UUID
 private const val HEADER_TYPE = "header"
 private const val SESSION_FILE_SUFFIX = ".jsonl"
 private const val SUMMARY_FILE_SUFFIX = ".summary.json"
+private const val USAGE_FILE_SUFFIX = ".usage.json"
+private const val CHANGE_FILE_SUFFIX = ".changes.json"
 
 private data class SessionIndex(
     var version: Int = 1,
@@ -43,13 +46,15 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
     private val rootDir: Path = baseDir
     private val sessionsDir: Path = rootDir.resolve("sessions")
     private val summariesDir: Path = rootDir.resolve("summaries")
+    private val usageDir: Path = rootDir.resolve("usage")
+    private val changesDir: Path = rootDir.resolve("changes")
     private val indexFile: Path = rootDir.resolve("index.json")
     private val indexGson = GsonBuilder().setPrettyPrinting().create()
     private val lineGson = Gson()
     private val lock = Any()
 
     /**
-     * 每个会话已落库的工具调用 id。
+     * 每个会话已落库的去重键（见 [dedupeKey]）。
      *
      * 同一条工具结果可能被重复提交（事件重放、重试、catch 补写与正常写入重叠），
      * 追加式 jsonl 自身不会去重，重开历史就会出现两条一模一样的工具卡片。
@@ -62,6 +67,8 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
     init {
         Files.createDirectories(sessionsDir)
         Files.createDirectories(summariesDir)
+        Files.createDirectories(usageDir)
+        Files.createDirectories(changesDir)
         index = readIndex()
         reconcile()
         // 每个会话都有自己的一份摘要文件（初始为空），升级前建立的会话在这里补上。
@@ -174,10 +181,7 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         writeSessionFile(sessionFile(sessionId), meta, records)
         // 整表替换后旧记录已不存在，索引必须按新内容重建；
         // 否则被挡住的 callId 再也不会被写回。
-        seenToolCalls[sessionId] = records.asSequence()
-            .filter { it.isToolRecord() }
-            .map { it.toolCallId.orEmpty() }
-            .toMutableSet()
+        seenToolCalls[sessionId] = records.mapNotNullTo(HashSet()) { it.dedupeKey() }
         meta.messageCount = records.size
         meta.updatedAt = now
         writeIndex()
@@ -189,6 +193,10 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         writeSessionFile(sessionFile(sessionId), meta, emptyList())
         // 历史没了，摘要也必须一起清：否则新一轮会挂着上一段历史的摘要。
         writeJson(summaryFile(sessionId), SessionSummary())
+        // 用量同理：旧数字描述的是已经不存在的那段历史。
+        writeJson(usageFile(sessionId), SessionUsage())
+        // 变更处理结论也是指向那轮改动：历史没了就一起作废。
+        writeJson(changesFile(sessionId), SessionChangeState())
         seenToolCalls.remove(sessionId)
         meta.messageCount = 0
         meta.updatedAt = System.currentTimeMillis()
@@ -214,6 +222,41 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         writeJson(summaryFile(sessionId), summary.copy(updatedAt = System.currentTimeMillis()))
     }
 
+    override fun readUsage(sessionId: String): SessionUsage? = synchronized(lock) {
+        val file = usageFile(sessionId)
+        if (!Files.exists(file)) return null
+        val parsed = runCatching {
+            Files.newBufferedReader(file, UTF_8).use { reader ->
+                indexGson.fromJson(reader, SessionUsage::class.java)
+            }
+        }.getOrNull()
+        // 全零快照是「清空历史」留下的，等同于从来没量过。
+        parsed?.takeUnless { it.isEmpty }
+    }
+
+    override fun writeUsage(sessionId: String, usage: SessionUsage) = synchronized(lock) {
+        // 与摘要同理：会话已经不在索引里时不再落盘，避免 usage/ 里积无主文件。
+        if (index.sessions.none { it.id == sessionId }) return
+        writeJson(usageFile(sessionId), usage.copy(updatedAt = System.currentTimeMillis()))
+    }
+
+    override fun readChangeState(sessionId: String): SessionChangeState? = synchronized(lock) {
+        val file = changesFile(sessionId)
+        if (!Files.exists(file)) return null
+        val parsed = runCatching {
+            Files.newBufferedReader(file, UTF_8).use { reader ->
+                indexGson.fromJson(reader, SessionChangeState::class.java)
+            }
+        }.getOrNull()
+        // 没有任何结论（或本来就是清空历史留下的空文件）等同于「没处理过」。
+        parsed?.takeUnless { it.isEmpty }
+    }
+
+    override fun writeChangeState(sessionId: String, state: SessionChangeState) = synchronized(lock) {
+        if (index.sessions.none { it.id == sessionId }) return
+        writeJson(changesFile(sessionId), state.copy(updatedAt = System.currentTimeMillis()))
+    }
+
     override fun deleteSession(sessionId: String) = synchronized(lock) {
         val meta = index.sessions.firstOrNull { it.id == sessionId } ?: return
         index.sessions.remove(meta)
@@ -222,40 +265,38 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         }
         Files.deleteIfExists(sessionFile(sessionId))
         Files.deleteIfExists(summaryFile(sessionId))
+        Files.deleteIfExists(usageFile(sessionId))
+        Files.deleteIfExists(changesFile(sessionId))
         seenToolCalls.remove(sessionId)
         writeIndex()
     }
 
     override fun close() = Unit
 
-    /** 去掉本会话已经落过库的工具记录；不带 callId 的记录保持原样，无需比对。 */
+    /** 去掉本会话已经落过库的工具记录；不参与去重的记录保持原样。 */
     private fun distinctToolRecords(sessionId: String, messages: List<StoredMessage>): List<StoredMessage> {
-        if (messages.none { it.isToolRecord() }) return messages
+        if (messages.none { it.dedupeKey() != null }) return messages
         val seen = seenToolCallIds(sessionId)
         // 同一批次内部也要去重：一次 append 里可能出现两条相同 callId。
         val fresh = HashSet<String>()
         return messages.filter { message ->
-            if (!message.isToolRecord()) return@filter true
-            val callId = message.toolCallId.orEmpty()
-            callId !in seen && fresh.add(callId)
+            val key = message.dedupeKey() ?: return@filter true
+            key !in seen && fresh.add(key)
         }
     }
 
-    /** 会话已落库的 callId 集合；首次访问时扫一遍文件，之后常驻内存。 */
+    /** 会话已落库的去重键集合；首次访问时扫一遍文件，之后常驻内存。 */
     private fun seenToolCallIds(sessionId: String): MutableSet<String> =
         seenToolCalls.getOrPut(sessionId) {
             readSessionFile(sessionFile(sessionId)).messages
-                .asSequence()
-                .filter { it.isToolRecord() }
-                .map { it.toolCallId.orEmpty() }
-                .toMutableSet()
+                .mapNotNullTo(HashSet()) { it.dedupeKey() }
         }
 
     private fun rememberToolCalls(sessionId: String, messages: List<StoredMessage>) {
-        if (messages.none { it.isToolRecord() }) return
+        if (messages.none { it.dedupeKey() != null }) return
         val seen = seenToolCallIds(sessionId)
         messages.forEach { message ->
-            if (message.isToolRecord()) seen += message.toolCallId.orEmpty()
+            message.dedupeKey()?.let { seen += it }
         }
     }
 
@@ -455,6 +496,14 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
     /** 摘要文件与会话文件同名（不同后缀），一个会话只对应一份、写入即覆写。 */
     private fun summaryFile(sessionId: String): Path =
         summariesDir.resolve("${safeId(sessionId)}$SUMMARY_FILE_SUFFIX")
+
+    /** 用量快照与摘要一样是一个会话一份的覆写文件，不跟 jsonl 混在一起。 */
+    private fun usageFile(sessionId: String): Path =
+        usageDir.resolve("${safeId(sessionId)}$USAGE_FILE_SUFFIX")
+
+    /** 变更处理结论同理：一个会话一份，每次保留/撤销都整份覆写。 */
+    private fun changesFile(sessionId: String): Path =
+        changesDir.resolve("${safeId(sessionId)}$CHANGE_FILE_SUFFIX")
 
     /** 文件名里只保留安全字符：会话 id 是 UUID，脏字符只可能来自被改过的索引。 */
     private fun safeId(sessionId: String): String =

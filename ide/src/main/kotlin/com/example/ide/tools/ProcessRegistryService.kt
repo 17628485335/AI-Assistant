@@ -95,6 +95,28 @@ class ProcessRegistryService : Disposable {
         }
     }
 
+    /**
+     * 向进程 stdin 写一段文本（自动追加换行）。
+     *
+     * 写管道可能永久阻塞（子进程不读 stdin 时），所以放到独立线程执行并限时等待：
+     * 超时视为「进程当前不在等输入」，返回 false 而不是把整轮卡死。
+     */
+    fun sendText(record: ManagedProcess, text: String, newline: Boolean): Boolean {
+        if (!record.alive) return false
+        val payload = if (newline) text + System.lineSeparator() else text
+        val stream = record.process.outputStream
+        val writer = Thread {
+            runCatching {
+                stream.write(payload.toByteArray(UTF_8))
+                stream.flush()
+            }
+        }
+        writer.isDaemon = true
+        writer.start()
+        writer.join(WRITE_TIMEOUT_MILLIS)
+        return !writer.isAlive
+    }
+
     /** 停止进程及其子进程；保留登记与日志，之后仍可用 read_log 回看。 */
     fun stop(record: ManagedProcess) {
         record.stopped = true
@@ -125,6 +147,9 @@ class ProcessRegistryService : Disposable {
     companion object {
         /** 从日志尾部最多读这么多字节，避免把几十 MB 的日志整份读进内存。 */
         private const val TAIL_BYTES = 256 * 1024L
+
+        /** 写 stdin 的最长等待：超过视为阻塞（子进程没在读），交回模型先看日志。 */
+        private const val WRITE_TIMEOUT_MILLIS = 2_000L
 
         fun getInstance(project: Project): ProcessRegistryService =
             project.getService(ProcessRegistryService::class.java)

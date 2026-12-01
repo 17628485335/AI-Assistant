@@ -1,5 +1,6 @@
 package com.example.core.agent
 import com.example.core.context.ContextPolicy
+import com.example.core.context.TokenCounter
 import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmResponse
 import com.example.core.llm.LlmStreamEvent
@@ -8,6 +9,7 @@ import kotlinx.coroutines.flow.Flow
 import com.example.core.message.Message
 import com.example.core.tool.Tool
 import com.example.core.tool.ToolResult
+import com.example.core.tool.ToolSpec
 
 abstract class BaseAgent(
     protected val client: LlmClient,
@@ -16,8 +18,11 @@ abstract class BaseAgent(
     protected val maxSteps: Int = 8,
 ) : Agent {
 
-    protected fun fitContext(messages: List<Message>): List<Message> =
-        ContextPolicy.fit(messages, contextBudget)
+    /** tools 数组每个请求都要重发，估算上下文时计入（见 [Agent.toolSchemaTokens]）。 */
+    override fun toolSchemaTokens(): Int =
+        TokenCounter.estimateTools(tools.map { it.spec }, contextBudget.model)
+
+    override fun toolSpecs(): List<ToolSpec> = tools.map { it.spec }
 
     protected fun chat(messages: List<Message>, onToken: (String) -> Unit): LlmResponse =
         client.chat(messages, tools.map { it.spec }, onToken)

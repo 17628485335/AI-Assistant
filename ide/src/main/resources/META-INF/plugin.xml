@@ -47,12 +47,14 @@
             displayName="联网搜索"/>
         <applicationConfigurable
             parentId="praxis"
-            instance="com.example.ide.settings.ContextConfigurable"
-            id="praxis.context"
-            displayName="上下文"/>
+            instance="com.example.ide.settings.MemoryConfigurable"
+            id="praxis.memory"
+            displayName="记忆"/>
         <notificationGroup id="Praxis" displayType="BALLOON"/>
         <!-- 启动时重建静态提示词缓存，保证首次请求使用最新内容。 -->
         <postStartupActivity implementation="com.example.ide.startup.SystemPromptCacheWarmer"/>
+        <!-- 选中代码后在选区旁浮出「添加到对话 / 生成代码」小条；按编辑器挂选区监听，释放时一并撤销。 -->
+        <editorFactoryListener implementation="com.example.ide.action.SelectionToolbarListener"/>
     </extensions>
 
     <actions>
@@ -64,7 +66,7 @@
             <add-to-group group-id="ToolsMenu" anchor="last"/>
         </action>
 
-        <!-- 编辑器右键菜单：选中代码后出现的 Praxis 子菜单（添加到对话 / 编辑 / 解释 / 优化 / 注释）。 -->
+        <!-- 编辑器右键菜单：选中代码后出现的 Praxis 子菜单（添加到对话 / 编辑 / 解释 / 优化 / 生成注释 / 生成代码）。 -->
         <group
             id="Praxis.EditorSelectionMenu"
             class="com.example.ide.action.EditorSelectionMenuGroup"
@@ -116,6 +118,14 @@
             description="为选中的代码生成注释">
             <add-to-group group-id="Praxis.EditorSelectionMenu" anchor="last"/>
             <keyboard-shortcut keymap="$default" first-keystroke="alt shift V"/>
+        </action>
+
+        <action
+            id="com.example.ide.GenerateCodeFromSelection"
+            class="com.example.ide.action.GenerateCodeSelectionAction"
+            text="生成代码"
+            description="切到 Craft 模式，按选中的代码生成实现">
+            <add-to-group group-id="Praxis.EditorSelectionMenu" anchor="last"/>
         </action>
     </actions>
 </idea-plugin>

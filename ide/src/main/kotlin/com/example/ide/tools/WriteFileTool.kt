@@ -15,7 +15,8 @@ import java.nio.file.Path
 
 @ToolMeta(
     name = "write_file",
-    description = "创建或覆盖文件内容，父目录不存在时自动创建。",
+    description = "创建或覆盖文件内容，父目录不存在时自动创建。" +
+        "调试用的复现文件只保留一个：同目录已有 Probe*.java/kt 时请直接修改它，不要新建 Probe2、Probe3。",
     icon = ToolIcons.WRITE_FILE,
     params = [
         ToolParam(name = ToolParams.CWD, description = ToolParams.CWD_DESCRIPTION),
@@ -31,7 +32,8 @@ class WriteFileTool(private val project: Project) {
         val target = ToolPaths.resolveTarget(project, cwd, path)
         probeVariantConflict(target)?.let { throw ToolFailure(it) }
 
-        var result = "已写入 $path"
+        // path 已在本轮参数里，回显一次白付一次 token；失败分支才需要给路径定位。
+        var result = "已写入"
         ApplicationManager.getApplication().invokeAndWait {
             WriteCommandAction.runWriteCommandAction(project) {
                 val parent = VfsUtil.createDirectoryIfMissing(target.parent.toString())
@@ -67,9 +69,8 @@ class WriteFileTool(private val project: Project) {
         val base = siblings.firstOrNull { it.equals("Probe.$ext", ignoreCase = true) }
             ?: siblings.firstOrNull { it != name && PROBE_ANY.matches(it) && it.endsWith(".$ext", ignoreCase = true) }
             ?: return null
-        return "同一目录已有复现文件 $base，不要再新建 $name。\n" +
-            "请直接修改 $base（一个复现脚本改到底），否则每次换名字都等于重开一次调试循环；" +
-            "确认问题后记得删除这些临时文件。"
+        return "同目录已有复现文件 $base，不要再新建 $name；直接改 $base" +
+            "（换一个文件名等于重开一次调试循环）。"
     }
 
     private companion object {

@@ -44,14 +44,10 @@ class StartProcessTool(private val project: Project) {
         val dir = ToolPaths.resolveDirectory(project, args[ToolParams.CWD] as? String, ".")
         val record = ProcessRegistryService.getInstance(project)
             .start(dir, tokens, args["log"] as? String)
-        return buildString {
-            appendLine("已启动 id=${record.id} pid=${record.pid}")
-            appendLine("日志：${record.logPath}")
-            append(
-                "下一步：read_log(id=\"${record.id}\") 确认是否出现 Started / 监听端口；" +
-                    "验证完成后 stop_process(id=\"${record.id}\")。",
-            )
-        }
+        // id 与日志路径是后续 read_log / stop_process 的唯一抓手，必须保留；
+        // 其余「下一步怎么做」已经在 tool 描述里，不每轮重发一遍。
+        return "已启动 ${record.id}（pid=${record.pid}，日志 ${record.logPath}）。" +
+            "用 read_log(id=\"${record.id}\") 确认启动成功。"
     }
 }
 
@@ -79,12 +75,57 @@ class ReadLogTool(private val project: Project) {
             if (exit != null) "已退出（exit=$exit）" else "已退出"
         }
         val text = registry.tail(record, lines)
+        // 只保留「运行中 / 已退出」这个无法从参数推断的状态；id 已在参数里，pid 与路径对判断无意义。
         return buildString {
-            appendLine("id=${record.id} pid=${record.pid} $state")
-            appendLine("日志：${record.logPath}")
-            appendLine("---- 末尾 $lines 行 ----")
-            append(text.ifBlank { "(日志为空)" })
+            appendLine("${record.id} $state")
+            append(ToolText.clipTail(text, MAX_CHARS).ifBlank { "(日志为空)" })
         }
+    }
+
+    private companion object {
+        /**
+         * 日志单条上限，比 agent 的 8k 低一点留出头部与省略说明的位置。
+         *
+         * 必须在工具内裁，不能靠 agent：日志尾部一次能读 256KB，未裁剪的原文还会跟着
+         * ToolExecuted 进界面与落盘，恢复会话时再把 256KB 灌回历史。
+         */
+        const val MAX_CHARS = 7_500
+    }
+}
+
+@ToolMeta(
+    name = "send_input",
+    description = "向 start_process 启动的后台进程的 stdin 写一行输入。" +
+        "遇到卡在确认提示、选择菜单、登录密码的进程时用它，不要 stop 后原样重启。" +
+        "写完后用 read_log 看反应；进程没在读输入时会被拦下。",
+    icon = ToolIcons.SEND_INPUT,
+    params = [
+        ToolParam(name = "id", description = "进程 id，如 proc-1", required = true),
+        ToolParam(name = "text", description = "要输入的内容（如 y、1、密码）；只敲回车传空字符串", required = true),
+        ToolParam(
+            name = "newline",
+            type = ToolParamType.BOOLEAN,
+            description = "是否在末尾追加换行，默认 true",
+        ),
+    ],
+)
+class SendInputTool(private val project: Project) {
+    fun handle(args: Map<String, Any?>): String {
+        val id = args["id"] as? String ?: throw IllegalArgumentException("缺少 id 参数")
+        val text = args["text"] as? String ?: throw IllegalArgumentException("缺少 text 参数")
+        val newline = args["newline"] as? Boolean ?: true
+        val registry = ProcessRegistryService.getInstance(project)
+        val record = registry.find(id)
+            ?: throw ToolFailure("没有找到 id=$id 的进程。当前登记：${registry.ids()}")
+        if (!record.alive) throw ToolFailure("${record.id} 已退出，无法写入。请用 read_log 看退出原因。")
+        if (!registry.sendText(record, text, newline)) {
+            throw ToolFailure(
+                "${record.id} 当前没有在读输入（写入超时）。先用 read_log 确认它到底卡在哪一步；" +
+                    "确实在等输入再重试，或换用其他参数启动。",
+            )
+        }
+        // 不承诺「已成功」：输入是否被接受取决于进程，让模型用 read_log 验证。
+        return "已向 ${record.id} 写入输入。用 read_log 确认它的反应。"
     }
 }
 
@@ -103,6 +144,6 @@ class StopProcessTool(private val project: Project) {
         val record = registry.find(id)
             ?: throw ToolFailure("没有找到 id=$id 的进程。当前登记：${registry.ids()}")
         registry.stop(record)
-        return "已停止 id=${record.id} pid=${record.pid}；日志保留在 ${record.logPath}（仍可用 read_log 查看）"
+        return "已停止 ${record.id}（日志保留，仍可用 read_log 查看）"
     }
 }

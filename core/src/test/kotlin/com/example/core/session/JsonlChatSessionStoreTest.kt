@@ -2,6 +2,7 @@ package com.example.core.session
 
 import com.example.core.message.Role
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -92,6 +93,44 @@ class JsonlChatSessionStoreTest {
         assertEquals(true, messages[2].ok)
         assertEquals("exitCode=0\nBUILD SUCCESSFUL", messages[2].content)
         assertEquals(StoredMessage.KIND_MESSAGE, messages[3].kind)
+    }
+
+    @Test
+    fun `answer usage survives a restart`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        store.appendMessages(
+            meta.id,
+            listOf(
+                StoredMessage(role = Role.USER, content = "跑一下测试"),
+                StoredMessage(role = Role.ASSISTANT, content = "全部通过").also { answer ->
+                    answer.usage = StoredUsage(
+                        promptTokens = 1200,
+                        completionTokens = 300,
+                        cachedTokens = 800,
+                        cacheMissTokens = 400,
+                        reasoningTokens = 120,
+                        seconds = 12.5,
+                        measured = true,
+                    )
+                },
+            ),
+        )
+        store.close()
+
+        val reopened = JsonlChatSessionStore(dir)
+        val messages = reopened.loadMessages(meta.id)
+        // 提问没有 chip，字段保持 null：不能读出一个空快照把「没量过」当成 0 token。
+        assertNull(messages[0].usage)
+        val usage = messages[1].usage!!
+        assertEquals(1200, usage.promptTokens)
+        assertEquals(300, usage.completionTokens)
+        assertEquals(800, usage.cachedTokens)
+        assertEquals(400, usage.cacheMissTokens)
+        assertEquals(120, usage.reasoningTokens)
+        assertEquals(12.5, usage.seconds)
+        assertTrue(usage.measured)
+        reopened.close()
     }
 
     @Test
@@ -234,6 +273,30 @@ class JsonlChatSessionStoreTest {
     }
 
     @Test
+    fun `ui and history projections of one call are both kept`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        // 一次工具调用会落两条：界面卡片（kind=tool）与历史消息（role=TOOL）。
+        val uiRecord = StoredMessage.tool("read_file", "{}", "内容", true, "call-1")
+        val historyRecord = StoredMessage(role = Role.TOOL, content = "内容", toolCallId = "call-1")
+        store.appendMessages(meta.id, listOf(uiRecord, historyRecord))
+
+        // 两条投影互不当成重复：界面恢复只读 kind=tool，历史恢复只读 kind=message。
+        val messages = store.loadMessages(meta.id)
+        assertEquals(2, messages.size)
+        assertEquals(1, messages.count { it.isToolRecord() })
+        assertEquals(1, messages.count { it.kind == StoredMessage.KIND_MESSAGE })
+
+        // 同一条投影内部重复落盘（中断后重跑、事件重放）必须挡掉：
+        // 历史里出现两个相同 tool_call_id 的 tool 消息会让请求直接被服务端判 400。
+        store.appendMessages(meta.id, listOf(uiRecord.copy(id = "ui-2"), historyRecord.copy(id = "msg-2")))
+        val afterRetry = store.loadMessages(meta.id)
+        assertEquals(2, afterRetry.size)
+        assertEquals(1, afterRetry.count { it.isToolRecord() })
+        assertEquals(1, afterRetry.count { it.kind == StoredMessage.KIND_MESSAGE })
+    }
+
+    @Test
     fun `clearMessages resets dedup index`(@TempDir dir: Path) {
         val store = JsonlChatSessionStore(dir)
         val meta = store.createSession("Chat 1")
@@ -364,5 +427,45 @@ class JsonlChatSessionStoreTest {
         val alive = store.createSession("Chat 2")
         store.writeSummary(alive.id, SessionSummary("摘要", "USER:2"))
         assertEquals("摘要", store.readSummary(alive.id)?.summary)
+    }
+
+    @Test
+    fun `usage snapshot is persisted per session and cleared with history`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        // 还没发过请求：没有用量可恢复，进度环应保持空。
+        assertEquals(null, store.readUsage(meta.id))
+
+        store.writeUsage(
+            meta.id,
+            SessionUsage(
+                estimatedTokens = 1_200,
+                measuredTokens = 1_100,
+                measuredCompletionTokens = 200,
+                measuredAgainstEstimate = 1_000,
+                budgetTokens = 32_000,
+                encoding = "cl100k_base",
+            ),
+        )
+        store.close()
+
+        // 重启后能读回同一份快照：实测与估算都是按那份历史算的，历史在，数字就仍然成立。
+        val reopened = JsonlChatSessionStore(dir)
+        val usage = reopened.readUsage(meta.id)!!
+        assertEquals(1_200, usage.estimatedTokens)
+        assertEquals(1_100, usage.measuredTokens)
+        assertEquals(200, usage.measuredCompletionTokens)
+        assertEquals(1_000, usage.measuredAgainstEstimate)
+        assertEquals(1L, Files.list(dir.resolve("usage")).use { it.count() })
+
+        // 历史清空后旧数字不再对应任何内容，必须一并作废。
+        reopened.clearMessages(meta.id)
+        assertEquals(null, reopened.readUsage(meta.id))
+
+        // 会话删掉，用量文件跟着清掉，不留无主文件。
+        reopened.writeUsage(meta.id, SessionUsage(estimatedTokens = 10))
+        assertEquals(1L, Files.list(dir.resolve("usage")).use { it.count() })
+        reopened.deleteSession(meta.id)
+        assertEquals(0L, Files.list(dir.resolve("usage")).use { it.count() })
     }
 }

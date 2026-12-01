@@ -104,16 +104,14 @@ object ToolText {
         val start = parsed.first.coerceIn(1, total)
         val requestedEnd = parsed.second.coerceIn(start, minOf(total, start + limit - 1))
 
-        // 不重复 path：它已经在本轮 tool_calls.arguments 里，回显一次等于白付一次 token。
-        val header = "Lines $start-$requestedEnd of $total"
         // 大文件从头读取时附结构导读：让模型一次看到「有什么、大概在哪一行」，
         // 而不是把整文件分段读完才发现目标在最后一行。
         val outline = if (total >= OUTLINE_THRESHOLD && start == 1) outlineOf(lines) else null
-        val prefix = if (outline != null) "$header\n$outline\n" else "$header\n"
 
         // 按字符预算切行：agent 对单条结果还有 12k 上限，超了会把尾部的
-        // 「继续读取用 range=…」一并截掉，模型就再也拿不到下一段范围，只能从头重读。
-        val budget = (DEFAULT_MAX_CHARS - prefix.length - TAIL_RESERVE).coerceAtLeast(MIN_BODY_CHARS)
+        //「继续读取用 range=…」一并截掉，模型就再也拿不到下一段范围，只能从头重读。
+        val budget = (DEFAULT_MAX_CHARS - HEADER_RESERVE - (outline?.length ?: 0) - TAIL_RESERVE)
+            .coerceAtLeast(MIN_BODY_CHARS)
         val body = StringBuilder()
         var end = start - 1
         for (lineNo in start..requestedEnd) {
@@ -123,6 +121,12 @@ object ToolText {
             body.append(line)
             end = lineNo
         }
+
+        // 头部行号必须用实际返回的 end：按请求范围写会在字符预算提前截断时谎报，
+        // 而模型正是拿这个数字推进下一次 range（于是重复读同一段或漏掉中间）。
+        // 不重复 path：它已经在本轮 tool_calls.arguments 里，回显一次等于白付一次 token。
+        val header = "Lines $start-$end of $total"
+        val prefix = if (outline != null) "$header\n$outline\n" else "$header\n"
 
         if (end >= total) return prefix + body
         val nextStart = end + 1
@@ -190,6 +194,9 @@ object ToolText {
 
     /** 单行超过这个长度就截断：压缩过的 JS/CSS 一行几十万字符，一条就吃光预算。 */
     private const val LINE_MAX_CHARS = 2_000
+
+    /** 头部「Lines a-b of c」的字符预留：行号位数变化不影响预算，按最大值估。 */
+    private const val HEADER_RESERVE = 40
 
     /** 给尾部「继续读取用 range=…」提示预留的字符：它绝不能被截掉。 */
     private const val TAIL_RESERVE = 220

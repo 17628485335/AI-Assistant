@@ -23,7 +23,7 @@ import java.time.Duration
     icon = ToolIcons.FETCH_URL,
     params = [
         ToolParam(name = "url", description = "完整 http/https 地址", required = true),
-        ToolParam(name = "max_chars", type = ToolParamType.INTEGER, description = "最多返回字符数，默认 8000"),
+        ToolParam(name = "max_chars", type = ToolParamType.INTEGER, description = "最多返回字符数，默认 6000"),
     ],
 )
 class FetchUrlTool {
@@ -33,7 +33,7 @@ class FetchUrlTool {
         require(url.startsWith("http://") || url.startsWith("https://")) {
             "url 必须以 http:// 或 https:// 开头"
         }
-        val maxChars = (args["max_chars"] as? Number)?.toInt()?.coerceIn(500, 40_000) ?: 8_000
+        val maxChars = (args["max_chars"] as? Number)?.toInt()?.coerceIn(500, 40_000) ?: 6_000
 
         val client = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
@@ -46,18 +46,33 @@ class FetchUrlTool {
             .GET()
             .build()
 
-        val response = client.send(request, HttpResponse.BodyHandlers.ofString(UTF_8))
-        if (response.statusCode() !in 200..299) {
-            return "HTTP ${response.statusCode()} for $url"
+        // 先按字节截断再解码：整页 HTML 可能几十 MB，BodyHandlers.ofString 会先整份读进内存。
+        val response = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
+        val status = response.statusCode()
+        if (status !in 200..299) {
+            response.body().close()
+            return "HTTP $status for $url"
         }
         val contentType = response.headers().firstValue("content-type").orElse("")
-        val body = response.body().orEmpty()
+        val raw = response.body().use { it.readNBytes(MAX_BODY_BYTES + 1) }
+        val oversized = raw.size > MAX_BODY_BYTES
+        val body = String(raw, 0, minOf(raw.size, MAX_BODY_BYTES), UTF_8)
         val text = if (contentType.contains("html", ignoreCase = true)) htmlToText(body) else body.trim()
         if (text.isBlank()) {
-            return "url: $url\nstatus: ${response.statusCode()}\n\n(正文为空：页面可能依赖 JavaScript 渲染)"
+            return "(正文为空：页面可能依赖 JavaScript 渲染)"
         }
-        val clipped = if (text.length > maxChars) text.take(maxChars) + "\n\n... [已截断，共 ${text.length} 字符]" else text
-        return "url: $url\nstatus: ${response.statusCode()}\n\n$clipped"
+        // url 与 status 在成功时没有信息量：url 是刚传的参数，status 非 2xx 已在上面单独返回。
+        val clipped = if (text.length > maxChars) {
+            text.take(maxChars) + "\n\n... [已截断，共 ${text.length} 字符]"
+        } else {
+            text
+        }
+        // 超限时说明「只读了前 5MB」，避免模型以为页面到这里就结束了。
+        return if (oversized) {
+            clipped + "\n\n[响应体超过 ${MAX_BODY_BYTES / 1024 / 1024}MB，只读取了开头部分]"
+        } else {
+            clipped
+        }
     }
 
     private fun htmlToText(html: String): String {
@@ -76,6 +91,9 @@ class FetchUrlTool {
     }
 
     private companion object {
+        /** 响应体硬上限：超过就只读开头，避免一个几十 MB 的页面先把堆内存吃满。 */
+        const val MAX_BODY_BYTES = 5 * 1024 * 1024
+
         val ENTITIES = listOf(
             "&nbsp;" to " ",
             "&amp;" to "&",

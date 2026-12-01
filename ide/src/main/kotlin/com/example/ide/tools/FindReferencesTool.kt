@@ -56,14 +56,15 @@ class FindReferencesTool(private val project: Project) {
                 "或对 Kotlin 顶层函数用 search_code 做文本检索。"
         }
 
-        val results = runReadAction {
+        val (groups, count) = runReadAction {
             val seen = HashSet<String>()
-            val lines = ArrayList<String>()
+            val groups = LinkedHashMap<String, MutableList<String>>()
+            var count = 0
             for (declaration in declarations) {
-                if (lines.size >= maxResults) break
+                if (count >= maxResults) break
                 val references = ReferencesSearch.search(declaration, scope).findAll()
                 for (reference in references) {
-                    if (lines.size >= maxResults) break
+                    if (count >= maxResults) break
                     val element = reference.element
                     val virtualFile = element.containingFile?.virtualFile ?: continue
                     val document = FileDocumentManager.getInstance().getDocument(virtualFile) ?: continue
@@ -76,18 +77,20 @@ class FindReferencesTool(private val project: Project) {
                         val range = TextRange(document.getLineStartOffset(line - 1), document.getLineEndOffset(line - 1))
                         document.getText(range).trim()
                     }.getOrDefault("")
-                    lines += "${ToolPaths.relative(ToolPaths.root(project), java.nio.file.Paths.get(virtualFile.path))}:$line: $lineText"
+                    val relative = ToolPaths.relative(ToolPaths.root(project), java.nio.file.Paths.get(virtualFile.path))
+                    groups.getOrPut(relative) { mutableListOf() } += "L$line: $lineText"
+                    count++
                 }
             }
-            lines
+            groups to count
         }
 
-        if (results.isEmpty()) {
+        if (count == 0) {
             return "'$symbol' 有 ${declarations.size} 处声明，但没有找到项目内的引用（可能是入口点或未被调用）。"
         }
-        return buildString {
-            appendLine("'$symbol' 的引用（${results.size} 条，声明 ${declarations.size} 处）：")
-            results.forEach { appendLine(it) }
-        }.trimEnd()
+        return ToolText.truncate(
+            "$count 条引用（${declarations.size} 处声明）：\n" + ToolText.renderGrouped(groups),
+            ToolText.SEARCH_MAX_CHARS,
+        )
     }
 }

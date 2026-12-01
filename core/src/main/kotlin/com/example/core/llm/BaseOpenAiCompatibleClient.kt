@@ -1,6 +1,7 @@
 package com.example.core.llm
 
 import com.example.core.message.ToolCall
+import com.example.core.message.HumanMessage
 import com.example.core.message.Message
 import com.example.core.tool.ToolSpec
 
@@ -28,6 +29,15 @@ abstract class BaseOpenAiCompatibleClient(
 
     protected open val chatEndpoint: String
         get() = config.baseUrl.trimEnd('/') + "/chat/completions"
+
+    /**
+     * 网关是否接受 `reasoning` 字段：null = 还没试过，true = 接受过，false = 拒过。
+     *
+     * 只在这份 client 上记忆：换了模型或网关就会被上层换成新实例，
+     * 重新从「没试过」开始，不会把一次失败永久钉死。
+     */
+    @Volatile
+    private var reasoningAccepted: Boolean? = null
 
     override fun chat(
         messages: List<Message>,
@@ -154,16 +164,66 @@ abstract class BaseOpenAiCompatibleClient(
             if (tools.isNotEmpty()) {
                 add("tools", JsonArray().apply { tools.forEach { add(toolToJson(it)) } })
             }
+            // 旁路请求封口。主请求两项都为空，请求体与改造前逐字节相同：
+            // 少写一个字段也可能让服务端的前缀缓存失效，所以只能按需追加。
+            config.maxTokens?.let { addProperty("max_tokens", it) }
+            if (config.stop.isNotEmpty()) {
+                add("stop", JsonArray().apply { config.stop.forEach { add(it) } })
+            }
+            // 推理强度：混合思考模型只在带上这个字段时才流式返回 reasoning_content，
+            // 不带就只能拿到正文（界面上的「深度思考」也就永远不出现）。
+            resolveReasoningEffort()?.let { effort ->
+                add("reasoning", JsonObject().apply { addProperty("effort", effort) })
+            }
         }
+
+    /**
+     * 把设置里的推理强度翻译成请求体里的取值；null 表示这一轮不带该字段。
+     *
+     * 默认档位是 `high`。一旦 [send] 因 400/422 去掉过这个字段（网关不认识它），
+     * 后续请求就不再重发，否则每一轮都要多付一次被拒的往返。
+     */
+    private fun resolveReasoningEffort(): String? {
+        val configured = config.reasoningEffort?.takeIf { it.isNotBlank() }?.trim()?.lowercase() ?: return null
+        if (configured == "off") return null
+        return if (reasoningAccepted == false) null else configured
+    }
 
     private fun send(body: JsonObject): HttpResponse<InputStream> {
         var response = post(body)
-        if (response.statusCode() == 400 && body.has("stream_options")) {
+        if (response.statusCode() in 200..299) {
+            if (body.has("reasoning") && reasoningAccepted == null) reasoningAccepted = true
+            return response
+        }
+        // 严格网关会拒绝不认识的字段（400/422）。每轮只删一个字段并重试：网关支持时请求体保持完整，
+        // 不支持时也不至于整轮失败。先看错误正文点了谁的名——多数网关会写明 offending parameter，
+        // 认不出来再按 [OPTIONAL_FIELDS] 的顺序退化（盲删会白白搞丢一轮的 usage 或思考内容）。
+        while (response.statusCode() in REJECTED_FIELD_STATUS) {
+            val named = complainedField(response, body)
+            val optional = named ?: OPTIONAL_FIELDS.firstOrNull { body.has(it) } ?: break
             runCatching { response.body().close() }
-            body.remove("stream_options")
+            body.remove(optional)
             response = post(body)
+            // 只有网关点了名、或摘掉它之后请求真的通了，才能断定「不支持该字段」；
+            // 盲摘后仍然失败说明问题在别的字段，不能把推理永久关掉。
+            if (optional == "reasoning" && (named != null || response.statusCode() in 200..299)) {
+                reasoningAccepted = false
+            }
         }
         return response
+    }
+
+    /** 从错误正文里找出被点名的可选字段；读不到或没点名时返回 null（交给固定顺序处理）。 */
+    private fun complainedField(response: HttpResponse<InputStream>, body: JsonObject): String? {
+        val error = runCatching {
+            response.body().bufferedReader(Charsets.UTF_8).use { reader ->
+                val buffer = CharArray(ERROR_HEAD_CHARS)
+                val count = reader.read(buffer)
+                if (count <= 0) "" else String(buffer, 0, count)
+            }
+        }.getOrDefault("").lowercase()
+        if (error.isEmpty()) return null
+        return OPTIONAL_FIELDS.firstOrNull { body.has(it) && error.contains(it.lowercase()) }
     }
 
     private fun post(body: JsonObject): HttpResponse<InputStream> {
@@ -178,7 +238,24 @@ abstract class BaseOpenAiCompatibleClient(
 
     protected open fun messageToJson(message: Message): JsonObject = JsonObject().apply {
         addProperty("role", message.role.name.lowercase())
-        message.content?.let { addProperty("content", it) }
+        // 带图片的用户消息必须用 parts 数组（text + image_url），纯字符串 content 会被网关忽略图片。
+        val images = (message as? HumanMessage)?.images.orEmpty()
+        if (images.isEmpty()) {
+            message.content?.let { addProperty("content", it) }
+        } else {
+            add("content", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("type", "text")
+                    addProperty("text", message.content.orEmpty())
+                })
+                images.forEach { url ->
+                    add(JsonObject().apply {
+                        addProperty("type", "image_url")
+                        add("image_url", JsonObject().apply { addProperty("url", url) })
+                    })
+                }
+            })
+        }
         message.toolCallId?.let { addProperty("tool_call_id", it) }
         if (message.toolCalls.isNotEmpty()) {
             add("tool_calls", JsonArray().apply {
@@ -258,5 +335,16 @@ abstract class BaseOpenAiCompatibleClient(
         var id: String = ""
         val name = StringBuilder()
         val arguments = StringBuilder()
+    }
+
+    private companion object {
+        /** 可退化的可选字段：网关报错时按此顺序逐个舍弃后重试（先保思考内容，再保用量）。 */
+        val OPTIONAL_FIELDS = listOf("reasoning", "stream_options")
+
+        /** 视为「不认识这个字段」的状态码：400 是标准用法，422 见于把校验失败当语义错误的网关。 */
+        val REJECTED_FIELD_STATUS = setOf(400, 422)
+
+        /** 读错误正文只看开头，够找到字段名就行，避免把一整页 HTML 读进内存。 */
+        const val ERROR_HEAD_CHARS = 2048
     }
 }

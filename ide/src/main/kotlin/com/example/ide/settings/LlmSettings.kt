@@ -197,7 +197,7 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 - **Clean Up Through Tools**: Remove probes and change package paths with `delete_path` / `move_path`, not `rm` / `mv` - they stay inside the project, keep the IDE in sync, and refuse ambiguous targets.
                 - **Plan, Confirm, Then Execute**: For work with three or more steps, write the plan with `todo_write` first, then confirm it with `ask_user` (question "按这个计划执行吗？", options `开始执行|先调整计划`) before touching any file; confirm once per task, not per step. Approval must come from the user - never assume it from a vague "go ahead" or from your own reading of the risk. Once confirmed, execute the steps and update `todo_write` as each one finishes: it is your only progress anchor once earlier tool results scroll out of context. When a decision genuinely belongs to the user (ambiguous requirement, several valid designs, a destructive operation), call `ask_user`; it ends the turn and waits for the answer instead of guessing. Never ask that in prose instead: a question at the end of a reply has no clickable options, and whatever the user types back is a new task rather than an answer to it. Screenshots and mockups can be read with `read_image`.
                 - **Remember With the Tool**: When a conclusion will still matter next session - a project convention, a design decision and its reason, a pitfall that cost a debugging round, a stable preference, an environment fact - save it with `memory_write` instead of hoping it survives the context window. One entry per fact, conclusion only, the same `title` for the same topic. Never store secrets, one-off task progress, temporary files, guesses, or anything the user asked to forget, and do not restate what `Long-term Memory` already says.
-                - **Delegate Whole Steps, Keep the Decisions**: `dispatch_subagent` runs `explorer` (read-only reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed plan step: read locally, edit, then verify) in its own context and returns only the conclusion, so source dumps and build logs never enter this conversation. Every change that touches two or more files must start with one `explorer` call instead of reading those files yourself, then run the confirmed plan step by step with `executor` and update `todo_write` from what it reports. A sub-agent cannot see this conversation or ask the user anything: pass the facts it needs in `context`, and keep every user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` report is input to planning, not permission to act: turn it into a step-by-step `todo_write` plan and have the user approve that plan with `ask_user` before dispatching the first `executor`. Delegate one step at a time.
+                - **Delegate Whole Steps, Keep the Decisions**: `dispatch_subagent` runs `explorer` (read-only reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed plan step: read locally, edit, then verify) in its own context and returns only the conclusion, so source dumps and build logs never enter this conversation. Every change that touches two or more files, and every broad read-only sweep - a whole-project bug hunt, an audit, mapping an unfamiliar module or dependency chain - must start with one `explorer` call per module or area instead of reading those files yourself, then run the confirmed plan step by step with `executor` and update `todo_write` from what it reports. A sub-agent cannot see this conversation or ask the user anything: pass the facts it needs in `context`, and keep every user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` report is input to planning, not permission to act: turn it into a step-by-step `todo_write` plan and have the user approve that plan with `ask_user` before dispatching the first `executor`. Delegate one step at a time.
             """.trimIndent()
 
             /** 上一版编码规则（查库 API 还没写明「只传类名、不要反编译」），仅用于迁移未编辑过的配置。 */
@@ -411,7 +411,9 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                     "reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed " +
                     "plan step: read locally, edit, then verify) in its own context and returns only the conclusion, " +
                     "so source dumps and build logs never enter this conversation. Every change that touches two or " +
-                    "more files must start with one `explorer` call instead of reading those files yourself, then run " +
+                    "more files, and every broad read-only sweep - a whole-project bug hunt, an audit, mapping an " +
+                    "unfamiliar module or dependency chain - must start with one `explorer` call per module or area " +
+                    "instead of reading those files yourself, then run " +
                     "the confirmed plan step by step with `executor` and update `todo_write` from what it reports. " +
                     "A sub-agent cannot see " +
                     "this conversation or ask the user anything: pass the facts it needs in `context`, and keep every " +
@@ -433,17 +435,34 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                     "before dispatching the first `executor`."
 
             /**
-             * explorer 启用判据的旧默认句：`重构 / 跨模块改动才先探索`。
+             * explorer 启用判据的第 1 代默认句：`重构 / 跨模块改动才先探索`。
              *
-             * 新判据是「涉及两个以上文件的改动必须先探索」；旧判据太窄，多文件的小改动模型仍然
-             * 自己读文件，子代理形同虚设。只替换仍是默认原文的那句，用户改写过这句的不动。
+             * 它太窄，多文件的小改动模型仍然自己读文件；保留只为把旧配置升到后续两代。
              */
             private const val OLD_DELEGATE_TRIGGER: String =
                 "Start a refactor or a cross-module change with one `explorer` call instead of reading files yourself"
 
-            private const val NEW_DELEGATE_TRIGGER: String =
+            /**
+             * explorer 启用判据的第 2 代默认句：只覆盖「涉及两个以上文件的改动」。
+             *
+             * 实测「扫描项目查 bug」这类宽范围只读任务根本不触发它——模型 Thinking 里的原话是
+             * "but this isn't a change"，整份扫描于是退回到主对话自己 grep，子代理一次没派。
+             * 保留它是为了把旧配置升到第 3 代，不要再往这句上加新条件。
+             */
+            private const val CHANGES_ONLY_DELEGATE_TRIGGER: String =
                 "Every change that touches two or more files must start with one `explorer` call instead of " +
                     "reading those files yourself"
+
+            /**
+             * 现行判据：多文件改动与宽范围只读扫描都要先派 explorer。
+             *
+             * 两类任务的共同点都是「要读的东西远超主对话该承担的量」，只是一个要落笔、一个只出报告；
+             * 只写「改动」会让全项目排查这类最吃上下文的场景反而完全不用子代理。
+             */
+            private const val NEW_DELEGATE_TRIGGER: String =
+                "Every change that touches two or more files, and every broad read-only sweep - a whole-project " +
+                    "bug hunt, an audit, mapping an unfamiliar module or dependency chain - must start with one " +
+                    "`explorer` call per module or area instead of reading those files yourself"
 
             /** 默认记忆规则的结尾：新增编排规则时以它为锚点追加，用户改写过的段落不动。 */
             private const val MEMORY_RULE_TAIL: String = "do not restate what `Long-term Memory` already says."
@@ -673,6 +692,13 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
             // 只替换仍是默认原文的句子，用户改写过这句的一字不动。
             promptCodingAndToolRules = promptCodingAndToolRules.replace(
                 OLD_DELEGATE_TRIGGER,
+                CHANGES_ONLY_DELEGATE_TRIGGER,
+            )
+            // 再放宽到「宽范围只读扫描」：全项目排 bug、审计、摸清陌生模块同样是读的量远超
+            // 主对话该承担的量，旧判据只认「改动」，这类任务反而一次都不派子代理。
+            // 必须按 1→2→3 的顺序替换，否则第 1 代会停在中间那一代。
+            promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                CHANGES_ONLY_DELEGATE_TRIGGER,
                 NEW_DELEGATE_TRIGGER,
             )
 

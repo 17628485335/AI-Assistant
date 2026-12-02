@@ -1,5 +1,8 @@
 package com.example.core.agent.subagent
 
+/** 只读子代理唯一放开的命令工具：命令级只读判定由宿主提供（见 [SubAgentContext]）。 */
+internal const val RUN_COMMAND_TOOL = "run_command"
+
 /**
  * 子代理类型：一次派发能拿到哪些工具、能跑多少步、能不能改文件、要交回什么产出。
  *
@@ -25,7 +28,7 @@ enum class SubAgentType(
     val readOnly: Boolean,
 ) {
 
-    /** 只读探索：摸清现状，不做任何修改。 */
+    /** 只读探索：摸清现状，不做任何修改；`run_command` 只放行只读命令（守卫由宿主提供）。 */
     EXPLORER(
         id = "explorer",
         label = "探索",
@@ -35,6 +38,9 @@ enum class SubAgentType(
             "find_symbol", "file_outline", "find_references", "call_hierarchy",
             "read_diagnostics", "list_tests", "project_dependencies", "library_api",
             "git_info", "read_log", "read_image", "web_search", "fetch_url",
+            // 只读命令：不放开它，大范围扫描就只能退回主对话里自己 grep，
+            // 子代理反而省不下上下文。逐步判定见宿主的只读命令守卫。
+            RUN_COMMAND_TOOL,
         ),
         maxSteps = 12,
         softSteps = 8,

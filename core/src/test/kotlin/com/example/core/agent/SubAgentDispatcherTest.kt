@@ -152,6 +152,45 @@ class SubAgentDispatcherTest {
         assertEquals(listOf(snapshot), executed.changes)
     }
 
+    /**
+     * explorer 放开 shell 后，每条命令都要过宿主的只读守卫。
+     *
+     * 只按工具名放行是不够的：`find . -delete` 与 `grep -rn` 用的是同一个 `run_command`，
+     * 漏掉这一层，只读子代理就能删文件。
+     */
+    @Test
+    fun `explorer commands go through the read only guard`() {
+        val context = SubAgentContext(
+            client = ScriptedClient(emptyList()),
+            budget = BUDGET,
+            available = tools(),
+            readOnlyCommandGuard = { command ->
+                if (command.contains("-delete")) "只读子代理不能删除文件" else null
+            },
+        )
+        val tool = context.toolsFor(SubAgentType.EXPLORER).single { it.spec.name == RUN_COMMAND_TOOL }
+
+        val refused = tool.execute("""{"command":"find . -delete"}""")
+        assertFalse(refused.ok)
+        assertTrue(refused.content.contains("只读子代理不能删除文件"))
+
+        assertTrue(tool.execute("""{"command":"grep -rn bug src"}""").ok)
+    }
+
+    /** 同一个 `run_command` 实例也发给 executor：守卫只能作用在只读类型上。 */
+    @Test
+    fun `executor commands are not constrained by the read only guard`() {
+        val context = SubAgentContext(
+            client = ScriptedClient(emptyList()),
+            budget = BUDGET,
+            available = tools(),
+            readOnlyCommandGuard = { "一律拒绝" },
+        )
+        val tool = context.toolsFor(SubAgentType.EXECUTOR).single { it.spec.name == RUN_COMMAND_TOOL }
+
+        assertTrue(tool.execute("""{"command":"mvn clean package"}""").ok)
+    }
+
     @Test
     fun `repeated edits to one file keep the earliest before and the latest after`() {
         val client = ScriptedClient(

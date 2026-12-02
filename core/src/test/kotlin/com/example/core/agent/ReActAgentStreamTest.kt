@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -284,5 +285,36 @@ class ReActAgentStreamTest {
         assertEquals(1, prompted.size)
         assertEquals("2", prompted.single().callId)
         assertEquals(2, client.callCount)
+    }
+
+    /**
+     * 只读 agent 默认连 shell 一起关，开了 `readOnlyShell` 才放行。
+     *
+     * 这条开关只有一个消费者（只读子代理）：命令能不能执行由派发方在工具外包一层校验，
+     * 所以这里只钉住「开关没开就不放行」——否则 Chat 模式的写保护就只剩提示词。
+     */
+    @Test
+    fun `read only agent opens the shell only when read only shell is enabled`() = runBlocking {
+        fun registry(): ToolRegistry = ToolRegistry().apply {
+            register(ToolSpec("run_command", "Run")) { "exitCode=0" }
+        }
+        fun client() = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("1", "run_command", """{"command":"ls"}""")),
+                ),
+                emptyList<String>() to LlmResponse("看完了"),
+            ),
+        )
+
+        val closed = ReActAgent(client(), registry(), readOnlyTools = true).runStream("看目录").toList()
+        val refused = closed.filterIsInstance<AgentStreamEvent.ToolExecuted>().single()
+        assertFalse(refused.ok)
+        assertTrue(refused.content.contains("Chat 模式"))
+
+        val opened = ReActAgent(client(), registry(), readOnlyTools = true, readOnlyShell = true)
+            .runStream("看目录").toList()
+        assertTrue(opened.filterIsInstance<AgentStreamEvent.ToolExecuted>().single().ok)
     }
 }

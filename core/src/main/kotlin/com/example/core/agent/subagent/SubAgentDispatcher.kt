@@ -25,6 +25,13 @@ class SubAgentDispatcher(
     private val allowWrites: Boolean = true,
     /** 工具装饰器；宿主不关心就不传，子代理的行为与原来完全一致。 */
     private val decorateTools: (Tool) -> Tool = { it },
+    /**
+     * 命令级只读守卫：只读子代理的 `run_command` 逐条过它，返回拒绝原因或 null。
+     *
+     * 由宿主注入（IDE 侧是 `CommandGuards.readOnlyViolation`）：命令能不能执行取决于
+     * 具体平台的命令集，core 不硬编码一份白名单；不传时只读子代理的 `run_command` 会在执行时被拒。
+     */
+    private val readOnlyCommandGuard: ((String) -> String?)? = null,
 ) {
 
     private val strategies: Map<SubAgentType, SubAgentStrategy> = mapOf(
@@ -46,7 +53,9 @@ class SubAgentDispatcher(
             ?: return SubAgentResult.failed(request.type, "没有登记子代理策略：${request.type.id}")
         return try {
             strategy.run(
-                SubAgentContext(client, budget, availableTools(), rootPath, decorateTools),
+                SubAgentContext(
+                    client, budget, availableTools(), rootPath, decorateTools, readOnlyCommandGuard,
+                ),
                 request,
             )
         } catch (e: Exception) {

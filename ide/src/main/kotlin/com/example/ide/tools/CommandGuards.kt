@@ -13,6 +13,94 @@ internal object CommandGuards {
     /** 无条件禁止执行的命令（与平台相关的高危操作）。 */
     val BLOCKED_COMMANDS = setOf("sudo", "shutdown", "reboot", "mkfs", "diskutil")
 
+    /**
+     * 只读子代理（explorer）可以执行的命令。
+     *
+     * 为什么不干脆禁掉 shell：explorer 的工具表里连 `run_command` 都没有时，「扫整个项目」
+     * 这类任务只能退回主对话里自己 grep，读过的内容全部留在编排器的上下文里——
+     * 那正是子代理要省掉的开销。放开它、再逐条判定命令，才能既省上下文又不给它写能力。
+     */
+    private val READ_ONLY_COMMANDS = setOf(
+        "ls", "tree", "find", "grep", "rg", "wc", "head", "tail", "cat", "diff",
+        "sort", "stat", "file", "du", "df", "pwd", "echo", "basename", "dirname", "realpath",
+    )
+
+    /** `git` 后面允许的子命令：会动索引、工作区或仓库配置的一律不在其中。 */
+    private val READ_ONLY_GIT_SUBCOMMANDS = setOf(
+        "status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "grep",
+    )
+
+    /** `git` 里无副作用、可以跳过再找子命令的全局开关。 */
+    private val GIT_GLOBAL_FLAGS = setOf(
+        "--no-pager", "--paginate", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks",
+    )
+
+    /** `find` 里会删除文件、派生子进程或直接写文件的参数。 */
+    private val FIND_WRITE_ARGS = setOf(
+        "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
+    )
+
+    /** 会写文件的通用参数（`sort -o`、`tree -o` 之类）。 */
+    private val OUTPUT_ARGS = setOf("-o", "--output")
+
+    /** 版本探测类程序：配合 [VERSION_FLAGS] 时只问工具链在不在，不改工作区。
+     *
+     * 不收 python：`python -v` 不是打印版本而是进入 verbose 交互模式，会一直等输入直到超时。
+     */
+    private val VERSION_PROBES = setOf(
+        "mvn", "gradle", "java", "javac", "node", "npm", "go", "dotnet", "kotlinc",
+    )
+
+    private val VERSION_FLAGS = setOf("-v", "-V", "--version", "-version")
+
+    /**
+     * 只读命令判定：只读子代理里 `run_command` 的唯一闸门。
+     *
+     * 返回 null = 可以执行；返回文本 = 拒绝原因（原样作为工具失败回给子代理）。
+     * 判定看「程序 + 参数」两层：白名单内的程序才放行，`find` / `git` / `sort` / `tree`
+     * 再按会落盘的子命令与参数细化——只按程序名判定会给出一条 `find . -delete` 的后门。
+     */
+    fun readOnlyViolation(command: String): String? {
+        val tokens = tokenize(command)
+        val program = tokens.firstOrNull()?.substringAfterLast('/') ?: return null
+        val args = tokens.drop(1)
+        // 版本探测：`mvn -v` / `gradle --version` 只看工具链，不产生构建产物。
+        if (program in VERSION_PROBES && args.size == 1 && args.first() in VERSION_FLAGS) return null
+        if (program == "go" && args == listOf("version")) return null
+        if (program == "git") return gitViolation(args)
+        if (program !in READ_ONLY_COMMANDS) return readOnlyRefusal(tokens)
+        if (program == "find") {
+            args.firstOrNull { it in FIND_WRITE_ARGS }?.let { return readOnlyRefusal(tokens) }
+        }
+        if (program == "sort" || program == "tree") {
+            if (args.any { it in OUTPUT_ARGS || it.startsWith("--output=") }) return readOnlyRefusal(tokens)
+        }
+        return null
+    }
+
+    /** `git` 子命令白名单：`-C` / `-c` 这类会改变归属目录或配置的全局选项一并拒掉。 */
+    private fun gitViolation(args: List<String>): String? {
+        // `--no-pager` 之类无副作用的开关先跳过，子命令仍然要在白名单里。
+        val sub = args.dropWhile { it in GIT_GLOBAL_FLAGS }.firstOrNull()
+        if (sub == null || sub.startsWith("-") || sub !in READ_ONLY_GIT_SUBCOMMANDS) {
+            return readOnlyRefusal(listOf("git") + args)
+        }
+        // `git log --output=x` / `git diff --output x` 会落盘，与只读身份矛盾。
+        if (args.any { it == "--output" || it.startsWith("--output=") }) {
+            return readOnlyRefusal(listOf("git") + args)
+        }
+        return null
+    }
+
+    /** 只读子代理的命令拒绝文案：说清能跑什么、以及要构建时该找谁。 */
+    private fun readOnlyRefusal(tokens: List<String>): String = buildString {
+        append("explorer 是只读子代理，只能跑只读命令：")
+        append(READ_ONLY_COMMANDS.joinToString(" / "))
+        append("、`git` 的 status / log / diff / show 等，以及 `mvn -v` 这类版本探测。\n")
+        append("本次未执行：").append(tokens.joinToString(" "))
+        append("\n需要构建、测试或修改文件时，把要跑的命令与目的写进报告，由编排器派 executor 执行。")
+    }
+
     /** 命中 shell 专属语法时返回给模型的提示；没有命中返回 null。 */
     fun shellSyntaxError(command: String): String? {
         val operator = findShellOperator(command) ?: return null

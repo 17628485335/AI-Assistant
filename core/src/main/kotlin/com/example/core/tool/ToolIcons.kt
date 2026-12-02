@@ -247,13 +247,18 @@ object ToolIcons {
   <path d="M11.5 17.5h9"/>
 </svg>"""
 
-    /** 向用户提问：对话气泡 + 问号。 */
+    /**
+     * 向用户提问：圆圈里一个问号。
+     *
+     * 不用对话气泡：气泡外壳是大半径圆弧（`A`），插件自带的 SvgIcon 在圆弧转贝塞尔时
+     * 会在接缝处画出缺口，缩到 14dp 就是一个带豁口的方块；圆圈走 `Ellipse2D`，任何尺寸都干净。
+     */
     const val ASK_USER: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
     fill="none" stroke="currentColor" stroke-width="2"
     stroke-linecap="round" stroke-linejoin="round">
-  <path d="M21 12a8 8 0 0 1-8 8H8l-5 3V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/>
-  <path d="M10.2 9.3a1.9 1.9 0 1 1 2.6 1.8c-.6.3-.8.8-.8 1.4"/>
-  <path d="M12 15.4h.01"/>
+  <circle cx="12" cy="12" r="9.2"/>
+  <path d="M9.12 9.22C9.46 8.01 10.53 7.15 11.79 7.06C13.05 6.97 14.23 7.68 14.74 8.83C15.25 9.98 14.99 11.33 14.08 12.21C13.9 13.05 12.45 12.95 12.45 13.55"/>
+  <path d="M12.45 16.55h.01"/>
 </svg>"""
 
     /** 测试清单：放大镜 + 对钩。 */

@@ -16,6 +16,7 @@ import com.example.core.session.SessionPlan
 import com.example.core.tool.ToolRegistry
 import com.example.ide.session.ChatSessionStoreService
 import com.example.ide.settings.LlmSettings
+import com.example.ide.tools.CommandGuards
 import com.example.ide.tools.IdeToolContext
 import com.example.ide.tools.watchFileChanges
 import com.intellij.openapi.Disposable
@@ -77,6 +78,9 @@ class AgentPoolService(private val project: Project) : Disposable {
                 allowWrites = !readOnly,
                 // 子代理的写工具套一层前后快照：它改完就散场，主对话只能靠这份快照画 diff、做撤销。
                 decorateTools = { tool -> watchFileChanges(project, tool) },
+                // explorer 也拿 run_command（大范围扫描离不了 find / grep），
+                // 命令能不能执行由 IDE 的同一套规则判定，与主对话共用一份白名单。
+                readOnlyCommandGuard = CommandGuards::readOnlyViolation,
             )
             registry.autoRegister(IdeToolContext(project, settings.tavilyApiKey, subAgents))
             // 只读模式不暴露记忆写入：否则模型看得到工具、每次必在 runTool 拦下来，

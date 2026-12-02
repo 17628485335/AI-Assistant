@@ -179,6 +179,8 @@ import com.example.ide.tools.readFileText
 import com.example.ide.tools.writableFiles
 import com.example.ide.ui.SvgIcon
 import com.example.ide.ui.themeColor
+import com.example.ide.settings.FavoriteItem
+import com.example.ide.settings.FavoriteStore
 import com.example.ide.settings.GeneralSettings
 import com.example.ide.settings.LlmConfigurable
 import com.example.ide.settings.LlmSettings
@@ -598,7 +600,7 @@ private class UiSession(val id: String) {
     /**
      * 本轮已经处理完的文件：绝对路径 → 是否保留（false 表示已撤销）。
      *
-     * 汇总卡片要常驻整轮（与计划进度同一口径），处理过的文件不能再给「保留 / 撤销」，
+     * 汇总卡片要常驻整轮（与任务进度同一口径），处理过的文件不能再给「保留 / 撤销」，
      * 只留一行结论，所以除了待确认列表还要记住每处改动的处理结果。
      */
     val settledChanges = mutableStateMapOf<String, Boolean>()
@@ -710,8 +712,9 @@ private sealed interface UiItem {
         /**
          * 这句是对上一条 ask_user 的回答（点选项、卡片里自由回答、直接在底部输入框说都算）。
          *
-         * 只决定显示：气泡按「回答」的样式排在提问卡片下方（缩进 + 连接线 + 标签），
-         * 让读者看出它在回上面那个问题。轮次不因此改变——
+         * 只决定显示：答案已经写在提问卡片的折叠行里（见 [AskUserCard]），
+         * 所以这类消息不再画一面气泡，它带来的现场快照也改从卡片上展开（见 [UserContextButton]），
+         * 避免同一句话在一屏里出现两遍。轮次不因此改变——
          * 一轮 = 用户发一次请求到模型给出最终回复，回答是这一轮的开头，不是上一轮的尾巴
          * （判据见 `awaitingAnswer`，历史恢复见 restoreAskUserAnswers）。
          */
@@ -736,7 +739,7 @@ private sealed interface UiItem {
         var highlighted by mutableStateOf(false)
 
         /**
-         * 本轮归档的计划进度块是否展开；null 表示跟随默认（未完成展开、全部完成收起）。
+         * 本轮任务进度卡片的展开态（与轮次归档的计划块共用）；null 表示跟随默认：折叠。
          *
          * 与 [processExpanded] 同理挂在提问上：LazyColumn 会回收离屏条目，
          * 组件内状态会丢，历史恢复时新建 User 也天然回到默认态。
@@ -744,7 +747,7 @@ private sealed interface UiItem {
         var todosExpanded: Boolean? by mutableStateOf(null)
 
         /**
-         * 本轮变更卡片的展开态；null 表示跟随默认（还有待确认的文件就展开，处理完收起）。
+         * 本轮变更卡片的展开态；null 表示跟随默认：折叠。
          *
          * 与 [todosExpanded] 同理挂在提问上：切会话回来、消息流回收重建都不会把用户的折叠弄丢。
          */
@@ -801,6 +804,24 @@ private sealed interface UiItem {
          * 用户的下一条消息就是答案。非空表示已回复：选项高亮、其余置灰。
          */
         var answer by mutableStateOf<String?>(null)
+
+        /**
+         * 回答这张卡片的那条用户消息；null = 还没回答。
+         *
+         * 实时回答与历史恢复都会挂上（见 `settlePendingAskUser` / `restoreAskUserAnswers`）。
+         * 挂在这里是为了把那一轮的现场快照搬进卡片：答案不画气泡（见 [UiItem.User.answering]），
+         * 快照在消息流里就没有别处可展开，只能跟着卡片走。
+         */
+        var answerUser by mutableStateOf<UiItem.User?>(null)
+
+        /**
+         * 提问卡片是否展开；null = 跟随默认（还没回答时摊开，回答后收成一行摘要）。
+         *
+         * 与 [expanded] 分开：工具卡的展开是「看入参和输出」，提问卡的展开是「回看问题与选项」，
+         * 共用一个字段会让用户在别处的折叠选择串到这张卡上。
+         */
+        var askUserExpanded: Boolean? by mutableStateOf(null)
+
         val detail: String get() = ToolPresentation.detail(name, arguments)
 
         /** 写文件类工具的变更摘要（apply_patch 可能涉及多个文件）；执行完成后填充。 */
@@ -1199,9 +1220,6 @@ private class ChatModel(val project: Project) {
     /**
      * 把回答里的一段原文加进输入框。
      *
-     * 落点是光标处（有选区时替换选区），前后按需补空行：搬过来的多半是一整段话或代码，
-     * 和上下文黏在同一行就会被当成同一段。加完把焦点交回输入框，接着补问题即可。
-     *
      * 正文用 [QUOTED_ANSWER_OPEN] 包起来：这段话是模型上一轮说的，不是用户写的。
      * 标签随消息原样进入 `<user_input>`，是模型区分两者的唯一依据；光标落在闭合标签之后，
      * 用户接着打的就是自己的问题。
@@ -1216,6 +1234,31 @@ private class ChatModel(val project: Project) {
             newSession()
             input = TextFieldValue("")
         }
+        insertSnippetAtCursor(snippet, quoted = true)
+    }
+
+    /**
+     * 把收藏夹里的一段文本加进输入框。
+     *
+     * 与 [addAnswerText] 的唯一差别是不包 `<quoted_answer>`：收藏是用户自己挑下来的素材
+     * （一段要求、一份清单），下次多半要在此基础上改写，贴成「引用」反而要多删一次标签。
+     */
+    fun insertFavoriteText(text: String) {
+        val snippet = text.trim()
+        if (snippet.isEmpty()) return
+        insertSnippetAtCursor(snippet, quoted = false)
+    }
+
+    /**
+     * 把一段文本插到光标处（有选区时替换选区），前后按需补空行。
+     *
+     * 搬过来的多半是一整段话或代码，和上下文黏在同一行就会被当成同一段。
+     * 加完把焦点交回输入框，接着补问题即可。
+     *
+     * @param quoted true 时给正文包一层引用标签，且光标落在闭合标签之后（用户接着写的就是自己的话）；
+     *   false 时光标直接停在插入内容末尾——纯文本插进去就是用户要写的东西的一部分。
+     */
+    private fun insertSnippetAtCursor(snippet: String, quoted: Boolean) {
         val value = input
         val raw = value.text
         val start = value.selection.min.coerceIn(0, raw.length)
@@ -1228,11 +1271,18 @@ private class ChatModel(val project: Project) {
             before.endsWith("\n") -> "\n"
             else -> "\n\n"
         }
-        // 引用块后面固定留两行：光标停在那里，用户的提问天然与引用分开，不会混进标签里。
-        val tail = if (after.startsWith("\n")) "" else "\n\n"
-        val block = lead + quotedAnswerBlock(snippet) + tail
-        input = TextFieldValue(before + block + after, TextRange(before.length + block.length))
-        // 焦点交回输入框：光标停在引用块之后，不需要再点一下才能接着写。
+        val body = if (quoted) quotedAnswerBlock(snippet) else snippet
+        val tail = when {
+            // 引用块后面固定留两行：光标停在那里，用户的提问天然与引用分开，不会混进标签里。
+            quoted -> if (after.startsWith("\n")) "" else "\n\n"
+            // 纯文本只在后面还有内容时才分隔：空草稿里插一条，末尾不该凭空多出空行。
+            after.isEmpty() || after.startsWith("\n") -> ""
+            else -> "\n\n"
+        }
+        val block = lead + body + tail
+        val caret = if (quoted) before.length + block.length else before.length + lead.length + body.length
+        input = TextFieldValue(before + block + after, TextRange(caret))
+        // 焦点交回输入框：光标已经落在该继续写的位置，不需要再点一下。
         inputFocusTick++
     }
 
@@ -1464,7 +1514,7 @@ private class ChatModel(val project: Project) {
      * 轮次序号（1-based），与卡片上「本轮」的口径一致：最后一条提问排在前面时取的是它的序号。
      *
      * 一轮 = 用户发一次请求到模型给出最终回复。ask_user 的回答也是一次发送，
-     * 因而同样是一轮的开头，一起计数（见 [UiItem.User.answering]：那里只影响气泡样式）。
+     * 因而同样是一轮的开头，一起计数（见 [UiItem.User.answering]：那里只影响这条消息画不画气泡）。
      */
     private fun roundIndexOf(session: UiSession): Int =
         session.items.count { it is UiItem.User }
@@ -2324,11 +2374,13 @@ private class ChatModel(val project: Project) {
      * 与历史恢复同一套匹配（见 `restoreAskUserAnswers`）：ask_user 结束本轮，
      * 用户接下来发的那句就是答案。只在内存里生效，落盘后重启时靠下一句回填。
      */
-    private fun settlePendingAskUser(session: UiSession, answer: String) {
+    private fun settlePendingAskUser(session: UiSession, answer: String, answeredBy: UiItem.User) {
         val tool = session.items.lastOrNull {
             it is UiItem.Tool && it.name == "ask_user" && it.answer == null
         } as? UiItem.Tool ?: return
         tool.answer = askUserAnswerOf(tool, answer.trim())
+        // 这句回答带着这一轮的现场快照：卡片要能展开它（答案不画气泡，别处没有入口）。
+        tool.answerUser = answeredBy
     }
 
     /**
@@ -2449,7 +2501,7 @@ private class ChatModel(val project: Project) {
         // 这一句就是上一条 ask_user 的答案（点选项、卡片里自由回答，或直接在底部输入框里说）：
         // 不标记的话，卡片会一直停在「等你回答」，选项还能再点一次。
         // 放在执行时而不是点击时判断：排队期间前面那轮可能才刚产出 ask_user 卡片。
-        if (turn.answersAskUser) settlePendingAskUser(session, text)
+        if (turn.answersAskUser) settlePendingAskUser(session, text, view.user)
         // 新一轮开始：上一轮留在输入框上方的计划/变更卡片到此为止（上一轮成为「非最后一段」，
         // 它的变更会在本轮落盘时归档成消息流里的折叠块），清空待确认列表与本轮处理结果后重新累积。
         // 回答卡片的那一句同样是新的一轮，不例外。
@@ -3390,6 +3442,14 @@ private val chatContentPadding: Dp = 20.dp
 private val chatContentMaxWidth: Dp = 820.dp
 
 /**
+ * 折叠成一行的小卡片（总览、提问、工具、思考）共用的最小行高。
+ *
+ * 行里既有 12sp 文字，也有 14dp 图标和带 3dp 内边距的复制按钮（18dp）；
+ * 各自按内容撑高会差出 2dp，一列卡片排下来高低不齐，这里统一到一个基准。
+ */
+private val summaryRowHeight: Dp = 28.dp
+
+/**
  * 对话正文的字号与行高（sp）。
  *
  * 设置页的字号预览直接引用这两个值：预览与真实渲染共用一套基准，
@@ -3448,8 +3508,8 @@ private fun ChatScreen(
                 SubAgentSummaryCard(model)
                 // 工具调用改过文件时，汇总本轮改动（带保留/撤销）。
                 FileChangeSummaryCard(model)
-                // 本轮的计划进度：紧贴输入框常驻。
-                TodoSummaryCard(model)
+                // 本轮的任务进度：紧贴输入框常驻，做到哪一步不用往下翻。
+                TodoProgressCard(model)
             }
             Composer(panel, model)
         }
@@ -4025,11 +4085,11 @@ private fun MessageList(
         target.todosExpanded = true
         delay(QUESTION_HIGHLIGHT_MILLIS)
         target.highlighted = false
-        // 该轮的归档块（计划进度 / 变更清单）在回答之后：高亮结束再把还没露出来的那个滚进视野，
+        // 该轮的归档块（计划 / 变更清单）在回答之后：高亮结束再把还没露出来的那个滚进视野，
         // 已整块可见的不动，避免把刚定位到的提问又顶出屏幕。
         val archived = units.withIndex()
             .filter { (_, unit) ->
-                (unit is RenderUnit.RoundTodos && unit.owner === target) ||
+                (unit is RenderUnit.RoundPlan && unit.owner === target) ||
                     (unit is RenderUnit.RoundChanges && unit.owner === target)
             }
             .map { it.index }
@@ -4064,7 +4124,9 @@ private fun MessageList(
     }
     // 向上按钮的目标：本对话最新的一条提问。提问永远是独立的 Single 单元，
     // 直接复用「历史提问跳转」那套滚动 + 短暂高亮，反馈语言与浮层里点选一致。
-    val latestQuestion = display.filterIsInstance<UiItem.User>().lastOrNull()
+    // 答完 ask_user 的那句不算：它在消息流里没有单元（答案在卡片上），跳过去只会原地不动。
+    val latestQuestion = display.filterIsInstance<UiItem.User>()
+        .lastOrNull { !it.answering || it.images.isNotEmpty() }
     Box(modifier.fillMaxWidth()) {
         LazyColumn(
             state = listState,
@@ -4108,7 +4170,7 @@ private fun MessageList(
                                 unit.owner.roundChangesExpanded = expand
                                 if (expand) revealAfterExpand(index)
                             }
-                            is RenderUnit.RoundTodos -> RoundTodoBlock(unit) { expand ->
+                            is RenderUnit.RoundPlan -> RoundPlanBlock(unit) { expand ->
                                 unit.owner.todosExpanded = expand
                                 if (expand) revealAfterExpand(index)
                             }
@@ -4233,10 +4295,10 @@ private sealed interface RenderUnit {
     }
 
     /**
-     * 一轮结束时归档的计划进度：输入框上方的实时卡片只服务当前轮，
-     * 轮次结束后计划改由消息流里的这一块常驻，回看历史提问时仍然能看到当时做到哪一步。
+     * 一轮结束时归档的计划：输入框上方的任务进度卡片只服务当前轮，
+     * 轮次结束后这一块接替它，回看历史提问时仍然能看到当时定下的那几步。
      */
-    class RoundTodos(
+    class RoundPlan(
         val owner: UiItem.User,
         val plan: List<TodoWriteTool.Item>,
         private val anchor: UiItem,
@@ -4276,6 +4338,9 @@ private fun buildRenderUnits(
     val result = ArrayList<RenderUnit>(items.size)
     val buffer = ArrayList<UiItem>()
     var owner: UiItem.User? = null
+    // 本轮提问与本轮最后一条内容在 items 里的下标：归档时要按「这一轮」而不是「整个会话」取计划。
+    var ownerIndex = -1
+    var lastIndexInItems = -1
 
     /**
      * 产出一段内容。
@@ -4316,18 +4381,16 @@ private fun buildRenderUnits(
             }
         }
         visible.forEach { result += RenderUnit.Single(it) }
-        // 计划还挂在没回答的确认卡片上时不归档：用户确认之前不摆进度，
-        // 否则「任务进度」会和提问卡片同时出现，看起来像已经开工。
-        // 回答之后（点选项或直接发下一条）answer 变非空，重组时会照常归档。
-        val pendingApproval = buffer.any { it is UiItem.Tool && it.name == "ask_user" && it.answer == null }
-        // 计划进度只归档「已经过去的轮次」：当前轮由输入框上方的实时卡片负责，
-        // 两处同时出现会让同一份计划在一屏里重复两次。
-        if (roundOver && user != null && !pendingApproval) {
-            buffer.filterIsInstance<UiItem.Tool>()
-                .lastOrNull { it.name == "todo_write" && it.ok != false }
-                ?.let { todoItemsOf(it) }
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { result += RenderUnit.RoundTodos(user, it, buffer.last()) }
+        // 计划要等用户确认后才算数：本轮停在确认卡片上时，那份计划只是「待确认稿」，
+        // 不归档在这一轮——确认消息属于下一轮，计划随之转到那一轮里推进（见 [roundPlan]）。
+        // 若归档在写计划这一轮，进度会永远钉在确认前的提问下面，看起来像跟着上一条回答走。
+        val asksForApproval = buffer.any { it is UiItem.Tool && it.name == "ask_user" }
+        // 计划只归档「已经过去的轮次」：当前轮的任务进度由输入框上方的卡片负责，
+        // 两处同时出现会让同一份清单在一屏里重复两次。
+        if (roundOver && user != null && !asksForApproval) {
+            // 与输入框上方的卡片同一数据源：本轮没写计划时也认继承来的那一份。
+            val plan = roundPlan(items, ownerIndex, lastIndexInItems)
+            if (plan.isNotEmpty()) result += RenderUnit.RoundPlan(user, plan, buffer.last())
         }
         // 已结束的轮次把变更归档成折叠块：只统计主对话自己工具卡记录的变更，
         // 保留/撤销不影响归档结果；最后一段（当前轮）不归档，交给输入框上方的卡片。
@@ -4344,14 +4407,18 @@ private fun buildRenderUnits(
         buffer.clear()
     }
 
-    items.forEach { item ->
+    items.forEachIndexed { index, item ->
         if (item is UiItem.User) {
             // 每条提问都是一轮的开头（ask_user 的回答也是）：先把上一段归档，再换归属。
             flush(roundOver = true, live = false)
-            result += RenderUnit.Single(item)
+            // 答完 ask_user 的那条消息不画气泡（答案、快照都在卡片上）：没带图片时
+            // 整条不占位置——留一个空单元只会在两轮之间多出一道缝。
+            if (!item.answering || item.images.isNotEmpty()) result += RenderUnit.Single(item)
             owner = item
+            ownerIndex = index
         } else {
             buffer += item
+            lastIndexInItems = index
         }
     }
     flush(roundOver = false, live = true)
@@ -4410,7 +4477,10 @@ private fun ItemContent(
         // 用一个 Column 包住「轮次标题 + 分隔线 + 阶段小标题 + 内容」，保证纵向堆叠可控。
         // 左侧补 8dp：折叠组摘要行是「边框 + 8dp 内边距」的卡片，正文如果从 0 开始，
         // 文字就会比同一轮里折叠行的文字左出一截，看起来像「正文没有缩进」。
-        Column(Modifier.fillMaxWidth().padding(start = 8.dp)) {
+        // 提问卡片例外：它和总览、计划、变更这些汇总卡片一样顶到消息列两端，
+        // 不跟着摘要行缩 8dp，否则同一列卡片会有一张窄出一截。
+        val flushToEdges = item is UiItem.Tool && item.name == "ask_user"
+        Column(Modifier.fillMaxWidth().padding(start = if (flushToEdges) 0.dp else 8.dp)) {
             if (showRoundHeader) {
                 BasicText(
                     text = "第 $round 轮",
@@ -4460,6 +4530,7 @@ private fun ProcessGroupBlock(
         Row(
             Modifier
                 .fillMaxWidth()
+                .heightIn(min = summaryRowHeight)
                 .clip(RoundedCornerShape(6.dp))
                 .background(if (hovered) rowHoverColor else Color.Transparent)
                 .border(1.dp, borderColor, RoundedCornerShape(6.dp))
@@ -4721,21 +4792,21 @@ private fun StageDivider() {
     )
 }
 
-/**
- * 回答气泡的缩进：比正文多缩一档，读起来是上面那张提问卡片的子项。
- */
-private val ANSWER_INDENT: Dp = 12.dp
-
-/**
- * 连接线向上多画的距离。
- *
- * 消息列表的条目间距是 8dp（见 LazyColumn 的 `Arrangement.spacedBy`），
- * 不从条目里补上这一段，线就浮在卡片下方，看着像另一件东西。
- */
-private val ANSWER_CONNECTOR_BLEED: Dp = 8.dp
-
 @Composable
 private fun UserBubble(item: UiItem.User, project: Project) {
+    // ask_user 的回答不再单独占一个气泡：答案已经写在提问卡片的折叠行里（见 [AskUserCard]），
+    // 再摊一遍等于同一句话在一屏里出现两次。这条消息本身仍然留下来——
+    // 它带着本轮实际注入的现场快照（快照改从提问卡片上展开），回答时附带的图片也只在这里。
+    if (item.answering) {
+        // 只有一个平面：答案在提问卡片的折叠行里，快照与它的展开入口也在卡片上，
+        // 这条消息只剩「当时附带的图片」需要显示——卡片里没有它们的位置。
+        // 图片都没有时整条返回，buildRenderUnits 也不再给它排位置。
+        if (item.images.isEmpty()) return
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            item.images.forEach { url -> AttachedImageThumb(url, 96.dp) }
+        }
+        return
+    }
     // 从历史提问列表跳转过来时，气泡短暂加深做定位反馈；
     // 颜色用动画过渡，滚动到位后淡出，不会突兀地闪一下。
     val bubbleColor = animateColorAsState(
@@ -4746,35 +4817,13 @@ private fun UserBubble(item: UiItem.User, project: Project) {
         },
         animationSpec = tween(durationMillis = 220),
     )
-    // 「本轮上下文」与提问气泡牵连：鼠标落在这一整条消息上，两个复制按钮一起出现。
-    // 悬停区域是整条消息而不是单个气泡，指在气泡左侧空白也算指在这条消息上。
+    // 消息下方那一行按钮（复制这条、展开本轮上下文）跟着整条消息的悬停走：
+    // 指针落在气泡上或下方的操作区里都算停在这条消息上，两个按钮一起出现，移开就隐去。
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    // 回答从属于上方的提问卡片：整块向右缩进、改成左对齐，并在最左侧画一条连接线，
-    // 与底部输入框发出的（贴右、无可挂靠）提问拉开层级。
-    val answering = item.answering
-    val connectorColor = borderColor.copy(alpha = 0.7f)
     Column(
-        Modifier
-            .fillMaxWidth()
-            .then(
-                if (answering) {
-                    Modifier.drawBehind {
-                        // 向上补掉一个条目间距：卡片下沿与这条线之间不该断开。
-                        val bleed = ANSWER_CONNECTOR_BLEED.toPx()
-                        drawRect(
-                            color = connectorColor,
-                            topLeft = Offset(0f, -bleed),
-                            size = GeometrySize(1.dp.toPx(), size.height + bleed),
-                        )
-                    }
-                } else {
-                    Modifier
-                },
-            )
-            .padding(start = if (answering) ANSWER_INDENT else 0.dp)
-            .hoverable(interaction),
-        horizontalAlignment = if (answering) Alignment.Start else Alignment.End,
+        Modifier.fillMaxWidth().hoverable(interaction),
+        horizontalAlignment = Alignment.End,
     ) {
         if (item.images.isNotEmpty()) {
             // 图片排在气泡上方：气泡宽度上限留给文字，图片统一缩到 96dp 等比显示。
@@ -4783,81 +4832,28 @@ private fun UserBubble(item: UiItem.User, project: Project) {
             }
             Spacer(Modifier.height(3.dp))
         }
+        // 气泡贴右；复制按钮已经挪到下面那一行，气泡行里只放气泡。
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            UserBubbleBody(item, project, bubbleColor.value)
+        }
+        Spacer(Modifier.height(2.dp))
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = if (answering) Arrangement.Start else Arrangement.End,
+            horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // 复制用户看得见的那份：引用块标签只给模型，粘到别处不该带着 XML。
-            // 按钮永远在气泡外侧：普通提问贴右（按钮在左），回答贴左（按钮在右）。
-            if (!answering) {
-                CopyIconButton(splitQuotedAnswers(item.text).first, size = 12.dp, visible = hovered)
-                Spacer(Modifier.width(4.dp))
-            } else {
-                // 靠顶对齐跟着首行走：长回答折成多行时，标签不会浮在气泡侧边的正中间。
-                AnswerTag(Modifier.align(Alignment.Top).padding(top = 5.dp, end = 5.dp))
-            }
-            UserBubbleBody(item, project, bubbleColor.value)
-            if (answering) {
-                Spacer(Modifier.width(4.dp))
-                CopyIconButton(splitQuotedAnswers(item.text).first, size = 12.dp, visible = hovered)
+            CopyIconButton(splitQuotedAnswers(item.text).first, size = 12.dp, visible = hovered)
+            if (!item.context.isNullOrBlank()) {
+                Spacer(Modifier.width(6.dp))
+                UserContextButton(item, hovered)
             }
         }
-        // 本轮实际注入的现场快照：界面展示原文，模型看到的是原文 + 该快照，
-        // 提供折叠入口便于排查"模型为什么知道这些信息"。
-        val context = item.context
-        if (!context.isNullOrBlank()) {
-            Spacer(Modifier.height(3.dp))
-            // 上下文与气泡共用同一份悬停：气泡亮时它跟着亮，不各自管理一份状态。
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                // 文字和箭头包在同一个可点区域里：箭头本身不是独立按钮，整块点击才符合其它折叠块。
-                Row(
-                    Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable { item.contextExpanded = !item.contextExpanded }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    BasicText(
-                        text = "本轮上下文",
-                        style = TextStyle(fontSize = 10.sp, color = textMuted),
-                    )
-                    Spacer(Modifier.width(3.dp))
-                    FoldChevron(item.contextExpanded, size = 10.dp)
-                }
-                // 上下文快照是排查问题的关键信息，单独提供一键复制。
-                CopyIconButton(context, size = 11.dp, visible = hovered)
-            }
-            if (item.contextExpanded) {
-                Spacer(Modifier.height(3.dp))
-                Box(
-                    Modifier
-                        .widthIn(max = 520.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(composerShell)
-                        .border(1.dp, borderColor, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                ) {
-                    BasicText(
-                        text = context,
-                        style = TextStyle(
-                            fontSize = 10.sp,
-                            lineHeight = 15.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = textMuted,
-                        ),
-                    )
-                }
-            }
-        }
+        UserContextPanel(item)
     }
 }
 
-/**
- * 提问气泡本体：回答与普通提问共用同一块（宽度、圆角、底色、正文）。
- *
- * 两者的区别只在位置：回答缩进贴左、外侧左侧是「回答」小签；普通提问贴右、外侧左侧是复制按钮。
- */
+/** 提问气泡本体：从底部输入框发出的提问走这里（贴右，操作按钮挂在消息下方）。 */
 @Composable
 private fun UserBubbleBody(item: UiItem.User, project: Project, background: Color) {
     Box(
@@ -4884,23 +4880,70 @@ private fun UserBubbleBody(item: UiItem.User, project: Project, background: Colo
 }
 
 /**
- * 提问气泡左侧的「回答」小签。
+ * 消息操作区里的「本轮上下文」按钮：本轮实际注入的现场快照的展开入口。
  *
- * ask_user 的回答与底部输入框发出的提问在消息流里长得一模一样，但读的人需要一眼看出
- * 它是在回上面那张卡片。缩进与连接线（见 [UserBubble]）已经把它挂在卡片下了，
- * 小签只是把这份从属关系再写成字；描边浅底、挂在气泡外侧，不改正文与底色：
- * 回答本身就是用户的原话，不该被装饰打扰。
+ * 界面展示原文，模型看到的是原文 + 该快照；给一个入口，是为了排查「模型为什么知道这些信息」。
+ * 做成图标按钮而不是一行文字：它和复制按钮并排，文字会把这一行撑得比正文还显眼，
+ * 同一排两个图标也与工具卡、提问卡片上的操作区一致。
+ * 快照没记下来（旧的历史记录）时按钮不出现——按下也没东西可展。
+ *
+ * [visible] 与复制按钮同源：鼠标停在整条消息上才出现，离开就隐去；
+ * 隐去时只改透明度、不抽走占位，悬停前后消息不会上下跳。
+ * 展开后图标转成正文色，和复制按钮的「已复制 ✓」同一套反馈语言。
  */
 @Composable
-private fun AnswerTag(modifier: Modifier = Modifier) {
+private fun UserContextButton(user: UiItem.User, visible: Boolean) {
+    if (user.context.isNullOrBlank()) return
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
     Box(
-        modifier
+        Modifier
+            // 与复制按钮同一套几何：4dp 圆角 + 3dp 内边距，两个图标大小、间距逐项对齐。
+            .alpha(if (visible) 1f else 0f)
             .clip(RoundedCornerShape(4.dp))
-            .background(composerShell)
-            .border(1.dp, borderColor, RoundedCornerShape(4.dp))
-            .padding(horizontal = 4.dp, vertical = 1.dp),
+            .background(if (hovered) chipBackground else Color.Transparent)
+            // 隐藏时也不接指针：不能让人点到看不见的按钮。
+            .then(if (visible) Modifier.hoverable(interaction) else Modifier)
+            .then(
+                if (visible) {
+                    Modifier.clickable { user.contextExpanded = !user.contextExpanded }
+                } else {
+                    Modifier
+                },
+            )
+            .padding(3.dp),
     ) {
-        BasicText("回答", style = TextStyle(fontSize = 10.sp, color = textMuted))
+        SvgGlyph(
+            svg = ActionIcons.CONTEXT,
+            size = 12.dp,
+            tint = if (user.contextExpanded) textPrimary else textMuted,
+        )
+    }
+}
+
+/** 展开后的上下文快照：等宽小字，展示的就是注入给模型的原文。 */
+@Composable
+private fun UserContextPanel(item: UiItem.User) {
+    val context = item.context
+    if (context.isNullOrBlank() || !item.contextExpanded) return
+    Spacer(Modifier.height(3.dp))
+    Box(
+        Modifier
+            .widthIn(max = 520.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(composerShell)
+            .border(1.dp, borderColor, RoundedCornerShape(6.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        BasicText(
+            text = context,
+            style = TextStyle(
+                fontSize = 10.sp,
+                lineHeight = 15.sp,
+                fontFamily = FontFamily.Monospace,
+                color = textMuted,
+            ),
+        )
     }
 }
 
@@ -4930,14 +4973,14 @@ private fun AttachedImageThumb(dataUrl: String, edge: Dp) {
 }
 
 // ---------------------------------------------------------------------------
-// 计划进度（输入框上方的实时卡片 + 轮次归档块）
+// 任务进度（输入框上方的卡片）与计划（轮次归档块）
 // ---------------------------------------------------------------------------
 
 /** 计划里「已经有结论」的状态：完成或取消，都不再是待办。 */
 private fun TodoWriteTool.State.settled(): Boolean =
     this == TodoWriteTool.State.DONE || this == TodoWriteTool.State.CANCELLED
 
-/** 界面上的状态符：与工具结果里的 `[x]` 文案不同，这里要一眼能分辨。 */
+/** 任务进度里的状态符：与工具结果里的 `[x]` 文案不同，这里要一眼能分辨。 */
 private fun TodoWriteTool.State.glyph(): String = when (this) {
     TodoWriteTool.State.DONE -> "✓"
     TodoWriteTool.State.ACTIVE -> "▸"
@@ -4965,7 +5008,7 @@ private fun todoItemsOf(item: UiItem.Tool): List<TodoWriteTool.Item> {
  * 当前轮对话的起点：最后一条用户提问。
  *
  * 一轮 = 用户发一次请求到模型给出最终回复，ask_user 的回答也是一次发送，
- * 因而同样是新一轮的起点（见 [UiItem.User.answering]：那里只决定气泡样式）。
+ * 因而同样是新一轮的起点（见 [UiItem.User.answering]：那里只决定这条消息画不画气泡）。
  * 找不到提问时返回 -1（调用方自己决定当成「什么都没有」处理）。
  */
 private fun currentRoundStart(items: List<UiItem>): Int =
@@ -4982,7 +5025,7 @@ private fun roundOwner(items: List<UiItem>): UiItem.User? =
 /**
  * 本轮是否还挂着一个没回答的提问。
  *
- * 计划要等用户确认后才算数：模型写完计划立刻弹确认时，把「任务进度」摆出来
+ * 计划要等用户确认后才算数：模型写完计划立刻弹确认时，把计划清单摆出来
  * 会让人以为已经开工。回答之后（点选项或直接发下一条，见 `settlePendingAskUser`）
  * 这里立刻变 false，卡片照常出现——所以这个判断只影响「何时出现」，不影响内容。
  */
@@ -5000,22 +5043,69 @@ private fun awaitingApproval(session: UiSession): Boolean {
 }
 
 /**
- * 当前轮（最后一条提问之后）最后一份计划。
+ * 一次成功写入的计划条目；「不是计划」「失败」「空计划」一律返回 null。
  *
- * 只看本轮：上一轮的计划已经归档进消息流，输入框上方不该继续挂着它。
- * `ok == false` 表示这次 todo_write 失败了，参数不是模型真正想写的计划，跳过。
+ * 模型收尾时会用空 items 清空计划，那不是一份新计划——跳过它，
+ * 卡面上的清单才不会在轮次结束时整张消失。
+ */
+private fun writtenPlanOf(item: UiItem?): List<TodoWriteTool.Item>? {
+    if (item !is UiItem.Tool || item.name != "todo_write" || item.ok == false) return null
+    return todoItemsOf(item).takeIf { it.isNotEmpty() }
+}
+
+/**
+ * 某一轮（[start]..[end]）里生效的计划。
+ *
+ * 计划是「这一轮要做哪几步」的清单。取本轮最后一次成功写入的那一份：
+ * 模型每次都会重发整份清单，最后一次就是当时的状态快照，进度卡片读到的勾选
+ * 因此与模型手里的计划一致（见 [writtenPlanOf]）。
+ * 本轮还没写时沿用上一轮「写完计划、等用户确认」的那一份：ask_user 结束一轮，
+ * 用户的下一条消息（点选项或直接发）就是确认、属于新的一轮，计划跟着确认转到那一轮，
+ * 不能因为模型这一轮先读文件就让卡片空着。
+ */
+private fun roundPlan(items: List<UiItem>, start: Int, end: Int = items.lastIndex): List<TodoWriteTool.Item> {
+    if (start < 0) return emptyList()
+    for (index in end downTo start) {
+        val plan = writtenPlanOf(items.getOrNull(index))
+        if (plan != null) return plan
+    }
+    return inheritedPlan(items, start)
+}
+
+/**
+ * 上一轮「写完计划、等用户确认」的那份计划。
+ *
+ * 只认确实弹过确认卡片、且已经被回答的情况：没有确认的草稿不会自动变成现行计划。
+ * 只取上一轮最后一次成功写入的那一份，与 [roundPlan] 同一数据源。
+ */
+private fun inheritedPlan(items: List<UiItem>, start: Int): List<TodoWriteTool.Item> {
+    if (start <= 0) return emptyList()
+    val previousStart = items.subList(0, start).indexOfLast { it is UiItem.User }
+    if (previousStart < 0) return emptyList()
+    var confirmed = false
+    var plan: List<TodoWriteTool.Item>? = null
+    for (index in previousStart + 1 until start) {
+        val item = items.getOrNull(index) ?: continue
+        if (item is UiItem.Tool && item.name == "ask_user" && item.answer != null) {
+            confirmed = true
+        } else {
+            val written = writtenPlanOf(item)
+            if (written != null) plan = written
+        }
+    }
+    return if (confirmed) plan.orEmpty() else emptyList()
+}
+
+/**
+ * 当前轮（最后一条提问之后）的计划。
+ *
+ * 只看本轮与「刚被确认的上一轮」：更早的计划已经归档进消息流，输入框上方不该继续挂着它。
  */
 private fun currentRoundPlan(session: UiSession): List<TodoWriteTool.Item> {
     val items = session.items
     val start = currentRoundStart(items)
     if (start < 0) return emptyList()
-    for (index in items.lastIndex downTo start) {
-        val item = items[index]
-        if (item is UiItem.Tool && item.name == "todo_write" && item.ok != false) {
-            return todoItemsOf(item)
-        }
-    }
-    return emptyList()
+    return roundPlan(items, start)
 }
 
 /**
@@ -5102,33 +5192,31 @@ private enum class SubAgentState { RUNNING, DONE, FAILED, INTERRUPTED }
 /** 子代理卡片里的一个胶囊：显示名与它现在的状态。 */
 private class SubAgentUi(val label: String, val state: SubAgentState)
 
-/** 一句话概括「现在做到哪」：优先进行中，其次下一步。 */
-private fun currentStepLabel(plan: List<TodoWriteTool.Item>): String {
-    plan.firstOrNull { it.state == TodoWriteTool.State.ACTIVE }?.let { return it.text }
-    plan.firstOrNull { it.state == TodoWriteTool.State.PENDING }?.let { return "下一步：" + it.text }
-    return "全部完成"
-}
-
 /**
- * 输入框上方的计划进度卡片（只服务当前轮）。
+ * 输入框上方的任务进度卡片（只服务当前轮）。
  *
- * 为什么放这里：agent 干活时用户的目光就在输入框附近，进度要跟着 todo_write 实时推进，
- * 而不是埋在过程折叠组里。本轮第一次出现时展开；全部完成（或取消）后自动收起一次；
- * 下一轮发起时整张卡片消失，那一轮的计划改由消息流里的 [RoundTodoBlock] 常驻。
+ * 报的是「这一轮推到哪了」：完成总数 + 当前这一项 + 每项状态符，展开看逐条进度。
+ * 与消息流里的 [RoundPlanBlock] 是两件事：那里归档的是这一轮定下的那几步（有序列表），
+ * 这里跟的是执行到哪一步。
+ * 计划要等用户确认后才算数：确认那条消息开启新的一轮，
+ * 计划跟着它转过来（见 [roundPlan]），这一轮结束后才归档成消息流里的 [RoundPlanBlock]；
+ * 写计划那一轮不归档，进度不会停在确认前。
  */
 @Composable
-private fun TodoSummaryCard(model: ChatModel) {
+private fun TodoProgressCard(model: ChatModel) {
     val session = model.activeSession
     val plan = currentRoundPlan(session)
     if (plan.isEmpty()) return
     // 计划还没被确认：先不摆进度，等用户在提问卡片上回答（见 [awaitingApproval]）。
     if (awaitingApproval(session)) return
     val done = plan.count { it.state.settled() }
-    val allDone = done == plan.size
+    // 折叠行尾部的「现在做到哪」：第一个还没落定的条目（先看进行中的那个）。
+    // 不展开就看得出还在干哪一件，全部完成时这一格变成「全部完成」。
+    val current = plan.firstOrNull { !it.state.settled() }?.text
     // 展开态挂在提问上，与归档块共用同一字段：切会话或消息流重建后仍是用户刚才的选择；
-    // 没动过就按默认：本轮还有未完成项时展开，全部完成后收起（默认值是算出来的，不需要 effect）。
+    // 没动过就按默认收起——进度卡片先占一行，要看逐条再点开。
     val owner = roundOwner(session.items)
-    val expanded = owner?.todosExpanded ?: !allDone
+    val expanded = owner?.todosExpanded ?: false
     val shape = RoundedCornerShape(10.dp)
     Column(
         Modifier
@@ -5156,24 +5244,27 @@ private fun TodoSummaryCard(model: ChatModel) {
                     .padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // 与消息流里的归档块、工具卡用同一枚清单图标：一眼看出这是一份任务清单。
+                ToolIcon("todo_write")
+                Spacer(Modifier.width(6.dp))
                 BasicText(
-                    text = "任务进度 · $done/${plan.size}",
+                    text = "任务进度",
                     style = TextStyle(fontSize = 12.sp, color = textPrimary),
+                )
+                Spacer(Modifier.width(4.dp))
+                // 完成数单列一格：数字对齐，扫一眼就知道推了多久。
+                BasicText(
+                    text = "$done/${plan.size}",
+                    style = TextStyle(fontSize = 12.sp, color = textMuted),
+                )
+                Spacer(Modifier.width(4.dp))
+                BasicText(
+                    text = "· ${current ?: "全部完成"}",
+                    style = TextStyle(fontSize = 12.sp, color = textMuted),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                // 收起时补一句「现在做到哪」：只剩一行也看得出进度。
-                if (!expanded) {
-                    Spacer(Modifier.width(6.dp))
-                    BasicText(
-                        text = currentStepLabel(plan),
-                        style = TextStyle(fontSize = 11.sp, color = textMuted),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 200.dp),
-                    )
-                }
                 Spacer(Modifier.width(4.dp))
                 FoldChevron(expanded)
             }
@@ -5187,25 +5278,26 @@ private fun TodoSummaryCard(model: ChatModel) {
                     .verticalScroll(rememberScrollState())
                     .padding(start = 4.dp, end = 4.dp, bottom = 4.dp),
             ) {
-                plan.forEach { TodoRow(it) }
+                plan.forEach { TodoProgressRow(it) }
             }
         }
     }
 }
 
 /**
- * 归档进消息流的计划进度块：只出现在已结束的轮次上。
+ * 归档进消息流的计划：只出现在已结束的轮次上。
  *
- * 展开规则与输入框上方的实时卡片一致：没做完的展开、全部完成的收起，
- * 之后用户手动切换的结果会记在提问上，离屏回收或切回历史都不丢。
+ * 它与输入框上方的任务进度卡片不是一件事：那里跟的是「这一轮推到哪了」，
+ * 这里留下的是当时定下的那几步，按顺序列出来（1./2./3.），不再标状态——
+ * 进度是会变的那一份，计划是当时定下的那一份，回看时看的是后者。
+ * 默认收起（历史轮次是回看用的），用户手动切换的结果会记在提问上，
+ * 离屏回收或切回历史都不丢。
  *
  * 与变更清单同理：折叠行的点击交给调用方，展开后要把新增的计划行带进视野。
  */
 @Composable
-private fun RoundTodoBlock(unit: RenderUnit.RoundTodos, onToggle: (Boolean) -> Unit) {
-    val done = unit.plan.count { it.state.settled() }
-    val allDone = done == unit.plan.size
-    val expanded = unit.owner.todosExpanded ?: !allDone
+private fun RoundPlanBlock(unit: RenderUnit.RoundPlan, onToggle: (Boolean) -> Unit) {
+    val expanded = unit.owner.todosExpanded ?: false
     val shape = RoundedCornerShape(6.dp)
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -5222,7 +5314,7 @@ private fun RoundTodoBlock(unit: RenderUnit.RoundTodos, onToggle: (Boolean) -> U
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BasicText(
-                text = "任务进度 · $done/${unit.plan.size}",
+                text = "计划 · ${unit.plan.size} 步",
                 style = TextStyle(fontSize = 12.sp, color = textMuted),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -5234,15 +5326,41 @@ private fun RoundTodoBlock(unit: RenderUnit.RoundTodos, onToggle: (Boolean) -> U
         if (expanded) {
             Spacer(Modifier.height(4.dp))
             Column(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
-                unit.plan.forEach { TodoRow(it) }
+                unit.plan.forEachIndexed { index, step -> TodoRow(index, step) }
             }
         }
     }
 }
 
-/** 计划里的一行：状态符 + 文本；进行中的那一行带一层强调色底，一眼能找到「现在做到哪」。 */
+/** 计划块里的一行：序号 + 文本。计划只回答「要做哪几步」，不逐项标状态。 */
 @Composable
-private fun TodoRow(step: TodoWriteTool.Item) {
+private fun TodoRow(index: Int, step: TodoWriteTool.Item) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            // 行距与变更卡片一致：靠 4dp 上下内边距拉开，不再额外叠 Spacer。
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        // 条目文本经常折行：序号对齐首行，不跟着整行居中。
+        verticalAlignment = Alignment.Top,
+    ) {
+        BasicText(
+            text = "${index + 1}.",
+            style = TextStyle(fontSize = 12.sp, color = textMuted),
+            // 两位数序号（最多 20 项）要比一位数宽，最小宽度保证折行时仍对齐。
+            modifier = Modifier.widthIn(min = 18.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        BasicText(
+            text = step.text,
+            style = TextStyle(fontSize = 12.sp, color = textPrimary, lineHeight = 17.sp),
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+/** 进度里的一行：状态符 + 文本；进行中的那一行带一层强调色底，一眼能找到「现在做到哪」。 */
+@Composable
+private fun TodoProgressRow(step: TodoWriteTool.Item) {
     val active = step.state == TodoWriteTool.State.ACTIVE
     val settled = step.state.settled()
     val shape = RoundedCornerShape(6.dp)
@@ -5451,30 +5569,25 @@ private fun WrapRow(
  *
  * 当前轮的工具调用产生过写文件操作（write_file / apply_edit / apply_patch）时，
  * 就把本轮涉及的文件汇总到这里：可以整体保留、整体撤销，也可以逐个文件确认或还原。
- * 卡片常驻整轮（与计划进度同一口径）：保留/撤销只改变行内结论，卡片不会跟着消失；
+ * 卡片常驻整轮（与任务进度同一口径）：保留/撤销只改变行内结论，卡片不会跟着消失；
  * 直到下一轮发起才把这一轮归档成消息流里的折叠块。没有改过文件时整张卡片不渲染，不占位。
  */
 @Composable
 private fun FileChangeSummaryCard(model: ChatModel) {
     val session = model.activeSession
     // 数据源是「本轮工具记录过的变更」而不是待确认列表：保留/撤销会清空后者，
-    // 卡片却要常驻整轮（与计划进度同一口径），不能跟着一起消失。
+    // 卡片却要常驻整轮（与任务进度同一口径），不能跟着一起消失。
     val changes = currentRoundChanges(session)
     if (changes.isEmpty()) return
     val waiting = session.pendingChanges.mapTo(HashSet()) { it.absolutePath }
-    // 折叠行为与计划卡片同构：默认按「还有没有待确认」推导，用户点过之后记在提问上。
+    // 折叠行为与任务进度卡片同构：生成后默认收起，用户点过之后记在提问上。
+    // 收起不影响处理——「保留 / 撤销」在头条上，不必先展开文件清单。
     val owner = roundOwner(session.items)
-    val expanded = owner?.changesExpanded ?: waiting.isNotEmpty()
-    // 全部处理完收起一次；之后再点开是用户自己的选择，切走再回来不会被重新盖掉。
-    var wasWaiting by remember(owner) { mutableStateOf(waiting.isNotEmpty()) }
-    LaunchedEffect(owner, waiting.isEmpty()) {
-        if (wasWaiting && waiting.isEmpty()) owner?.changesExpanded = null
-        wasWaiting = waiting.isNotEmpty()
-    }
+    val expanded = owner?.changesExpanded ?: false
     val shape = RoundedCornerShape(10.dp)
     Column(
         Modifier
-            // 与计划卡片一致：宽度跟着消息列，底色取对话背景。
+            // 与任务进度卡片一致：宽度跟着消息列，底色取对话背景。
             .widthIn(max = chatContentMaxWidth)
             .fillMaxWidth()
             .padding(bottom = 6.dp)
@@ -5937,6 +6050,7 @@ private fun AssistantBlock(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             CopyIconButton(item.text)
+            FavoriteStarButton(item.text)
             if (item.tokens > 0 || item.seconds > 0) {
                 TokenUsageChip(
                     promptTokens = item.promptTokens,
@@ -6247,6 +6361,17 @@ private object ActionIcons {
 
     /** 加入输入框：箭头落进方框，表示「把这一段搬下去」。 */
     const val APPEND = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><rect x="4" y="4" width="16" height="16" rx="3.5"/><path d="M12 8.5v7"/><path d="m9 12.5 3 3 3-3"/></svg>"""
+
+    /** 取消某一条：收藏列表里的删除，比垃圾桶轻，不会和工具图标混。 */
+    const val CLOSE = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="m6.5 6.5 11 11"/><path d="m17.5 6.5-11 11"/></svg>"""
+
+    /**
+     * 本轮上下文：一只眼睛，点开看这一轮实际拼给模型的现场快照。
+     *
+     * 眼白用三段显式 `C` 而不是圆弧或 `S`：插件自带的 SvgIcon 在圆弧转贝塞尔时会留缺口，
+     * 12dp 下就成了一圈毛边。写死控制点后，Chrome 与 SvgIcon 两边的渲染结果一致。
+     */
+    const val CONTEXT = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M2.9 12C5.5 6.9 8.6 5.3 12 5.3c3.4 0 6.5 1.6 9.1 6.7-2.6 5.1-5.7 6.7-9.1 6.7-3.4 0-6.5-1.6-9.1-6.7z"/><circle cx="12" cy="12" r="2.7"/></svg>"""
 }
 
 /** 复制成功后的对勾停留时长；短到不干扰阅读，又足够让人看到反馈。 */
@@ -6303,6 +6428,35 @@ private fun CopyIconButton(
             svg = if (copied) ActionIcons.CHECK else ActionIcons.COPY,
             size = size,
             tint = if (copied) textPrimary else textMuted,
+        )
+    }
+}
+
+/**
+ * 最终回答底部的星标：点一下就把整段 Markdown 原文收进收藏夹，再点一次取消。
+ *
+ * 与复制按钮并排常驻：收藏是本轮最值得留下的东西，藏在悬停里就找不到入口了。
+ * 已收藏时星标填上强调色，一眼能看出这段是不是已经在列表里。
+ */
+@Composable
+private fun FavoriteStarButton(text: String) {
+    val store = remember { FavoriteStore.getInstance() }
+    // 读的是 Compose 镜像：在别处取消收藏时，这里的星标也要跟着变空心。
+    val favorited = store.isFavorite(text)
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (hovered) chipBackground else Color.Transparent)
+            .hoverable(interaction)
+            .clickable { store.toggle(text) }
+            .padding(3.dp),
+    ) {
+        SvgGlyph(
+            svg = if (favorited) ComposerIcons.STAR_FILLED else ComposerIcons.STAR,
+            size = 13.dp,
+            tint = if (favorited) accentColor else textMuted,
         )
     }
 }
@@ -6418,7 +6572,12 @@ private const val SUBAGENT_TOOL = "dispatch_subagent"
 private fun ToolBlock(item: UiItem.Tool, project: Project, askUser: AskUserActions) {
     // ask_user 不是在「执行了什么」，而是在等用户做选择：渲染成带选项的提问卡片。
     askUserPrompt(item)?.let { prompt ->
-        AskUserCard(item, prompt, askUser)
+        Column(Modifier.fillMaxWidth()) {
+            AskUserCard(item, prompt, askUser)
+            // 回答那一轮的现场快照挂在卡片下方（不是卡片里）：它是独立的一段原文，
+            // 塞进边框会像卡片自己的内容；位置与形状和用户消息下方那份一致。
+            item.answerUser?.let { UserContextPanel(it) }
+        }
         return
     }
     // 写文件类工具：渲染成「文件名 + 状态 + 增删行数 + 查看变更」的卡片。
@@ -6478,8 +6637,8 @@ private fun ToolBlock(item: UiItem.Tool, project: Project, askUser: AskUserActio
         if (item.expanded) {
             Spacer(Modifier.height(4.dp))
             // 计划：工具结果是写给模型看的纯文本（`[ ]` 标记、「计划（完成 …」表头、「下一步：」尾部），
-            // 原样铺开会与轮次归档里的「任务进度」卡片长成两个样子。这里按条目拆开，
-            // 用同一套 [TodoRow] 渲染；解析不出条目（历史里没存参数）时才退回原文。
+            // 原样铺开会与输入框上方进度卡片的逐条进度长成两个样子。这里按条目拆开，
+            // 用同一套 [TodoProgressRow] 渲染；解析不出条目（历史里没存参数）时才退回原文。
             val plan = if (item.name == "todo_write" && item.ok != false) todoItemsOf(item) else emptyList()
             if (plan.isNotEmpty()) {
                 Column(
@@ -6491,7 +6650,7 @@ private fun ToolBlock(item: UiItem.Tool, project: Project, askUser: AskUserActio
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 4.dp, vertical = 4.dp),
                 ) {
-                    plan.forEach { TodoRow(it) }
+                    plan.forEach { TodoProgressRow(it) }
                 }
             } else {
                 Column(
@@ -6623,7 +6782,7 @@ private fun askUserCopyText(prompt: AskUserPrompt): String = buildString {
  * 存储里没有「用户选了哪一项」，但 ask_user 结束本轮，用户的下一条消息就是答案。
  * 每条用户消息只回答它前面的最后一个提问（连发两次提问时不会串到同一句上）。
  *
- * 顺带把那条消息标成 [UiItem.User.answering]：气泡按「回答」显示，与普通提问区分开；
+ * 顺带把那条消息标成 [UiItem.User.answering]：答案不再画气泡（已写在卡片里）；
  * 轮次不受影响——它同样是新一轮的开头。
  */
 private fun restoreAskUserAnswers(items: List<UiItem>) {
@@ -6636,6 +6795,8 @@ private fun restoreAskUserAnswers(items: List<UiItem>) {
                 pending = null
                 if (tool != null) {
                     tool.answer = askUserAnswerOf(tool, item.text.trim())
+                    // 这一轮的现场快照就挂在这条消息上：卡片要能把它展开给用户看。
+                    tool.answerUser = item
                     item.answering = true
                 }
             }
@@ -6673,8 +6834,9 @@ private class AskUserActions(
 /**
  * ask_user 的提问卡片：问题 + 可直接点的选项 + 自由输入框。
  *
- * 与工具卡同一套几何（边框 + 6dp 圆角 + 8/5 标题行），但正文始终可见：
- * 这是一张「等你回答」的卡片，折叠起来等于把问题藏了。
+ * 与工具卡同一套几何（边框 + 6dp 圆角 + 8/5 标题行）。待答时正文始终可见——
+ * 这是一张「等你回答」的卡片，折叠起来等于把问题藏了；答完自动收成一行摘要，
+ * 「已回答 + 用户选了什么」，与工具卡、计划卡收起后的长相一致，点这一行可以回看原问题。
  * 点选项就把选项当成回答发出去（见 `ChatModel.answerQuestion`）；
  * 回答后该选项保持选中，其余选项置灰，避免同一个问题被重复回答。
  */
@@ -6682,9 +6844,11 @@ private class AskUserActions(
 private fun AskUserCard(item: UiItem.Tool, prompt: AskUserPrompt, actions: AskUserActions) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val answer = item.answer
     // 自由回答（没点选项）时没有哪一项会被选中：标题与提示统一用「已回答」。
-    val answered = answer != null
+    val answered = item.answer != null
+    // 展开态挂在条目上（离屏回收、切会话都不会丢），默认跟随回答状态：
+    // 待答摊开，答完收起。默认值是算出来的，不需要副作用，重组时自然收敛到新状态。
+    val expanded = item.askUserExpanded ?: !answered
     Column(
         Modifier
             .fillMaxWidth()
@@ -6694,8 +6858,12 @@ private fun AskUserCard(item: UiItem.Tool, prompt: AskUserPrompt, actions: AskUs
         Row(
             Modifier
                 .fillMaxWidth()
+                // 与总览等摘要卡片同一个行高：两张卡片叠在同一列里时上下对齐。
+                .heightIn(min = summaryRowHeight)
                 .background(if (hovered) rowHoverColor else Color.Transparent)
                 .hoverable(interaction)
+                // 只有答完才能点：待答的卡片必须把问题和选项摊在眼前。
+                .clickable(enabled = answered) { item.askUserExpanded = !expanded }
                 .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -6703,57 +6871,99 @@ private fun AskUserCard(item: UiItem.Tool, prompt: AskUserPrompt, actions: AskUs
             Spacer(Modifier.width(6.dp))
             BasicText(
                 text = if (answered) "已回答" else "向你提问",
-                // 已答的卡片不再需要抢注意力：标题降为次要色，问题本身仍是正文色。
+                // 已答的卡片不再需要抢注意力：标题降为次要色，答案才是这一行要看的信息。
                 style = TextStyle(fontSize = 12.sp, color = if (answered) textMuted else textPrimary),
-                modifier = Modifier.weight(1f),
             )
-            CopyIconButton(askUserCopyText(prompt), size = 12.dp, visible = hovered)
-        }
-        Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 6.dp)) {
-            BasicText(
-                text = prompt.question,
-                style = TextStyle(fontSize = 13.sp, color = textPrimary, lineHeight = 19.sp),
-            )
-            if (prompt.options.isNotEmpty()) {
-                // 已答后选项退成纯文字，不需要那么大间距；待答时留着便于点击。
-                Spacer(Modifier.height(if (answered) 4.dp else 7.dp))
-                prompt.options.forEachIndexed { index, option ->
-                    if (index > 0) Spacer(Modifier.height(3.dp))
-                    AskUserOptionRow(
-                        index = index + 1,
-                        text = option,
-                        chosen = answer != null && answer == option,
-                        dimmed = answer != null && answer != option,
-                        onClick = {
-                            if (answer == null && actions.choose(option)) item.answer = option
-                        },
-                    )
-                }
+            if (answered) {
+                // 收起后靠这一行回看「当时选了什么」：与工具卡的「名字 + 摘要」同构。
+                Spacer(Modifier.width(6.dp))
+                BasicText(
+                    text = item.answer.orEmpty(),
+                    style = TextStyle(fontSize = 12.sp, color = textPrimary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
             }
-            if (!answered) {
-                Spacer(Modifier.height(6.dp))
-                // 选项之外总还有别的话要说：卡片自带输入框，
-                // 用户不必先点一个选项、再去主输入框里另行打字。
-                AskUserAnswerField(
-                    // 接着选项排下去：它就是清单里的下一项，只是这行可以自己写。
-                    index = prompt.options.size + 1,
-                    placeholder = if (prompt.options.isEmpty()) "输入你的回答…" else "也可以自己输入回答…",
-                    onSubmit = { text ->
-                        val reply = text.trim()
-                        // 发出去了才锁卡片：正在生成或缺 Key 时输入框还在，写好的内容不丢。
-                        if (reply.isEmpty() || !actions.submit(reply)) {
-                            false
-                        } else {
-                            // send() 里的 settlePendingAskUser 已按「选项 / 序号 / 自由回答」
-                            // 归一化写过一次（手敲「2」会落到第 2 个选项）。
-                            // 只有它没认领（同时挂着多张待答卡片时才会发生）才拿原文兜底，
-                            // 否则会把归一化结果覆盖成原文，选中态就丢了。
-                            if (item.answer == null) item.answer = reply
-                            true
-                        }
+            Spacer(Modifier.width(4.dp))
+            CopyIconButton(askUserCopyText(prompt), size = 12.dp, visible = hovered)
+            // 现场快照挂在回答这句话的那条消息上：答案不画气泡，这里就是它唯一的入口。
+            // 与复制按钮同一排、同一套悬停显隐，两个图标也跟工具卡上的操作区对齐。
+            item.answerUser?.takeIf { !it.context.isNullOrBlank() }?.let { user ->
+                Spacer(Modifier.width(4.dp))
+                UserContextButton(user, hovered)
+            }
+            if (answered) {
+                Spacer(Modifier.width(4.dp))
+                FoldChevron(expanded)
+            }
+        }
+        if (!answered || expanded) {
+            AskUserBody(item, prompt, actions, answered)
+        }
+    }
+}
+
+/**
+ * 提问卡片的正文：问题、选项与自由输入框。
+ *
+ * 已答且展开时也走这里：选项退成静止清单（选中项高亮、其余置灰），输入框不再出现——
+ * 回看时关心的是「当时问了什么、还能选什么」，不需要再回答一次。
+ */
+@Composable
+private fun AskUserBody(
+    item: UiItem.Tool,
+    prompt: AskUserPrompt,
+    actions: AskUserActions,
+    answered: Boolean,
+) {
+    val answer = item.answer
+    Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 6.dp)) {
+        BasicText(
+            text = prompt.question,
+            style = TextStyle(fontSize = 13.sp, color = textPrimary, lineHeight = 19.sp),
+        )
+        if (prompt.options.isNotEmpty()) {
+            // 已答后选项退成纯文字，不需要那么大间距；待答时留着便于点击。
+            Spacer(Modifier.height(if (answered) 4.dp else 7.dp))
+            prompt.options.forEachIndexed { index, option ->
+                if (index > 0) Spacer(Modifier.height(3.dp))
+                AskUserOptionRow(
+                    index = index + 1,
+                    text = option,
+                    chosen = answer != null && answer == option,
+                    dimmed = answer != null && answer != option,
+                    onClick = {
+                        if (answer == null && actions.choose(option)) item.answer = option
                     },
                 )
             }
+        }
+        if (!answered) {
+            Spacer(Modifier.height(6.dp))
+            // 选项之外总还有别的话要说：卡片自带输入框，
+            // 用户不必先点一个选项、再去主输入框里另行打字。
+            AskUserAnswerField(
+                // 接着选项排下去：它就是清单里的下一项，只是这行可以自己写。
+                index = prompt.options.size + 1,
+                placeholder = if (prompt.options.isEmpty()) "输入你的回答…" else "也可以自己输入回答…",
+                onSubmit = { text ->
+                    val reply = text.trim()
+                    // 发出去了才锁卡片：正在生成或缺 Key 时输入框还在，写好的内容不丢。
+                    if (reply.isEmpty() || !actions.submit(reply)) {
+                        false
+                    } else {
+                        // send() 里的 settlePendingAskUser 已按「选项 / 序号 / 自由回答」
+                        // 归一化写过一次（手敲「2」会落到第 2 个选项）。
+                        // 只有它没认领（同时挂着多张待答卡片时才会发生）才拿原文兜底，
+                        // 否则会把归一化结果覆盖成原文，选中态就丢了。
+                        if (item.answer == null) item.answer = reply
+                        true
+                    }
+                },
+            )
         }
     }
 }
@@ -7188,8 +7398,10 @@ private fun deleteSelectedMentionBlocks(value: TextFieldValue, names: List<Strin
 @Composable
 private fun Composer(panel: ChatComposePanel, model: ChatModel) {
     var modeMenuOpen by remember { mutableStateOf(false) }
-    // 历史提问浮层是否展开；与引用选择器互斥，同一时刻只留一个浮层。
+    // 历史提问浮层是否展开；与引用选择器、收藏浮层互斥，同一时刻只留一个。
     var historyOpen by remember { mutableStateOf(false) }
+    // 收藏浮层是否展开：入口是本行工具按钮，列表里每条都带复制与插入。
+    var favoritesOpen by remember { mutableStateOf(false) }
     // 选择框宽度与模式按钮严格对齐，用实测像素宽度而不是估算值。
     var modeAnchorWidth by remember { mutableStateOf(0) }
     // 引用插入后把焦点还给输入框，方便继续输入。
@@ -7224,11 +7436,12 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
             .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
         // 顶部工具行（左对齐、图标等高、间距由按钮内边距统一）：
-        // 引用 / 图片 / 历史提问 / 技能，右侧放上下文进度环。
+        // 引用 / 图片 / 历史提问 / 收藏 / 技能，右侧放上下文进度环。
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Box {
                 ComposerToolButton(ComposerIcons.AT) {
                     historyOpen = false
+                    favoritesOpen = false
                     if (model.mentionOpen) model.closeMentionPicker() else model.openMentionPicker()
                 }
                 if (model.mentionOpen) {
@@ -7248,7 +7461,10 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
             Box {
                 ComposerToolButton(ComposerIcons.QUESTIONS, selected = historyOpen) {
                     historyOpen = !historyOpen
-                    if (historyOpen) model.closeMentionPicker()
+                    if (historyOpen) {
+                        model.closeMentionPicker()
+                        favoritesOpen = false
+                    }
                 }
                 if (historyOpen) {
                     HistoryQuestionPopup(
@@ -7261,6 +7477,28 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
                             historyOpen = false
                             model.jumpToHistoryQuestion(question)
                         },
+                    )
+                }
+            }
+            // 第四个按钮：收藏浮层。星标入口与最终回答底部的星标写同一份列表。
+            Box {
+                ComposerToolButton(ComposerIcons.STAR, selected = favoritesOpen) {
+                    favoritesOpen = !favoritesOpen
+                    if (favoritesOpen) {
+                        model.closeMentionPicker()
+                        historyOpen = false
+                    }
+                }
+                if (favoritesOpen) {
+                    FavoritesPopup(
+                        favorites = FavoriteStore.getInstance().favorites,
+                        onDismiss = { favoritesOpen = false },
+                        // 插入后收起浮层：已经拿到东西了，再盖着输入框没有意义。
+                        onInsert = { text ->
+                            favoritesOpen = false
+                            model.insertFavoriteText(text)
+                        },
+                        onRemove = { item -> FavoriteStore.getInstance().remove(item.id) },
                     )
                 }
             }
@@ -8410,6 +8648,122 @@ private fun questionSummary(text: String): String {
 }
 
 /**
+ * 收藏浮层。
+ *
+ * 结构与历史提问浮层一致：标题行（星标 + 条数）→ 分隔线 → 收藏列表（可滚动）→ 底部操作提示；
+ * 每行右侧的复制 / 插入 / 删除只在悬停时显形（隐藏时仍占位，文字不会左右跳）。
+ */
+@Composable
+private fun FavoritesPopup(
+    favorites: List<FavoriteItem>,
+    onDismiss: () -> Unit,
+    onInsert: (String) -> Unit,
+    onRemove: (FavoriteItem) -> Unit,
+) {
+    ComposerPopup(anchorWidth = 0, minWidth = 300.dp, width = 340.dp, onDismissRequest = onDismiss) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SvgGlyph(ComposerIcons.STAR_FILLED, 13.dp, textMuted)
+            Spacer(Modifier.width(6.dp))
+            BasicText("收藏", style = TextStyle(fontSize = 11.sp, color = textMuted))
+            Spacer(Modifier.weight(1f))
+            if (favorites.isNotEmpty()) {
+                BasicText("${favorites.size} 条", style = TextStyle(fontSize = 10.sp, color = textMuted))
+            }
+        }
+        PopupDivider()
+        if (favorites.isEmpty()) {
+            // 空状态：还没在任何一条回答上点过星标。
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 14.dp)) {
+                BasicText("还没有收藏", style = TextStyle(fontSize = 12.sp, color = textPrimary))
+                Spacer(Modifier.height(3.dp))
+                BasicText(
+                    text = "在最终回答底部的星标上点一下，就能把那一段整段收进来。",
+                    style = TextStyle(fontSize = 10.sp, lineHeight = 14.sp, color = textMuted),
+                )
+            }
+            return@ComposerPopup
+        }
+        LazyColumn(Modifier.heightIn(max = 280.dp)) {
+            itemsIndexed(favorites, key = { _, item -> item.id }) { _, item ->
+                FavoriteRow(
+                    text = item.text,
+                    onInsert = { onInsert(item.text) },
+                    onRemove = { onRemove(item) },
+                )
+            }
+        }
+        BasicText(
+            text = "悬停条目可复制或添加到输入框",
+            style = TextStyle(fontSize = 10.sp, color = textMuted),
+            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 2.dp),
+        )
+    }
+}
+
+/** 收藏列表的一行：两行摘要 + 悬停时才出现的右侧动作。 */
+@Composable
+private fun FavoriteRow(text: String, onInsert: () -> Unit, onRemove: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(6.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 2.dp)
+            .clip(shape)
+            .background(if (hovered) rowHoverColor else Color.Transparent)
+            .hoverable(interaction)
+            .padding(start = 8.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BasicText(
+            text = favoriteSummary(text),
+            style = TextStyle(fontSize = 12.sp, lineHeight = 17.sp, color = textPrimary),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(4.dp))
+        // 与消息区的复制按钮同一份实现：复制成功后短暂变对勾。
+        CopyIconButton(text, size = 12.dp, visible = hovered)
+        FavoriteRowAction(ActionIcons.APPEND, visible = hovered, onClick = onInsert)
+        FavoriteRowAction(ActionIcons.CLOSE, visible = hovered, onClick = onRemove)
+    }
+}
+
+/**
+ * 收藏行的动作按钮：与 [CopyIconButton] 同款。
+ *
+ * 悬停显形、隐藏时只变透明不拆尺寸，行内文字和三个按钮的位置都不会被挤动；
+ * 隐藏时也不接指针，不能让人点到看不见的按钮。
+ */
+@Composable
+private fun FavoriteRowAction(svg: String, visible: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Box(
+        Modifier
+            .alpha(if (visible) 1f else 0f)
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (hovered) chipBackground else Color.Transparent)
+            .then(if (visible) Modifier.hoverable(interaction) else Modifier)
+            .then(if (visible) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(3.dp),
+    ) {
+        SvgGlyph(svg, 12.dp, textMuted)
+    }
+}
+
+/** 收藏摘要：折掉换行与连续空白，否则多段落原文在窄弹层里会撑成大块留白。 */
+private fun favoriteSummary(text: String): String =
+    text.replace(Regex("\\s+"), " ").trim().ifEmpty { "（空内容）" }
+
+/**
  * @ 引用选择器。
  *
  * 结构：顶部搜索框 → 分隔线 → 文件列表（可滚动）→ 底部快捷键提示；
@@ -8929,6 +9283,12 @@ internal object ComposerIcons {
     const val PLUS = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 5.5v13"/><path d="M5.5 12h13"/></svg>"""
 
     const val SEARCH = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><circle cx="10.6" cy="10.6" r="6.1"/><path d="m15.2 15.2 4.3 4.3"/></svg>"""
+
+    /** 收藏（未选中）：空心五角星，与下方实心版共用同一条路径。 */
+    const val STAR = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M12 3.7 14.65 9.1 20.6 9.95 16.3 14.15 17.3 20.05 12 17.25 6.7 20.05 7.7 14.15 3.4 9.95 9.35 9.1z"/></svg>"""
+
+    /** 收藏（已选中）：实心五角星。fill=currentColor 由 SvgIcon 换成传入的主题色。 */
+    const val STAR_FILLED = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M12 3.7 14.65 9.1 20.6 9.95 16.3 14.15 17.3 20.05 12 17.25 6.7 20.05 7.7 14.15 3.4 9.95 9.35 9.1z"/></svg>"""
 
     /** 回车符（↵）：用在引用列表选中行的「点击后添加」提示上。 */
     const val RETURN = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M18.5 5.5v6.5q0 3-3 3H6"/><path d="m9 11.5-3.5 3.5 3.5 3.5"/></svg>"""

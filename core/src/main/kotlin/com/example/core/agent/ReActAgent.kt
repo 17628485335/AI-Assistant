@@ -8,6 +8,7 @@ import com.example.core.llm.LlmResponse
 import com.example.core.llm.LlmStreamEvent
 import com.example.core.llm.LlmUsage
 import com.example.core.agent.subagent.DISPATCH_SUBAGENT_TOOL
+import com.example.core.agent.subagent.RUN_COMMAND_TOOL
 import com.example.core.agent.subagent.SubAgentType
 import com.example.core.message.AiMessage
 import com.example.core.message.HumanMessage
@@ -39,6 +40,15 @@ class ReActAgent(
     softSteps: Int? = null,
     /** true = Chat 模式：只读工具可用，写入/执行类工具直接拒绝，而不是靠提示词自觉。 */
     private val readOnlyTools: Boolean = false,
+    /**
+     * true = 只读 shell：`run_command` 也放行，命令本身由调用方逐条校验。
+     *
+     * 只给只读子代理用（它需要 find / grep 才能扫完一个模块）。光靠 [readOnlyTools]
+     * 会把整个 shell 一起禁掉，大范围只读分析就只能退回主对话自己做，子代理形同虚设；
+     * 而把 `run_command` 直接加进 [READ_ONLY_TOOLS] 又等于给所有只读 agent 开了写能力。
+     * 真正的命令级判定在派发方：工具被包装成「先校验再执行」（见 `SubAgentContext`）。
+     */
+    private val readOnlyShell: Boolean = false,
     /**
      * 上次会话结束时的编排状态，由会话层落盘、重建 agent 时传回。
      *
@@ -792,7 +802,10 @@ class ReActAgent(
     }
 
     private fun runTool(call: ToolCall): ToolResult {
-        if (readOnlyTools && call.name !in READ_ONLY_TOOLS) {
+        // 只读 shell 是一条单独的口子：工具名在，但每条命令都要过派发方的只读守卫，
+        // 所以这里只决定「能不能进工具」，不负责判断命令本身。
+        val readOnlyShellCall = readOnlyShell && call.name == RUN_COMMAND_TOOL
+        if (readOnlyTools && call.name !in READ_ONLY_TOOLS && !readOnlyShellCall) {
             return ToolResult(
                 false,
                 "当前是 Chat 模式（只读），不允许调用 ${call.name}。请切换到 Craft 模式再执行修改。",

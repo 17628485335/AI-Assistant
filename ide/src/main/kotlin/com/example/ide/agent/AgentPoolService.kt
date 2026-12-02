@@ -126,8 +126,9 @@ class AgentPoolService(private val project: Project) : Disposable {
             val agent = ReActAgent(
                 client, registry,
                 budget,
-                // 两级步数上限：软上限先要求收敛，硬上限强制收尾。
-                maxSteps = MAX_AGENT_STEPS,
+                // 硬上限已关闭（null = 不限）：只保留软上限的「请收敛」提示，不再强制收尾。
+                // 模型陷入循环时由用户取消、停滞检测与上下文预算兜底。
+                maxSteps = null,
                 softSteps = SOFT_AGENT_STEPS,
                 // Chat 模式在工具层面只读，不依赖提示词约束。
                 readOnlyTools = readOnly,
@@ -161,14 +162,6 @@ class AgentPoolService(private val project: Project) : Disposable {
          * 修改类任务仍可以继续走下去。
          */
         private const val SOFT_AGENT_STEPS = 8
-
-        /**
-         * 硬上限：到这一步只允许再要一轮总结，之后不再执行工具。
-         *
-         * 必须保留：模型陷入「改参数重试」的循环（例如反复 kill → 启动 → curl 探活）时，
-         * 单轮可以跑到几十轮，既烧 token 也不会自己停下来，只有硬上限能保证终止。
-         */
-        private const val MAX_AGENT_STEPS = 25
 
         fun getInstance(project: Project): AgentPoolService =
             project.getService(AgentPoolService::class.java)

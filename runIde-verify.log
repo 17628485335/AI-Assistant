@@ -1,0 +1,34 @@
+Starting a Gradle Daemon, 16 stopped Daemons could not be reused, use --status for details
+> Task :ide:initializeIntellijPlatformPlugin
+> Task :ide:patchPluginXml UP-TO-DATE
+> Task :core:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :core:compileKotlin UP-TO-DATE
+> Task :core:compileJava NO-SOURCE
+> Task :core:processResources UP-TO-DATE
+> Task :core:classes UP-TO-DATE
+> Task :core:jar UP-TO-DATE
+> Task :ide:generateManifest UP-TO-DATE
+> Task :ide:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :ide:compileKotlin UP-TO-DATE
+> Task :ide:compileJava NO-SOURCE
+> Task :ide:processResources UP-TO-DATE
+> Task :ide:classes UP-TO-DATE
+> Task :ide:instrumentCode UP-TO-DATE
+> Task :ide:jar UP-TO-DATE
+> Task :ide:instrumentedJar UP-TO-DATE
+> Task :ide:composedJar UP-TO-DATE
+> Task :ide:prepareSandbox_runIde UP-TO-DATE
+
+> Task :ide:runIde
+[org.jetbrains.intellij.platform] IDE logs: /Users/jay/IdeaProjects/duplicate/untitled_plugin/.intellijPlatform/sandbox/ide/IC-2025.2.4/log_runIde/idea.log
+[0.007s][warning][cds] Archived non-system classes are disabled because the java.system.class.loader property is specified (value = "com.intellij.util.lang.PathClassLoader"). To use archived non-system classes, this property must not be set
+2026-12-02 16:41:26,046 [    586]   WARN - #c.i.o.a.Application - No URL bundle (CFBundleURLTypes) is defined in the main bundle.
+To be able to open external links, specify protocols in the app layout section of the build file.
+Example: args.urlSchemes = ["your-protocol"] will handle following links: your-protocol://open?file=file&line=line
+2026-12-02 16:41:27,935 [   2475]   WARN - #c.i.i.s.p.i.BundledSharedIndexProvider - Bundled shared index is not found at: /Users/jay/.gradle/caches/9.0.0/transforms/d595c36bad7a08c384eb30c9c4112799/transformed/ideaIC-2025.2.4-aarch64/jdk-shared-indexes
+2026-12-02 16:41:28,010 [   2550]   WARN - #c.i.s.c.i.StationSocketConnectionLoop - Discovery connection failed with AnnotatedSocketException(SocketException) (No such file or directory: /var/folders/ky/vt320kr93xzcch7hqp2fqdy80000gn/T/jb.station.jay.sock)
+2026-12-02 16:41:28,072 [   2612]   WARN - #c.i.s.c.i.StationSocketConnectionLoop - RecentProjects connection failed with AnnotatedSocketException(SocketException) (No such file or directory: /var/folders/ky/vt320kr93xzcch7hqp2fqdy80000gn/T/jb.station.jay.sock)
+
+BUILD SUCCESSFUL in 1m 53s
+14 actionable tasks: 2 executed, 12 up-to-date
+Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.0.0/userguide/configuration_cache_enabling.html

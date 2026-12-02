@@ -21,8 +21,8 @@ enum class SubAgentType(
     /** 一句话说明，拼进 `dispatch_subagent` 的 type 参数说明里，供编排器选型。 */
     val hint: String,
     val allowedTools: Set<String>,
-    /** 硬上限：子代理只做一段被切好的工作，步数给太多只会让它顺手扩大范围。 */
-    val maxSteps: Int,
+    /** 硬上限：null = 不限（步数只由软上限的收敛提示约束）。 */
+    val maxSteps: Int?,
     val softSteps: Int,
     /** true = 只读：即使工具名单被配置改宽，[com.example.core.agent.ReActAgent] 也会在工具层拒掉写操作。 */
     val readOnly: Boolean,
@@ -42,7 +42,7 @@ enum class SubAgentType(
             // 子代理反而省不下上下文。逐步判定见宿主的只读命令守卫。
             RUN_COMMAND_TOOL,
         ),
-        maxSteps = 12,
+        maxSteps = null,
         softSteps = 8,
         readOnly = true,
     ),
@@ -60,7 +60,7 @@ enum class SubAgentType(
             "delete_path", "move_path", "rename_symbol",
             "run_command", "run_tests", "list_run_configurations", "run_configuration",
         ),
-        maxSteps = 16,
+        maxSteps = null,
         softSteps = 12,
         readOnly = false,
     ),

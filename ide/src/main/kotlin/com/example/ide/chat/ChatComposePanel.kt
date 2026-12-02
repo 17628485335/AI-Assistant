@@ -218,6 +218,7 @@ import com.intellij.util.ui.UIUtil
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -4328,11 +4329,32 @@ private fun MessageList(
     val askUser = remember(model) { AskUserActions(model::answerQuestion, model::submitAnswer) }
     // 贴底：先对齐最后一项再向下滚一屏。最后一项可能高于视口，
     // 只做 scrollToItem 会停在它的顶部而不是对话真正的底部（越界距离会被列表夹住）。
+    //
+    // 一次 scrollBy 不一定够：末项比视口高很多时，Compose 只按已测量的内容夹住越界距离。
+    // 因此循环到「不能再往前滚」为止，每轮让它重新测量一次再补滚；
+    // 超过上限就停，避免恰好停在中途的列表上无限打转。
     val scrollToBottom: suspend () -> Unit = {
         if (lastUnitIndex >= 0) {
             listState.scrollToItem(lastUnitIndex)
-            listState.scrollBy(SCROLL_TO_BOTTOM_OVERSCROLL)
+            // scrollToItem 只是把末项「定位」进视口，它还没被测量：这一帧里 canScrollForward
+            // 往往仍是 false，下面的循环会立刻 break，于是停在末项的顶部而不是底部。
+            // 末项越长越像「没到底」，所以先让一帧完成测量，再判断要不要补滚。
+            withFrameNanos { }
+            for (pass in 0 until SCROLL_TO_BOTTOM_MAX_PASSES) {
+                if (!listState.canScrollForward) break
+                listState.scrollBy(SCROLL_TO_BOTTOM_OVERSCROLL)
+                withFrameNanos { }
+            }
         }
+    }
+    // 布局就绪的信号：既要有内容，也要有量出来的视口高度。
+    // 切会话时视口高度往往与上一个会话相同，snapshotFlow 不会发射新值，
+    // 只靠「高度变化」触发会让新会话整段没人贴底。
+    val awaitLayout: suspend () -> Unit = {
+        snapshotFlow { lastUnitIndex to listState.layoutInfo.viewportSize.height }
+            .first { (last, height) -> last >= 0 && height > 0 }
+        // 就绪的那一帧只完成了「最后一项」的测量，补一帧再滚才是完整高度。
+        withFrameNanos { }
     }
     // 视口高度是第一帧布局之后才有的值：过早调用 scrollBy 会被当时的测量结果夹成 0，
     // 于是停在「最后一条的顶部」——最后一条越长，看起来越像「没到底」。
@@ -4356,15 +4378,19 @@ private fun MessageList(
     }
     LaunchedEffect(session.id, model.scrollToBottomTick) {
         autoFollow = true
-        // 切会话/发送新消息时列表可能还没测量：先等首帧布局落定再贴底，
+        // 切会话/发送新消息时列表可能还没测量：等到「有内容且量出视口高度」再贴底，
         // 否则越界距离会被当时的 0 高度夹掉，停在最后一项的顶部（长回复就像没到底）。
-        withFrameNanos { }
-        withFrameNanos { }
+        awaitLayout()
         scrollToBottom()
     }
     // 流式输出增长会改变内容高度，跟随贴底。
-    LaunchedEffect(units.size, tailLength) {
-        if (autoFollow) scrollToBottom()
+    // 这里不把 session.id 当 key：切会话由上面那条 effect 负责，它已经等到布局就绪再贴底；
+    // 两条一起在这里竞争反而会让切换那一帧落到「末项顶部」（内容 key 恰好也变了的时候）。
+    // 但布局仍要等：内容增长后末项还没被测量，scrollToBottom 会停在它的顶部。
+    LaunchedEffect(listState, units.size, tailLength) {
+        if (!autoFollow) return@LaunchedEffect
+        awaitLayout()
+        scrollToBottom()
     }
     // 历史提问跳转：平滑滚到目标提问，并短暂高亮做定位反馈。
     LaunchedEffect(model.historyJumpTick) {
@@ -4624,17 +4650,22 @@ private fun buildRenderUnits(
         // 折进过程组会让问题随组一起消失。它保持独立，并且与最终回复一起按原始顺序输出：
         // 计划待确认的兜底卡片是正文之后才补上来的（见 ReActAgent 的 autoAsked），
         // 固定「提问在前」会把它排到结论上面，看起来像先问再解释。
-        val visible = buffer.filter {
-            it.isFinalAnswer() || (it is UiItem.Tool && it.name == "ask_user")
-        }
+        // 计划卡同理：提问的内容就是「按这份计划执行吗」，清单被折进摘要行，
+        // 用户看到的只有一个「按这个计划执行吗」的问句，无从来判断计划对不对。
+        // 只放行真正写入过的计划（失败、清空计划不算），它们仍留在过程组里。
+        fun escapesFold(item: UiItem): Boolean =
+            item.isFinalAnswer() ||
+                (item is UiItem.Tool && (item.name == "ask_user" || writtenPlanOf(item) != null))
+
+        val visible = buffer.filter { escapesFold(it) }
         val finalAnswers = buffer.filter { it.isFinalAnswer() }
-        val process = buffer.filterNot {
-            it.isFinalAnswer() || (it is UiItem.Tool && it.name == "ask_user")
-        }
+        val process = buffer.filterNot { escapesFold(it) }
         // 提问卡本身也是一次模型调用（问题就写在那次调用的入参里），但它不进过程组。
         // 不把它的轮次补进摘要，就会出现「5 次模型调用」后面紧跟一行孤立的「第 6 轮」：
         // 摘要按过程条目数轮次，而这一次调用除提问卡外没有任何条目。
-        val askRounds = visible.filterIsInstance<UiItem.Tool>().map { it.round }
+        // 放行到组外的计划卡同样是一次工具调用：不算进「N 次工具调用」就会少报。
+        val offFold = visible.filterIsInstance<UiItem.Tool>()
+        val askRounds = offFold.map { it.round }
         val user = owner
         if (process.isNotEmpty()) {
             // 没有提问的残缺段落不折叠，避免出现没有归属的摘要行。
@@ -4644,7 +4675,12 @@ private fun buildRenderUnits(
                 result += RenderUnit.Process(
                     process,
                     user,
-                    processSummary(process, answerRound, askRounds.maxOrNull() ?: 0),
+                    processSummary(
+                        process,
+                        answerRound,
+                        askRounds.maxOrNull() ?: 0,
+                        offFold.size,
+                    ),
                 )
             } else {
                 process.forEach { result += RenderUnit.Single(it) }
@@ -4694,14 +4730,22 @@ private fun UiItem.isFinalAnswer(): Boolean = this is UiItem.Assistant && isFina
  * 不补进来就会把 7 次调用报成 6 次（重启恢复后尤其明显）。
  *
  * [askRound] 同理：提问卡不属于过程组，但它占用的那次调用照样要算一次。
+ *
+ * [offFoldTools] 是留在组外但仍算工具调用的卡片数（提问卡、计划卡）：
+ * 它们被 [flush] 放行成独立单元，不数进来摘要就会少报。
  */
-private fun processSummary(items: List<UiItem>, answerRound: Int = 0, askRound: Int = 0): String {
+private fun processSummary(
+    items: List<UiItem>,
+    answerRound: Int = 0,
+    askRound: Int = 0,
+    offFoldTools: Int = 0,
+): String {
     val hasThinking = items.any { it is UiItem.Thinking }
     val rounds = items.asSequence().map { it.round }.filter { it > 0 }.toMutableSet()
     if (answerRound > 0) rounds += answerRound
     if (askRound > 0) rounds += askRound
     val calls = rounds.size
-    val tools = items.count { it is UiItem.Tool }
+    val tools = items.count { it is UiItem.Tool } + offFoldTools
     val parts = ArrayList<String>(3)
     if (hasThinking) parts += "深度思考"
     if (calls > 0) parts += "$calls 次模型调用"
@@ -5586,16 +5630,19 @@ private fun TodoProgressCard(model: ChatModel) {
     val session = model.activeSession
     val plan = currentRoundPlan(session)
     if (plan.isEmpty()) return
-    // 计划还没被确认：先不摆进度，等用户在提问卡片上回答（见 [awaitingApproval]）。
-    if (awaitingApproval(session)) return
+    // 计划还没被确认：不报进度（一行「0/N」会让人以为已经开工），但也不能整张收起——
+    // 提问卡片上只有一句「按这个计划执行吗」，清单看不见就只能盲确认。
+    // 所以这时改画只读预览：默认展开、标题标明待确认，点一下仍可收起。
+    val pending = awaitingApproval(session)
     val done = plan.count { it.state.settled() }
     // 折叠行尾部的「现在做到哪」：第一个还没落定的条目（先看进行中的那个）。
     // 不展开就看得出还在干哪一件，全部完成时这一格变成「全部完成」。
     val current = plan.firstOrNull { !it.state.settled() }?.text
     // 展开态挂在提问上：切会话或消息流重建后仍是用户刚才的选择；
     // 没动过就按默认收起——进度卡片先占一行，要看逐条再点开。
+    // 待确认时反过来：默认展开，不然这张卡就等于没出现。
     val owner = roundOwner(session.items)
-    val expanded = owner?.todosExpanded ?: false
+    val expanded = owner?.todosExpanded ?: pending
     val shape = RoundedCornerShape(10.dp)
     Column(
         Modifier
@@ -5626,24 +5673,40 @@ private fun TodoProgressCard(model: ChatModel) {
                 // 与消息流里的计划卡用同一枚清单图标：一眼看出这是一份任务清单。
                 ToolIcon("todo_write")
                 Spacer(Modifier.width(6.dp))
-                BasicText(
-                    text = "任务进度",
+BasicText(
+                    text = if (pending) "计划待确认" else "任务进度",
                     style = TextStyle(fontSize = 12.sp, color = textPrimary),
                 )
                 Spacer(Modifier.width(4.dp))
-                // 完成数单列一格：数字对齐，扫一眼就知道推了多久。
-                BasicText(
-                    text = "$done/${plan.size}",
-                    style = TextStyle(fontSize = 12.sp, color = textMuted),
-                )
-                Spacer(Modifier.width(4.dp))
-                BasicText(
-                    text = "· ${current ?: "全部完成"}",
-                    style = TextStyle(fontSize = 12.sp, color = textMuted),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                if (pending) {
+                    // 待确认时报「共几项」，不报「完成 0/N」：此时一项都还没做。
+                    BasicText(
+                        text = "${plan.size} 项",
+                        style = TextStyle(fontSize = 12.sp, color = textMuted),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    BasicText(
+                        text = "· 回复后可开工",
+                        style = TextStyle(fontSize = 12.sp, color = textMuted),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    // 完成数单列一格：数字对齐，扫一眼就知道推了多久。
+                    BasicText(
+                        text = "$done/${plan.size}",
+                        style = TextStyle(fontSize = 12.sp, color = textMuted),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    BasicText(
+                        text = "· ${current ?: "全部完成"}",
+                        style = TextStyle(fontSize = 12.sp, color = textMuted),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 Spacer(Modifier.width(4.dp))
                 FoldChevron(expanded)
             }
@@ -6355,49 +6418,51 @@ private fun AssistantBlock(
         return
     }
     // 内容宽度由 MessageList 统一收敛（chatContentMaxWidth），这里只负责内部排版。
-    Column(Modifier.fillMaxWidth()) {
-        // 渲染器不支持 GFM 表格：先把表格降级成列表，避免整段竖线糊成一片。
-        // 再把「整行加粗」的小节名升级成 ### 标题，让长回复重新有小节层级。
-        // 接着把「文件：/改动：」这类行首标签加粗，模型不写 ** ** 时也能有层级。
-        // 以文本为 key 缓存结果，流式刷新时不会每帧重新解析。
-        val rendered = remember(item.text) {
-            // 最后一步把「文件.kt:行号」「类名.成员」改写成可点击的引用 chip（见 [FilePathLinks]）：
-            // 外观由 [InlineCodeChipRenderer.renderLink] 换成文件样式，点击在 IDE 里跳转。
-            FilePathLinks.reduce(
-                MarkdownLabelBolder.reduce(
-                    MarkdownSectionTitles.reduce(MarkdownTableReducer.reduce(item.text)),
-                ),
-            )
-        }
-        CompositionLocalProvider(LocalComposerAppendable provides true) {
-            Markdown(
-                markdown = rendered.ifBlank { " " },
-                modifier = Modifier.fillMaxWidth(),
-                // 自家 scheme 在 IDE 里跳转，http(s) 交给浏览器（之前没有回调，链接点了没反应）。
-                onUrlClick = { url -> FilePathLinks.open(project, url) },
-                // 显式传入样式与渲染器：不依赖 Markdown 默认参数去 CompositionLocal 里找，
-                // 免得某次 Jewel 升级/重载把文件引用退回默认行内代码样式。
-                markdownStyling = styling,
-                blockRenderer = renderer,
-            )
-        }
-        // 底部一行：复制整段回答（Markdown 原文）+ 可选的用量/耗时信息。
-        // 这里的复制常驻：最终回答是本轮最值得带走的内容，藏在悬停后容易找不到。
-        Spacer(Modifier.height(6.dp))
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            CopyIconButton(item.text)
-            FavoriteStarButton(item.text)
-            if (item.tokens > 0 || item.seconds > 0) {
-                TokenUsageChip(
-                    promptTokens = item.promptTokens,
-                    completionTokens = item.tokens,
-                    usage = item.usage,
+    SelectionContainer {
+        Column(Modifier.fillMaxWidth()) {
+            // 渲染器不支持 GFM 表格：先把表格降级成列表，避免整段竖线糊成一片。
+            // 再把「整行加粗」的小节名升级成 ### 标题，让长回复重新有小节层级。
+            // 接着把「文件：/改动：」这类行首标签加粗，模型不写 ** ** 时也能有层级。
+            // 以文本为 key 缓存结果，流式刷新时不会每帧重新解析。
+            val rendered = remember(item.text) {
+                // 最后一步把「文件.kt:行号」「类名.成员」改写成可点击的引用 chip（见 [FilePathLinks]）：
+                // 外观由 [InlineCodeChipRenderer.renderLink] 换成文件样式，点击在 IDE 里跳转。
+                FilePathLinks.reduce(
+                    MarkdownLabelBolder.reduce(
+                        MarkdownSectionTitles.reduce(MarkdownTableReducer.reduce(item.text)),
+                    ),
                 )
-                if (item.seconds > 0) {
-                    MetaChip(icon = MetaIcons.CLOCK, label = formatDuration(item.seconds))
+            }
+            CompositionLocalProvider(LocalComposerAppendable provides true) {
+                Markdown(
+                    markdown = rendered.ifBlank { " " },
+                    modifier = Modifier.fillMaxWidth(),
+                    // 自家 scheme 在 IDE 里跳转，http(s) 交给浏览器（之前没有回调，链接点了没反应）。
+                    onUrlClick = { url -> FilePathLinks.open(project, url) },
+                    // 显式传入样式与渲染器：不依赖 Markdown 默认参数去 CompositionLocal 里找，
+                    // 免得某次 Jewel 升级/重载把文件引用退回默认行内代码样式。
+                    markdownStyling = styling,
+                    blockRenderer = renderer,
+                )
+            }
+            // 底部一行：复制整段回答（Markdown 原文）+ 可选的用量/耗时信息。
+            // 这里的复制常驻：最终回答是本轮最值得带走的内容，藏在悬停后容易找不到。
+            Spacer(Modifier.height(6.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CopyIconButton(item.text)
+                FavoriteStarButton(item.text)
+                if (item.tokens > 0 || item.seconds > 0) {
+                    TokenUsageChip(
+                        promptTokens = item.promptTokens,
+                        completionTokens = item.tokens,
+                        usage = item.usage,
+                    )
+                    if (item.seconds > 0) {
+                        MetaChip(icon = MetaIcons.CLOCK, label = formatDuration(item.seconds))
+                    }
                 }
             }
         }
@@ -8445,6 +8510,14 @@ private const val QUESTION_HIGHLIGHT_MILLIS = 1500L
 
 /** 贴底时额外下滚的距离：越界会被 LazyList 夹住，用于让高于视口的最后一项真正露到底部。 */
 private const val SCROLL_TO_BOTTOM_OVERSCROLL = 100_000f
+
+/**
+ * 贴底最多补滚几次。
+ *
+ * 一屏以上的末项一次 `scrollBy` 只能露出已测量到的部分，需要几轮「重新测量 + 再滚」；
+ * 上限用来兜住「停在列表中途」这种还能继续往下滚、但永远到底不了的情况，避免死循环。
+ */
+private const val SCROLL_TO_BOTTOM_MAX_PASSES = 8
 
 /**
  * 首次贴底的兜底等待时长。

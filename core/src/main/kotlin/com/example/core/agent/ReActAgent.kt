@@ -241,6 +241,13 @@ class ReActAgent(
         // 本轮是否执行过 ask_user（成功与否都算）：执行过就说明选择已经交到用户手里，
         // 收尾时不再补确认卡片——否则界面上会并排出现两张同类提问。
         var askedUser = false
+        // 计划没走完就交了正文：先注入一次提示让它继续（见 [UNFINISHED_PLAN_HINT]）。
+        // 只给一次机会：第二次仍不走完就把剩下的选择交给用户，否则模型可以用「说一句结论」
+        // 把框架拖进无限循环——这正是它绕过步数上限的后门。
+        var resumeHint = false
+        var resumeHinted = false
+        // 二次收尾时计划仍未走完：这一轮的正文不当作最终回答，改由框架补一张「继续执行」卡片。
+        var planAwaitingSteps = false
         // 本轮已附带的图片张数：图片每轮都随历史重发，不设上限时多次读图能把预算吃穿。
         var attachedImages = 0
         // 工具是否刚给出过结论（如 project_dependencies 零命中 = 项目模型没同步），记的是步号。
@@ -275,6 +282,8 @@ class ReActAgent(
             val hint = when {
                 forceSummary -> FORCE_SUMMARY_HINT
                 finalRound -> LAST_STEP_HINT
+                // 计划还没走完就交了正文：这一步先把「不许收尾」说清楚，还没走完就继续（见收尾分支）。
+                resumeHint -> UNFINISHED_PLAN_HINT
                 // 子代理到软上限后：不再「劝」，直接拿掉扩范围的手段（见 [convergeAfterSoftSteps]）。
                 narrowed -> CONVERGE_HINT
                 hintStep != null && steps >= hintStep -> softStepHint(stepLimit?.minus(steps), canDelegate)
@@ -287,6 +296,7 @@ class ReActAgent(
             stagnated = false
             repeatedTarget = false
             dispatchReread = 0
+            resumeHint = false
             // 历史不裁剪：全量随请求发送，前缀只增不减，缓存可以一路命中。
             // 唯一的瘦身手段是摘图片——整体超预算时才触发，且图片无法按文本裁剪。
             shedImagesUntilFit(conversation)
@@ -322,6 +332,27 @@ class ReActAgent(
             }
 
             if (toolCalls.isEmpty() || finalRound) {
+                // 计划没走完就交了正文：先补一次提示再继续，不把「说完了」当成任务结束。
+                // 这与问句无关——它可以是「已经改完三处」这类看似完整的总结；
+                // 判据只有一条：计划里还有没勾完的条目。
+                // 收尾轮（到达步数上限或判定死循环）不拦：那一轮的正文就是唯一能交出去的东西，
+                // 再拦一次只会把本轮拖成空转。
+                // 只看已批准的计划：计划刚写出、正等用户点头时，「写好了，等你确认」是正确收尾，
+                // 拦住它等于把一次正常的确认变成两轮请求。
+                if (!finalRound && planApproval == PlanApproval.APPROVED && unfinishedPlan()) {
+                    if (!resumeHinted) {
+                        resumeHinted = true
+                        resumeHint = true
+                        // 这条正文仍要进历史：下一步请求的前缀要与界面看到的一致，
+                        // 也留给模型自己参考「上一步写到哪儿了」。
+                        if (!current.content.isNullOrBlank()) {
+                            conversation.add(AiMessage(current.content))
+                        }
+                        continue
+                    }
+                    // 第二次仍不走完：不再硬拽，把剩下的选择交给用户（见收尾补卡段）。
+                    planAwaitingSteps = true
+                }
                 // 最后一轮的回复同样要进对话：否则调用方拿到的 messages 里没有这条 AIMessage，
                 // 下一轮请求的历史就会缺失上一轮的回答（多轮对话丢上下文）。
                 if (!current.content.isNullOrBlank()) {
@@ -619,6 +650,26 @@ class ReActAgent(
             )
         }
 
+        // 计划已确认、却仍有条目没勾完，模型第二次仍以一段正文收尾：不再替他决定收尾还是继续，
+        // 把选择交回用户。这一张与上面的确认卡片同形（界面按 ask_user 渲染），
+        // 但语义是「接着做 / 先停下」，所以文案与 callId 都换一份。
+        // 话说回来：没这张卡时，用户看到的是一段「已完成 A、建议下一步 B」的正文，
+        // 底下的进度卡停在 2/8——它既不是结论，也不是提问，只能再打一句话催，而打字会开新一轮任务。
+        val resumeAsked = planAwaitingSteps && stopWith == null && !askedUser && !autoAsked
+        if (resumeAsked) {
+            val arguments = resumeArguments()
+            emit(AgentStreamEvent.ToolCallStarted(ASK_USER_TOOL, arguments, RESUME_CALL_ID))
+            emit(
+                AgentStreamEvent.ToolExecuted(
+                    name = ASK_USER_TOOL,
+                    content = resumePrompt(),
+                    ok = true,
+                    arguments = arguments,
+                    callId = RESUME_CALL_ID,
+                ),
+            )
+        }
+
         emit(
             AgentStreamEvent.Complete(
                 AgentResult(
@@ -627,7 +678,7 @@ class ReActAgent(
                     steps,
                     finishReason,
                     // ask_user 这类工具结束本轮时，问题就是本轮的全部输出，没有「最终回答」是正常的。
-                    awaitingUserInput = stopWith != null || autoAsked,
+                    awaitingUserInput = stopWith != null || autoAsked || resumeAsked,
                     dispatches = dispatchCount,
                     dispatchRereads = dispatchRereads,
                 ),
@@ -1168,6 +1219,17 @@ class ReActAgent(
     }
 
     /**
+     * 计划还没走完：还有条目停在 `[ ]` / `[~]`。
+     *
+     * 只看 [PlanSummary.finished] 不够——空计划也被判成「全部完成」（空集的 `all{}` 恒为真），
+     * 而本轮根本没写过计划时那个判据毫无意义。所以先要求计划非空。
+     *
+     * 不含重写与确认状态：那份判断属于审批闸门，这里只回答「还有没有活没干完」。
+     */
+    private fun unfinishedPlan(): Boolean =
+        planItems.isNotEmpty() && !summaryOfItems(planItems).finished
+
+    /**
      * 这份计划要不要重新让用户确认。
      *
      * 两种变化算：条目变多（范围扩大），或者换成了另一片地（[planRewritten]）。
@@ -1596,11 +1658,22 @@ class ReActAgent(
             "find_references", "call_hierarchy", "git_info", SHELL_TOOL,
         )
 
-        /** 死循环或硬上限后的收尾提示：这一轮只允许写结论。 */
+/** 死循环或硬上限后的收尾提示：这一轮只允许写结论。 */
         private const val FORCE_SUMMARY_HINT =
             "本轮必须结束：工具已关闭，任何调用都不会执行。请基于已有结果直接给出最终回答，" +
                 "说明：已经确认的事实、仍未解决的问题、建议用户下一步怎么做。"
 
+        /**
+         * 计划还有条目没勾完，模型却交了正文：这一步先把它拽回来。
+         *
+         * 必须点明「不能收尾」与两个出口：只说「还有没做完的」时，模型常在下一步把同一段总结
+         * 换个说法再说一遍（实测同一份「已确认 / 建议下一步」连写两轮），于是框架白付一次请求。
+         * 也要堵住「在正文末尾问一句」那条路——那正是用户遇到「2/8 就结束」的那种收尾形态。
+         */
+        private const val UNFINISHED_PLAN_HINT =
+            "这条计划里还有未勾完的条目，本轮不能当作任务结束：要么继续执行并把推进写回 `todo_write`，" +
+                "要么用 `ask_user` 把剩下的选择交给用户。不要在正文末尾反问——正文里的问题没有可点的选项，" +
+                "用户只能打字，会被当成新一轮任务。"
         /** 收尾兜底结论里的结束原因：与步数上限区分开，模型才知道这是被判定绕圈。 */
         private const val STALLED_REASON = "判定为无效循环，停止继续调用工具"
 
@@ -1794,17 +1867,40 @@ class ReActAgent(
         private fun approvalArguments(): String =
             """{"question":"$APPROVAL_QUESTION","options":"$APPROVAL_OPTIONS"}"""
 
-        /**
+/**
          * 兜底确认卡片的工具结果正文。
          *
          * 卡片本身只用参数渲染，这段是「复制卡片」与历史回看时能看懂的那个版本，
          * 因此与 ask_user 的真实输出排成同一个形状（一句问题 + 编号选项 + 回复方式）。
          */
-        private fun approvalPrompt(): String {
-            val options = APPROVAL_OPTIONS.split('|')
+        private fun approvalPrompt(): String =
+            numberedPrompt(APPROVAL_QUESTION, APPROVAL_OPTIONS)
+
+        /**
+         * 「计划还没走完」卡片的调用 id：与确认卡片分开，界面上是两张语义不同的卡。
+         *
+         * 同 [APPROVAL_CALL_ID] 一样固定：它不进历史，也不需要与模型的 tool_call 配对。
+         */
+        private const val RESUME_CALL_ID = "plan-resume"
+
+        /** 「计划还没走完」卡片的问题与选项。 */
+        private const val RESUME_QUESTION = "这份计划的步骤还没走完，继续吗？"
+        private const val RESUME_OPTIONS = "继续执行|先停一下"
+
+        /** 「计划还没走完」卡片的参数：与 `AskUserTool` 收到的 JSON 同形。 */
+        private fun resumeArguments(): String =
+            """{"question":"$RESUME_QUESTION","options":"$RESUME_OPTIONS"}"""
+
+        /** 「计划还没走完」卡片的工具结果正文：与 [approvalPrompt] 同一形状。 */
+        private fun resumePrompt(): String =
+            numberedPrompt(RESUME_QUESTION, RESUME_OPTIONS)
+
+        /** 把「一句问题 + 用 `|` 分隔的选项」排成与 `ask_user` 输出一致的三段。 */
+        private fun numberedPrompt(question: String, options: String): String {
+            val listed = options.split('|')
                 .mapIndexed { index, option -> "${index + 1}) $option" }
                 .joinToString("\n")
-            return "$APPROVAL_QUESTION\n\n$options\n回复序号即可，也可以直接说你的想法。"
+            return "$question\n\n$listed\n回复序号即可，也可以直接说你的想法。"
         }
 
         /** explorer 刚返回、还没有据此写计划时，写操作的统一回执。 */
@@ -1859,7 +1955,7 @@ class ReActAgent(
             "start_process", "send_input", "stop_process", "run_configuration",
         )
 
-        /**
+/**
          * 同一轮里可以并发执行、结果互不干扰的工具。
          *
          * 与 [READ_ONLY_TOOLS] 分开：只读只是「不改文件」，不代表并发安全。

@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -111,18 +112,19 @@ class SubAgentDispatcherTest {
     }
 
     /**
-     * 撞上步数上限的报告要自己说出来：头部写着「完成」，实际是在收尾时被截断的。
+     * 子代理硬上限已关闭（[SubAgentType.maxSteps] 为 null）：报告永远不该出现「被截断」的说法。
      *
-     * 不说这句，编排器会按同样粒度切下一路（实测三个 explorer 全部 12/12 步、
-     * 报告看着都是完成的），于是范围超标的代价被重复付三遍。
+     * 这段提示的用途是提醒编排器范围超标、下一路要拆小；上限不存在时它只会误导，
+     * 让编排器以为探索没扫完而重复派发。
      */
     @Test
-    fun `a report that hits the step cap says it was truncated`() {
-        val capped = SubAgentResult(SubAgentType.EXPLORER, ok = true, answer = "## 摘要", steps = SubAgentType.EXPLORER.maxSteps)
-        val normal = capped.copy(steps = SubAgentType.EXPLORER.maxSteps - 1)
+    fun `a report never claims truncation when the step cap is off`() {
+        assertNull(SubAgentType.EXPLORER.maxSteps)
+        assertNull(SubAgentType.EXECUTOR.maxSteps)
 
-        assertTrue(capped.render().contains("已达到步数上限"))
-        assertFalse(normal.render().contains("已达到步数上限"))
+        val report = SubAgentResult(SubAgentType.EXPLORER, ok = true, answer = "## 摘要", steps = 12)
+
+        assertFalse(report.render().contains("已达到步数上限"))
     }
 
     /**

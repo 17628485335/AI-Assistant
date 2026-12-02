@@ -195,7 +195,7 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 - **Check Impact Before Changing a Contract**: Before editing a public method, use `call_hierarchy` to see who calls it transitively. Get exact test class names from `list_tests` instead of guessing what `run_tests` should point at. To run the project the way the user does, prefer `list_run_configurations` + `run_configuration` (keeps their env and VM options); use `start_process` only when you need to read the log.
                 - **Interactive Processes**: When a background process from `start_process` is blocked on input (`y/n`, a menu, a password), answer it with `send_input` instead of stopping and restarting it.
                 - **Clean Up Through Tools**: Remove probes and change package paths with `delete_path` / `move_path`, not `rm` / `mv` - they stay inside the project, keep the IDE in sync, and refuse ambiguous targets.
-                - **Plan, Confirm, Then Execute**: For work with three or more steps, write the plan with `todo_write` first, then confirm it with `ask_user` (question "按这个计划执行吗？", options `开始执行|先调整计划`) before touching any file; confirm once per task, not per step. Approval must come from the user - never assume it from a vague "go ahead" or from your own reading of the risk. Once confirmed, execute the steps and update `todo_write` as each one finishes: it is your only progress anchor once earlier tool results scroll out of context. When a decision genuinely belongs to the user (ambiguous requirement, several valid designs, a destructive operation), call `ask_user`; it ends the turn and waits for the answer instead of guessing. Never ask that in prose instead: a question at the end of a reply has no clickable options, and whatever the user types back is a new task rather than an answer to it. Screenshots and mockups can be read with `read_image`.
+                - **Plan, Confirm, Then Execute**: For work with three or more steps, write the plan with `todo_write` first, then confirm it with `ask_user` (question "按这个计划执行吗？", options `开始执行|先调整计划`) before touching any file; confirm once per task, not per step. Approval must come from the user - never assume it from a vague "go ahead" or from your own reading of the risk. Once confirmed, execute the steps and update `todo_write` as each one finishes: it is your only progress anchor once earlier tool results scroll out of context. When a decision genuinely belongs to the user (ambiguous requirement, several valid designs, a destructive operation), call `ask_user`; it ends the turn and waits for the answer instead of guessing. Never ask that in prose instead: a question at the end of a reply has no clickable options, and whatever the user types back is a new task rather than an answer to it. Screenshots and mockups can be read with `read_image`.$UNFINISHED_PLAN_RULE
                 - **Remember With the Tool**: When a conclusion will still matter next session - a project convention, a design decision and its reason, a pitfall that cost a debugging round, a stable preference, an environment fact - save it with `memory_write` instead of hoping it survives the context window. One entry per fact, conclusion only, the same `title` for the same topic. Never store secrets, one-off task progress, temporary files, guesses, or anything the user asked to forget, and do not restate what `Long-term Memory` already says.
                 - **Delegate Whole Steps, Keep the Decisions**: `dispatch_subagent` runs `explorer` (read-only reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed plan step: read locally, edit, then verify) in its own context and returns only the conclusion, so source dumps and build logs never enter this conversation. Every change that touches two or more files, and every broad read-only sweep - a whole-project bug hunt, an audit, mapping an unfamiliar module or dependency chain - must start with one `explorer` call per module or area instead of reading those files yourself, then run the confirmed plan step by step with `executor` and update `todo_write` from what it reports. $EXPLORER_COUNT_RULE $SINGLE_POINT_RULE A sub-agent cannot see this conversation or ask the user anything: pass the facts it needs in `context`, and keep every user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` report is input to planning, not permission to act: turn it into a step-by-step `todo_write` plan and have the user approve that plan with `ask_user` before dispatching the first `executor`. Delegate one step at a time.
             """.trimIndent()
@@ -580,6 +580,22 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                     "and whatever the user types back is a new task rather than an answer to it."
 
             /**
+             * 「计划没走完就不许收尾」：进度卡停在 2/8、正文却写了「已完成…建议下一步」。
+             *
+             * 模型把「写出一段像结论的总结」当成任务结束，而 `tool_write` 里的其余条目还挂着。
+             * 光靠提示词劝不够（框架侧还有一次注入与一张补发卡片兜底），但先在这里把规则说清：
+             * 未勾完的条目要么继续做，要么用 `ask_user` 交给用户，不能只写正文。
+             */
+            private const val UNFINISHED_PLAN_RULE: String =
+                " A plan is not finished while any of its items is still open: keep executing and updating " +
+                    "`todo_write`, or hand the remaining choice to the user with `ask_user`. Never end the turn " +
+                    "with prose while open items remain - saying what is left is not the same as finishing it."
+
+            /** 上面那条规则的锚点：用它的前半句定位，插在行尾之前。 */
+            private const val UNFINISHED_PLAN_ANCHOR: String =
+                "read with `read_image`."
+
+            /**
              * 「先列计划、确认后再执行」：旧默认那句 `**Plan and Ask**` 只要求写计划，没有审批环节，
              * 模型会边写计划边动手，用户第一次看到计划时文件已经改完了。
              *
@@ -760,6 +776,17 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 promptCodingAndToolRules = promptCodingAndToolRules.replace(
                     ASK_IN_PROSE_ANCHOR,
                     ASK_IN_PROSE_ANCHOR + ASK_IN_PROSE_RULE,
+                )
+            }
+
+            // 编码规则新增「计划没走完不许收尾」：与上面那句同一个位置（行尾 read_image 之后）。
+            // 已经写过这句（含用户自己写的）则不动；锚点不在说明这一行被改写过，也保持原样。
+            if (promptCodingAndToolRules.contains(UNFINISHED_PLAN_ANCHOR) &&
+                !promptCodingAndToolRules.contains("A plan is not finished while")
+            ) {
+                promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                    UNFINISHED_PLAN_ANCHOR,
+                    UNFINISHED_PLAN_ANCHOR + UNFINISHED_PLAN_RULE,
                 )
             }
 

@@ -645,7 +645,62 @@ class ReActAgentStreamTest {
         val executed = agent.runStream("看看这几个文件")
             .toList().filterIsInstance<AgentStreamEvent.ToolExecuted>()
 
-        assertEquals(5, executed.size)
+assertEquals(5, executed.size)
         assertTrue(executed.all { it.ok })
+    }
+
+/**
+     * 计划已确认、还有条目没勾完，模型只交正文：先注入一次提示，再给它一轮。
+     *
+     * 这是「进度卡停在 2/8、却已经给出最终回复」的直接复原：旧口径下 `toolCalls.isEmpty()`
+     * 立刻 break，摘要写得再像结论也没人问「剩下的 6 步呢」。提示只注入一次，
+     * 因此第二次仍收尾时必须停下，不能被模型拖成无限循环。
+     */
+    @Test
+    fun `open plan gets one hint before ending`() = runBlocking {
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse("先把 A 做了一半"),
+                emptyList<String>() to LlmResponse("A 已完成，建议下一步做 B"),
+            ),
+        )
+        val agent = ReActAgent(
+            client,
+            ToolRegistry(),
+            initialPlan = PlanSnapshot("[ ] a\n[ ] b", PlanApproval.APPROVED),
+        )
+
+        val events = agent.runStream("继续做").toList()
+
+        // 第一次收尾被拽回来：多付一轮请求，第二轮带着「不许收尾」的提示。
+        assertEquals(2, client.callCount)
+        assertTrue(client.requests[1].any { it.content?.contains("还有未勾完的条目") == true })
+        // 第二次仍不走完：补一张「继续执行」卡片，而不是把正文当最终回答。
+        val prompted = events.filterIsInstance<AgentStreamEvent.ToolExecuted>()
+            .filter { it.name == "ask_user" && it.callId == "plan-resume" }
+        assertEquals(1, prompted.size)
+        assertTrue(prompted.single().arguments.contains("继续执行|先停一下"))
+        assertTrue((events.last() as AgentStreamEvent.Complete).result.awaitingUserInput)
+    }
+
+    /** 计划全部勾完时照常收尾：没有「未走完」可拦，不能把正常结束也变成一张卡。 */
+    @Test
+    fun `finished plan ends without a resume prompt`() = runBlocking {
+        val client = StreamingClient(
+            listOf(emptyList<String>() to LlmResponse("都做完了")),
+        )
+        val agent = ReActAgent(
+            client,
+            ToolRegistry(),
+            initialPlan = PlanSnapshot("[x] a\n[x] b", PlanApproval.APPROVED),
+        )
+
+        val events = agent.runStream("继续做").toList()
+
+        val prompted = events.filterIsInstance<AgentStreamEvent.ToolExecuted>()
+            .filter { it.name == "ask_user" }
+        assertEquals(0, prompted.size)
+        assertEquals(1, client.callCount)
+        assertFalse((events.last() as AgentStreamEvent.Complete).result.awaitingUserInput)
     }
 }

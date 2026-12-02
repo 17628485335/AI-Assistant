@@ -9,6 +9,7 @@ import com.example.core.llm.LlmUsage
 import com.example.core.message.Message
 import com.example.core.message.Role
 import com.example.core.message.ToolCall
+import com.example.core.tool.ToolFailure
 import com.example.core.tool.ToolOutput
 import com.example.core.tool.ToolSpec
 import com.example.core.tool.ToolRegistry
@@ -327,7 +328,7 @@ class ReActAgentStreamTest {
     private fun scanRegistry(delegates: Boolean = true): ToolRegistry = ToolRegistry().apply {
         listOfNotNull(
             "search_code", "list_directory", "glob_files", "find_symbol",
-            "read_file", "apply_edit", "run_command",
+            "read_file", "apply_edit", "run_command", "git_info",
             // 子代理的工具表里没有 dispatch_subagent（见 SubAgentContext.toolsFor）。
             "dispatch_subagent".takeIf { delegates },
         )
@@ -502,6 +503,97 @@ class ReActAgentStreamTest {
         assertEquals("run_command", blocked.name)
         assertFalse(blocked.ok)
         assertTrue(blocked.content.contains("先派 explorer"))
+    }
+
+    /**
+     * `git_info` 与 shell 里的 `git` 是同一个动作，同样计数；限定到某个文件的 diff 例外。
+     *
+     * 只认 shell 等于给闸门留了一道后门：模型改用这个专用工具，`git status` / `git log`
+     * 就能无限次执行。而 `git diff -- 某个文件` 读的是指定文件，与 `read_file` 同类，
+     * 改完文件看自己的 diff 属于验证，不该被拦。
+     */
+    @Test
+    fun `git_info counts as a scan unless it is scoped to a path`() = runBlocking {
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("1", "git_info", """{"action":"status"}"""),
+                        ToolCall("2", "git_info", """{"action":"log"}"""),
+                        // 带路径的 diff：看的是指定文件，不计数。
+                        ToolCall("3", "run_command", """{"command":"git diff -- src/A.java"}"""),
+                        ToolCall("4", "git_info", """{"action":"diff","path":"src/A.java"}"""),
+                    ),
+                ),
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("5", "git_info", """{"action":"status"}"""),
+                        // 参数必须与前面的不同：完全相同的调用会先撞上「重复调用」那条路，测不到闸门。
+                        ToolCall("6", "git_info", """{"action":"log","max_lines":30}"""),
+                    ),
+                ),
+                emptyList<String>() to LlmResponse("先派 explorer 看看"),
+            ),
+        )
+        val agent = ReActAgent(client, scanRegistry())
+
+        val executed = agent.runStream("查找这个项目的bug")
+            .toList().filterIsInstance<AgentStreamEvent.ToolExecuted>()
+
+        assertEquals(6, executed.size)
+        assertTrue(executed.take(5).all { it.ok }, "带路径的 diff 不该被拦：${executed.map { it.content }}")
+        val blocked = executed.last()
+        assertEquals("git_info", blocked.name)
+        assertFalse(blocked.ok)
+        assertTrue(blocked.content.contains("先派 explorer"))
+    }
+
+    /**
+     * 派发失败（explorer 步数耗尽、没给出结论）同样解禁。
+     *
+     * 只认成功会把整轮锁死：失败时主对话必须能接着自己读——实测就是这一步之后
+     * 两次验证调用被拦，而回执还写着「explorer 已派出即刻解除」。
+     */
+    @Test
+    fun `a failed dispatch still releases the scan gate`() = runBlocking {
+        val registry = ToolRegistry().apply {
+            listOf("search_code", "list_directory", "glob_files", "find_symbol").forEach { name ->
+                register(ToolSpec(name, name)) { args ->
+                    "$name " + args.entries.joinToString { "${it.key}=${it.value}" }
+                }
+            }
+            register(ToolSpec("dispatch_subagent", "sub agent")) {
+                throw ToolFailure("explorer 没有给出完整结论（步数耗尽）")
+            }
+        }
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("1", "list_directory", """{"path":"."}"""),
+                        ToolCall("2", "search_code", """{"query":"bug"}"""),
+                        ToolCall("3", "glob_files", """{"pattern":"**/*.java"}"""),
+                        ToolCall("4", "dispatch_subagent", """{"type":"explorer","task":"扫一遍 api 模块"}"""),
+                    ),
+                ),
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("5", "find_symbol", """{"name":"Foo"}""")),
+                ),
+                emptyList<String>() to LlmResponse("自己接着看完了"),
+            ),
+        )
+        val agent = ReActAgent(client, registry)
+
+        val executed = agent.runStream("查找这个项目的bug")
+            .toList().filterIsInstance<AgentStreamEvent.ToolExecuted>()
+
+        assertEquals(5, executed.size)
+        assertFalse(executed[3].ok)
+        assertTrue(executed.last().ok, "派发失败之后主对话必须能接着自己读：${executed.last().content}")
     }
 
     /**

@@ -374,6 +374,9 @@ private fun describeRulesFile(path: String): String {
 /**
  * 完整示例：包含当前环境里可能缺失的 Git Branch / Dirty Files、Mentioned Files 与 Long-term Memory，
  * 用于说明字段顺序与取值格式，与实际生成结果无关。
+ *
+ * Diagnostics Caveat / First Step Strategy 只在「无法解析符号」类诊断存在时出现，
+ * 这个正常现场（只有 warning）里不会有，故不列出。
  */
 private val TurnContextExample = """
     <turn_context>

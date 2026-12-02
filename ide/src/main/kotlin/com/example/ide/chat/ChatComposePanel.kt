@@ -139,6 +139,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.agent.AgentStreamEvent
+import com.example.core.agent.TaskShapePolicy
 import com.example.core.agent.subagent.SubAgentRequest
 import com.example.core.agent.subagent.SubAgentType
 import com.example.core.llm.LlmClients
@@ -163,6 +164,7 @@ import com.example.core.session.StoredUsage
 import com.example.core.session.toMessage
 import com.example.core.session.toStored
 import com.example.ide.agent.AgentPoolService
+import com.example.ide.agent.DispatchSignals
 import com.example.core.context.ContextUsage
 import com.example.core.context.HistorySummarizer
 import com.example.core.context.InputGuard
@@ -1580,6 +1582,36 @@ private class ChatModel(val project: Project) {
             }
         }
         val imageUrls = imagesByRecord.mapValues { (_, pairs) -> pairs.map { it.first } }
+        // chip 的数字只有一份口径：正常轮与下面「补提」的轮走同一段代码。
+        fun applyUsage(target: UiItem.Assistant, saved: StoredUsage) {
+            target.tokens = saved.completionTokens
+            target.promptTokens = saved.promptTokens
+            target.seconds = saved.seconds
+            target.usage = saved.toLlmUsageOrNull()
+        }
+        // 一轮的收尾检查：末轮带工具调用（ask_user）时正文只落成过程说明，照原样恢复会被折进过程组、
+        // 底部的用量 chip 也消失（最后一轮的 usage 挂在带 toolCalls 的那条历史记录上，恢复时会被跳过）。
+        // 所以每轮结束时再看一眼：这轮没有任何「最终回答」，就把最后一段正文提上来。
+        // 只提「末轮自己写的那段」：早几轮的过程说明（「我先查一下」）被提成结论只会误导用户。
+        var turnHasAnswer = false
+        var lastTextItem: UiItem.Assistant? = null
+        var turnLastRound = 0
+        var turnUsage: StoredUsage? = null
+        fun settleTurn() {
+            val item = lastTextItem
+            if (item != null && !turnHasAnswer && item.round == turnLastRound) {
+                item.isFinal = true
+                turnUsage?.let { applyUsage(item, it) }
+            }
+            turnHasAnswer = false
+            lastTextItem = null
+            turnLastRound = 0
+            turnUsage = null
+        }
+        // 同一轮的同一段正文不画第二遍：过程说明与历史投影本来就是一条文本写两份，
+        // 恢复时必须按「可见一次」处理（旧版本写下的数据里两份可能都不带 toolCalls）。
+        fun textKey(round: Int, content: String): String = "$round\u0000$content"
+        val renderedTexts = HashSet<String>()
         stored.forEach { item ->
             when (item.kind) {
                 StoredMessage.KIND_THINKING ->
@@ -1596,12 +1628,21 @@ private class ChatModel(val project: Project) {
                         // 恢复落盘的变更摘要：历史轮次的折叠块与 Diff 都靠它重建。
                         it.changes = item.changes.mapNotNull { change -> change.toUi() }
                     }
-                StoredMessage.KIND_PROCESS_TEXT ->
-                    session.items += UiItem.Assistant(item.content.orEmpty(), item.round).also { it.isFinal = false }
+                StoredMessage.KIND_PROCESS_TEXT -> {
+                    val content = item.content.orEmpty()
+                    if (content.isNotBlank()) {
+                        renderedTexts += textKey(item.round, content)
+                        val assistant = UiItem.Assistant(content, item.round).also { it.isFinal = false }
+                        session.items += assistant
+                        lastTextItem = assistant
+                    }
+                }
                 else -> when (item.role) {
                     // 历史里的用户消息头部带着当轮的 turn_context：
                     // 气泡只显示原始提问，快照仍可通过「本轮上下文」展开查看。
                     Role.USER -> {
+                        // 新的一条提问就是新一轮的开头（ask_user 的回答也是）：上一轮到此归档。
+                        settleTurn()
                         val content = item.content.orEmpty()
                         // 本轮贴过的图原样恢复：名字跟着图走，重启后气泡上看到的与发送时一致。
                         val pairs = imagesByRecord[item].orEmpty()
@@ -1613,15 +1654,23 @@ private class ChatModel(val project: Project) {
                             it.context = ConversationContextBuilder.extractTurnContext(content).ifBlank { null }
                         }
                     }
-                    Role.ASSISTANT -> if (item.toolCalls.isEmpty() && !item.content.isNullOrBlank()) {
-                        // 带上轮次：轮次标题与阶段分隔线靠它对齐，也能让摘要里的模型调用次数对得上。
-                        session.items += UiItem.Assistant(item.content.orEmpty(), item.round).also { assistant ->
-                            // 落过用量的回答：把 chip 的数字原样恢复，否则重启后只剩一个光秃秃的「复制」按钮。
-                            item.usage?.let { saved ->
-                                assistant.tokens = saved.completionTokens
-                                assistant.promptTokens = saved.promptTokens
-                                assistant.seconds = saved.seconds
-                                assistant.usage = saved.toLlmUsageOrNull()
+                    Role.ASSISTANT -> {
+                        val content = item.content.orEmpty()
+                        turnLastRound = item.round
+                        // 带 toolCalls 的那条可能就是最后一轮：它的 usage 要留给本轮「补提」的那段正文。
+                        item.usage?.let { turnUsage = it }
+                        if (item.toolCalls.isEmpty() && content.isNotBlank()) {
+                            if (renderedTexts.add(textKey(item.round, content))) {
+                                // 带上轮次：轮次标题与阶段分隔线靠它对齐，也能让摘要里的模型调用次数对得上。
+                                session.items += UiItem.Assistant(content, item.round).also { assistant ->
+                                    // 落过用量的回答：把 chip 的数字原样恢复，否则重启后只剩一个光秃秃的「复制」按钮。
+                                    item.usage?.let { saved -> applyUsage(assistant, saved) }
+                                    lastTextItem = assistant
+                                    turnHasAnswer = true
+                                }
+                            } else {
+                                // 同一段文字已经作为过程说明显示过：不再画第二遍，但这一轮确实有最终回答。
+                                turnHasAnswer = true
                             }
                         }
                     }
@@ -1629,6 +1678,8 @@ private class ChatModel(val project: Project) {
                 }
             }
         }
+        // 最后一段（正在等的这一轮）也要收尾：否则末轮带 ask_user 的报告永远等不到「下一条提问」。
+        settleTurn()
         // 把每条 ask_user 与它的下一条用户消息对上：重新打开会话时，
         // 已选项依然高亮、其余选项依然禁用，而不是又变回一张待回答的卡片。
         restoreAskUserAnswers(session.items)
@@ -2650,6 +2701,14 @@ private class ChatModel(val project: Project) {
                 }
                 // 后台解析 @ 引用：只有这里可以安全地遍历工程索引（EDT 上会报 SlowOperations）。
                 val mentionPaths = mentionedPaths(project, text, mentionResolutionSnapshot)
+                // 「这一轮该不该派子代理」由框架按发送现场判定，不交给模型自行解释：
+                // agent 实例按配置缓存复用（见 AgentPoolService），策略只能每请求设置一次，
+                // 且必须赶在下面 toolSpecs() 估 token 之前——那时工具表已经被这一轮收窄过了。
+                agent.setDispatchPolicy(
+                    TaskShapePolicy.decide(
+                        DispatchSignals.shape(text, mentionPaths, editorSnapshot, project.basePath),
+                    ),
+                )
                 val processRecords = mutableListOf<StoredMessage>()
                 val roundThinking = StringBuilder()
                 val roundContent = StringBuilder()
@@ -2684,6 +2743,9 @@ private class ChatModel(val project: Project) {
                 val textFlushInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
                 // agent 手里那份 answer：流式正文被清空（工具调用轮）时用它兜底。
                 var finalAnswerFallback = ""
+                // 最后一轮产出的正文。末轮带工具调用（ask_user）时 roundContent 会被清空，
+                // 而那段文字才是用户看到的那份回答——用量与「最终回答」标记都靠它。
+                var lastRoundText = ""
                 try {
                     // 完整上下文：静态 system + 摘要 + 未摘要历史 + 本轮 user（头部带 turn_context）。
                     val assembled = ConversationContextBuilder.assemble(
@@ -2825,6 +2887,8 @@ private class ChatModel(val project: Project) {
                                         view.thinking?.let { item -> uiLater { item.text = finishedThinking } }
                                     }
                                     val finishedContent = roundContent.toString()
+                                    // 末轮带工具调用时下面会把 roundContent 清空，先把这一轮的正文留下来。
+                                    lastRoundText = finishedContent
                                     if (event.hasToolCalls) {
                                         // 有工具调用：本轮文本只是过程说明，不能当成最终返回。
                                         view.text?.let { item ->
@@ -2947,6 +3011,15 @@ private class ChatModel(val project: Project) {
                                     finalReason = event.result.finishReason
                                     finalAwaitingInput = event.result.awaitingUserInput
                                     finalAnswerFallback = event.result.answer
+                                    // 派错率埋点：派完之后又把子代理报过的文件重读一遍，
+                                    // 说明这次派发没省下上下文（一份文件付了两遍 token）。
+                                    // 不拦（结果已经产生），只记日志，便于回看策略判据该往哪边调。
+                                    if (event.result.dispatchRereads > 0) {
+                                        REQUEST_LOG.warn(
+                                            "subagent misdispatch: dispatches=${event.result.dispatches}, " +
+                                                "rereads=${event.result.dispatchRereads}, session=${session.id}",
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2977,9 +3050,17 @@ private class ChatModel(val project: Project) {
                             finalAnswer.takeIf { it.isNotBlank() }?.let { Message.assistant(it) },
                         )
                     }
+                    // 「本轮文本就是最终回答」的那条才带 chip，落盘也只存两份号码中的这一份。
+                    // 末轮带工具调用（ask_user）时正文被归成了过程说明，但它同样是用户看到的那段回答：
+                    // 不把它算进来，这一轮的用量就没人挂，重启后这段报告还会被折进过程组。
+                    // 只有 ask_user 收尾才把末轮正文当最终回答：其余清空（步数耗尽等）仍留给兜底提示。
+                    val visibleAnswerText = roundContent.toString().ifBlank { if (finalAwaitingInput) lastRoundText else "" }
+                    val answerIsFinal = visibleAnswerText.isNotBlank() && view.text != null
                     // 最终回答的用量：回复底部 chip 与落盘共用这一份数字，重启前后才对得上同一组数。
                     // 必须在 uiLater 之外算——落库紧接着就发生，写在 uiLater 里会变成「先写盘、后赋值」。
-                    val answerTokens = if (usageSeen) usageCompletion else TokenCounter.count(finalAnswer, modelName)
+                    // 估算也按「用户实际看到的那段正文」算：ask_user 收尾时 finalAnswer 是空串，
+                    // 按它估会把这一轮的补全 token 记成 0。
+                    val answerTokens = if (usageSeen) usageCompletion else TokenCounter.count(visibleAnswerText, modelName)
                     // 网关不返回 usage 时退化为本地 tiktoken 估算，明细卡片会标注「估算值」。
                     val answerPromptTokens = if (usageSeen) usagePrompt else requestEstimate
                     val answerLlmUsage = if (usageSeen) {
@@ -2995,9 +3076,6 @@ private class ChatModel(val project: Project) {
                         null
                     }
                     val answerSeconds = (System.currentTimeMillis() - view.startAt) / 1000.0
-                    // 只有「本轮文本就是最终回答」的那条才带 chip：正文靠兜底补出来的（没有流式文本）
-                    // 时界面本来就不显示，落盘也不该凭空多出一个。
-                    val answerIsFinal = roundContent.isNotBlank() && view.text != null
                     val answerStoredUsage = if (answerIsFinal) {
                         StoredUsage(
                             promptTokens = answerPromptTokens,
@@ -3022,7 +3100,10 @@ private class ChatModel(val project: Project) {
                     }
                     uiLater {
                         val answerItem = view.text
-                        if (finalAnswer.isBlank()) {
+                        // 末轮带工具调用（ask_user）时正文被归成了过程说明，但它同样是用户看到的那段回答：
+                        // 与落盘那一份对齐，标回最终回答并挂上 chip，不折进过程组。
+                        val promoteAnswer = answerIsFinal && answerItem != null
+                        if (finalAnswer.isBlank() && !promoteAnswer) {
                             if (!finalAwaitingInput) {
                                 // 模型没有产出正文：输出被思考占满、finish_reason=length，
                                 // 或最后一轮只要求了工具。给出可操作提示，避免页面看起来"卡住"。
@@ -3036,7 +3117,8 @@ private class ChatModel(val project: Project) {
                                 view.text = notice
                             }
                             // ask_user 主动收尾：问题已经作为工具卡片显示，正在等用户回答，不补提示。
-                        } else if (answerItem != null && answerItem.isFinal) {
+                        } else if (answerItem != null && (promoteAnswer || answerItem.isFinal)) {
+                            if (promoteAnswer) answerItem.isFinal = true
                             // 数字在上面已经算好：与落盘的是同一份，重启前后不会对不上。
                             answerItem.tokens = answerTokens
                             answerItem.promptTokens = answerPromptTokens
@@ -3633,11 +3715,19 @@ private val chatContentMaxWidth: Dp = 820.dp
 private val subAgentBriefMaxHeight: Dp = 220.dp
 
 /**
- * 超过这个字数才给「展开任务」：短短几句的任务本来就看全了，多一个按钮只会多一行噪音。
+ * 折叠态露出的行数：默认只看开头三行，点「展开任务」才铺开全文。
  *
- * 按字数估算而不是量高度：这里要的是一个稳定的开关，不为一次排版重新测量全文。
+ * 之前「收起」是限高 220dp + 卡片内滚动，仍然是一整块灰色文本顶在上方，
+ * 长任务一进窗口就被它的中途截断版占住。折叠到三行才是真正的收起：
+ * 先看到「它在做什么」，要细节再展开。
  */
-private const val SUB_AGENT_BRIEF_EXPAND_CHARS = 420
+private const val SUB_AGENT_BRIEF_COLLAPSED_LINES = 3
+
+/**
+ * 一段没有换行的长任务同样算「看不全」：三行等宽 11sp 约 150 个字符，
+ * 超过这个字数也要给展开入口，否则被截断的部分在折叠态永远读不到。
+ */
+private const val SUB_AGENT_BRIEF_FOLD_CHARS = 150
 
 /**
  * 折叠成一行的小卡片（总览、提问、工具、思考）共用的最小行高。
@@ -9973,10 +10063,11 @@ private class SubAgentChatModel(
         private set
 
     /**
-     * 顶部任务卡是否铺成全文。
+     * 顶部任务卡是否展开。
      *
-     * 默认收起：相关文件一多，任务原文就是几十行，铺开会把下方过程区挤没。
-     * 但收起必须留出路，否则又是一次「呈现得不完整」——头部那个「展开任务」把它换成全文。
+     * 默认折叠：只露开头几行，长任务一旦铺开就会把下方过程区挤没，一打开窗口先看到的
+     * 也应该不是任务全文。但折叠必须留出路：头部那个「展开任务」把它换成全文，
+     * 展开后仍限高、可在卡片内滚动——不能变成另一种「看不全」。
      */
     var briefExpanded by mutableStateOf(false)
 
@@ -10267,18 +10358,27 @@ private fun SubAgentScreen(
     }
 }
 
+/** 任务原文是否需要折叠入口：行数超过折叠行数，或一行就超过三行的字数。 */
+private fun subAgentBriefFoldable(text: String): Boolean =
+    text.length > SUB_AGENT_BRIEF_FOLD_CHARS ||
+        text.count { it == '\n' } >= SUB_AGENT_BRIEF_COLLAPSED_LINES
+
 /**
  * 头部：角色名 + 读写权限 + 编排器下发的**完整任务**。
  *
  * 子代理窗口是只读的：用户看不到也改不了对话，所以顶部这块灰卡就是窗口里唯一的
  * 「它被要求做什么、带着什么前提」。以前只截三行 `meta.task`（那只是任务标题的那一行），
  * 计划位置、已确认结论、相关文件与验证要求全部看不到——这就是用户说的「呈现得不完整」。
- * 这里直接读下发时那条 user 记录的原文，长则先收起（卡片内可滚），超过 [SUB_AGENT_BRIEF_EXPAND_CHARS]
- * 字数时头部还多一个「展开任务」，一键铺成全文——不能又变成另一种「看不全」。
+ * 这里直接读下发时那条 user 记录的原文，默认折叠到 [SUB_AGENT_BRIEF_COLLAPSED_LINES] 行，
+ * 头部「展开任务」一键铺开全文（限高、卡片内可滚）——默认收得干净，又不藏着读不到。
  */
 @Composable
 private fun SubAgentHeader(model: SubAgentChatModel) {
     val meta = model.meta
+    // 按钮和卡片必须看同一份全文：只在需要折叠时才出「展开任务」，否则又是一个多余的入口。
+    val briefing = model.briefing
+    val foldable = subAgentBriefFoldable(briefing)
+    val expanded = model.briefExpanded
     Column(
         Modifier
             .fillMaxWidth()
@@ -10301,10 +10401,10 @@ private fun SubAgentHeader(model: SubAgentChatModel) {
                 )
             }
             Spacer(Modifier.weight(1f))
-            // 长任务给一个「展开任务」：默认收起不是藏起来，而是把全文的入口摆在同一行。
-            if (model.briefing.length > SUB_AGENT_BRIEF_EXPAND_CHARS) {
+            // 长任务给一个「展开任务」：默认只露三行，全文的入口就摆在同一行。
+            if (foldable) {
                 BasicText(
-                    text = if (model.briefExpanded) "收起任务" else "展开任务",
+                    text = if (expanded) "收起任务" else "展开任务",
                     style = TextStyle(fontSize = 11.sp, color = accentColor),
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
@@ -10316,7 +10416,6 @@ private fun SubAgentHeader(model: SubAgentChatModel) {
             if (model.running) PolishingSpinner(accentColor, 10.dp)
         }
         Spacer(Modifier.height(6.dp))
-        val briefing = model.briefing
         if (briefing.isBlank()) {
             // 自动打开发生在 header 落盘之前：先说清在等什么，不要留一块空白。
             BasicText(
@@ -10325,18 +10424,16 @@ private fun SubAgentHeader(model: SubAgentChatModel) {
             )
             return@Column
         }
-        // 卡片自己滚：任务再长也只占 220dp，下方过程区始终有位置；展开后换回全文高度。
+        // 折叠态只有几行；展开后仍限高、卡片内滚动：长任务不会把下方过程区挤没。
         val briefScroll = rememberScrollState()
         Box(
             Modifier
                 .fillMaxWidth()
                 .then(
-                    if (model.briefExpanded) {
-                        Modifier
+                    if (expanded) {
+                        Modifier.heightIn(max = subAgentBriefMaxHeight).verticalScroll(briefScroll)
                     } else {
                         Modifier
-                            .heightIn(max = subAgentBriefMaxHeight)
-                            .verticalScroll(briefScroll)
                     },
                 )
                 .clip(RoundedCornerShape(8.dp))
@@ -10346,6 +10443,9 @@ private fun SubAgentHeader(model: SubAgentChatModel) {
         ) {
             BasicText(
                 text = briefing,
+                // 折叠态只露开头几行，超出部分用省略号收尾；展开后不限制行数。
+                maxLines = if (expanded) Int.MAX_VALUE else SUB_AGENT_BRIEF_COLLAPSED_LINES,
+                overflow = TextOverflow.Ellipsis,
                 // 等宽：下发的是 `## 任务` / `## 相关文件` 这类纯文本结构，等宽下层级看得清。
                 style = TextStyle(
                     fontSize = 11.sp,

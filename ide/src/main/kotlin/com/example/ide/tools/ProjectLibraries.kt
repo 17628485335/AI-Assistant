@@ -21,15 +21,24 @@ internal object ProjectLibraries {
     /** 加库/切分支改构建文件后最多 30 秒可见：既不会读到太旧的结论，也不必每次都过一遍项目模型。 */
     private const val TTL_MILLIS = 30_000L
 
+    /**
+     * 空结果的缓存时间。
+     *
+     * 空 roots 是**瞬时状态**（项目模型还没导入完时 collect 就是空的），不是一个结论。
+     * 按 30 秒缓存会让「稍等几秒后重试」永远拿到同一份空结果——实测两次调用间隔 4.7 秒，
+     * 第二次照样回「索引还没就绪」。所以空结果只挡一下抖动，下次调用就重新采集。
+     */
+    private const val EMPTY_TTL_MILLIS = 500L
+
     @Volatile private var cache: List<LibraryRoot> = emptyList()
     @Volatile private var cachedAt = 0L
     @Volatile private var cachedFor: Project? = null
 
     fun roots(project: Project): List<LibraryRoot> {
         val now = System.currentTimeMillis()
-        if (cachedFor === project && now - cachedAt < TTL_MILLIS) return cache
+        if (cachedFor === project && now - cachedAt < ttlOf(cache)) return cache
         return synchronized(this) {
-            if (cachedFor !== project || System.currentTimeMillis() - cachedAt >= TTL_MILLIS) {
+            if (cachedFor !== project || System.currentTimeMillis() - cachedAt >= ttlOf(cache)) {
                 cache = collect(project)
                 cachedFor = project
                 cachedAt = System.currentTimeMillis()
@@ -37,6 +46,10 @@ internal object ProjectLibraries {
             cache
         }
     }
+
+    /** 空结果几乎不缓存：它只说明「这一刻项目模型还没就绪」，下一次调用应该重新看一遍。 */
+    private fun ttlOf(current: List<LibraryRoot>): Long =
+        if (current.isEmpty()) EMPTY_TTL_MILLIS else TTL_MILLIS
 
     private fun collect(project: Project): List<LibraryRoot> = runCatching {
         ReadAction.compute<List<LibraryRoot>, RuntimeException> {

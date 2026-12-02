@@ -5,6 +5,7 @@ import com.example.core.tool.ToolMeta
 import com.example.core.tool.ToolParam
 import com.example.core.tool.ToolParamType
 import com.example.core.tool.ToolParams
+import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.codeInsight.daemon.impl.DaemonCodeAnalyzerImpl
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.application.ApplicationManager
@@ -16,12 +17,13 @@ import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.psi.PsiDocumentManager
+import com.intellij.psi.PsiManager
 
 /**
  * 读取 IDE 的实时诊断（编译错误 / 警告）。
  *
- * 数据源是 daemon 已经算好的高亮，所以只在文件被打开过、且 daemon 跑完时才有结果；
- * 传 path 时会短暂打开该文件并轮询等待一次分析，避免"改完代码看不到错误"。
+ * 数据源是 daemon 已经算好的高亮，所以只在文件被打开过、且这一轮分析跑完时才有结果；
+ * 传 path 时会短暂打开该文件并等 daemon 跑完这一轮，避免"改完代码看不到错误"。
  */
 @Suppress("UnstableApiUsage")
 @ToolMeta(
@@ -57,7 +59,9 @@ class ReadDiagnosticsTool(private val project: Project) {
         var unavailable = 0
         var clean = 0
         files.forEach { file ->
-            val reason = unavailableReason(file)
+            // 先确认「能分析」，再等 daemon 真把这一轮跑完：只读现成高亮不够——
+            // 文件刚打开/刚改完时高亮还是空的，而空列表会被当成「没有错误」。
+            val reason = unavailableReason(file) ?: awaitAnalysis(file)
             if (reason != null) {
                 unavailable++
                 blocks.appendLine("## ${relative(file)}: ⚠ 诊断不可用 — $reason")
@@ -84,8 +88,8 @@ class ReadDiagnosticsTool(private val project: Project) {
                 )
 
                 total == 0 -> append(
-                    "无问题：已检查 $analyzed 个文件（severity=$severity）。" +
-                        "daemon 可能尚未分析完；若刚改完文件，可稍后重试或跑 run_tests 做编译验证。" +
+                    "无问题：已检查 $analyzed 个文件（severity=$severity），IDE 分析已完成（daemon 空闲后读的高亮）。" +
+                        "这只说明没有解析/编译级错误，不等于行为正确——要验证行为请跑 run_tests。" +
                         if (unavailable > 0) "另有 $unavailable 个文件无法分析（见上）。" else "",
                 )
 
@@ -120,6 +124,62 @@ class ReadDiagnosticsTool(private val project: Project) {
     private fun openFiles(): List<VirtualFile> =
         FileEditorManager.getInstance(project).openFiles.filter { !it.isDirectory }
 
+    /**
+     * 打开文件并等 daemon 把这一轮分析跑完；等不到就返回原因。
+     *
+     * 为什么必须等：高亮是 daemon 算完才有的，文件刚打开或刚改完时它是空列表。
+     * 直接把空列表当成「没有错误」，模型就会把「已检查 1 个文件、无问题」写进最终回答
+     *（实测就是这样给出了一份假阴性的验证结论）。预算内没跑完则报「不可用」——
+     * 说不知道，比给一个错的结论安全。
+     */
+    private fun awaitAnalysis(file: VirtualFile): String? {
+        if (runReadAction { FileDocumentManager.getInstance().getDocument(file) } == null) {
+            return "拿不到文档模型（文件未被 IDE 加载）"
+        }
+        // 已经开着的文件由 daemon 自己负责重算，这里只需等它空闲；新打开的要显式排队。
+        if (!isOpen(file)) {
+            runCatching {
+                ApplicationManager.getApplication().invokeAndWait {
+                    FileEditorManager.getInstance(project).openFile(file, false)
+                    // commit 需要 EDT，跟随 openFile 一起做。
+                    PsiDocumentManager.getInstance(project).commitAllDocuments()
+                }
+            }
+            restartAnalysis(file)
+        }
+        val deadline = System.currentTimeMillis() + ANALYSIS_BUDGET_MILLIS
+        while (System.currentTimeMillis() < deadline) {
+            if (!analysisBusy()) return null
+            Thread.sleep(POLL_MILLIS)
+        }
+        return if (analysisBusy()) {
+            "daemon 在 ${ANALYSIS_BUDGET_MILLIS / 1000} 秒内没有分析完，高亮还不完整，这次不能当「没有错误」"
+        } else {
+            null
+        }
+    }
+
+    /** 让 daemon 重新分析这个文件：后台打开的文件不会自己排队，不等它只能读到上一次的结果。 */
+    private fun restartAnalysis(file: VirtualFile) {
+        val psi = runReadAction { PsiManager.getInstance(project).findFile(file) } ?: return
+        runCatching {
+            ApplicationManager.getApplication().invokeAndWait {
+                DaemonCodeAnalyzer.getInstance(project).restart(psi)
+            }
+        }
+    }
+
+    /**
+     * daemon 是否还在忙（含「已排队、还没开始」）。
+     *
+     * 只看 `isRunning()` 会在一开始就判成「已完成」，那时高亮还是空的——
+     * 这正是虚假的「无问题」的来源。
+     */
+    private fun analysisBusy(): Boolean {
+        val analyzer = DaemonCodeAnalyzer.getInstance(project)
+        return (analyzer as? DaemonCodeAnalyzerImpl)?.isRunningOrPending() ?: analyzer.isRunning()
+    }
+
     private fun resolveVirtualFile(cwd: String?, path: String): VirtualFile? {
         val local = ToolPaths.resolveFile(project, cwd, path, mustExist = false)
         return VirtualFileManager.getInstance().refreshAndFindFileByNioPath(local)
@@ -135,23 +195,9 @@ class ReadDiagnosticsTool(private val project: Project) {
     private fun diagnosticsOf(file: VirtualFile, severity: String, maxItems: Int): List<String> {
         // 工具运行在后台线程：文档模型与 daemon 高亮都属于模型访问，必须包在 read action 里，
         // 否则抛 "Read access is allowed from inside read-action only"。
+        // 打开与等待已在 [awaitAnalysis] 里做完，这里只读已经算好的高亮。
         val document = runReadAction { FileDocumentManager.getInstance().getDocument(file) }
             ?: return emptyList()
-        // 文件没被打开过时 daemon 不会分析它；短暂打开并轮询，拿到结果就返回。
-        if (!isOpen(file)) {
-            runCatching {
-                ApplicationManager.getApplication().invokeAndWait {
-                    FileEditorManager.getInstance(project).openFile(file, false)
-                    // commit 需要 EDT，跟随 openFile 一起做。
-                    PsiDocumentManager.getInstance(project).commitAllDocuments()
-                }
-            }
-            // 轮询等待 daemon 产出高亮，最多约 1 秒；拿到就提前结束。
-            for (attempt in 0 until 8) {
-                Thread.sleep(120)
-                if (runReadAction { DaemonCodeAnalyzerImpl.getHighlights(document, null, project) }.isNotEmpty()) break
-            }
-        }
 
         val wanted = when (severity) {
             "error" -> setOf(HighlightSeverity.ERROR)
@@ -178,6 +224,15 @@ class ReadDiagnosticsTool(private val project: Project) {
     private companion object {
         /** daemon 会做语言级分析的源码类型；其它扩展名的「无问题」不可信。 */
         val SOURCE_EXTENSIONS = setOf("java", "kt", "kts", "groovy", "scala")
+
+        /**
+         * 等分析完成的预算：IDE 分析不是即时行为，改完文件常常要跑几秒。
+         *
+         * 宁可等，也不要拿着半成品高亮回一句「无问题」——那个结论会被写进最终回答当验证依据。
+         */
+        private const val ANALYSIS_BUDGET_MILLIS = 6_000L
+
+        private const val POLL_MILLIS = 100L
 
         /** 诊断输出上限：问题清单再长也不会超过这个量级，超出说明该缩小到单个文件。 */
         const val DIAGNOSTICS_MAX_CHARS = 8_000

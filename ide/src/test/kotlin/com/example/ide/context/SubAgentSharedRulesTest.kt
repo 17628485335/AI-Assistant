@@ -35,4 +35,17 @@ class SubAgentSharedRulesTest {
         // 交付格式由每种类型自己的提示词定义，主对话的排版要求插进去只会互相打架。
         assertFalse(shared.contains("<output_format>"))
     }
+
+    /**
+     * 共享段与主对话同源：子代理拿到的必须是设置里那份最新文案，而不是另一套手写副本。
+     *
+     * 比具体句子：折叠策略与 turn_context 字段清单刚对齐过实现，若子代理侧还停在旧描述，
+     * 它就会按「更早的历史已被丢弃」来理解自己看到的上下文。
+     */
+    @Test
+    fun `shared sections are the current defaults`() {
+        assertTrue(shared.contains("passes 90% of the window"))
+        assertTrue(shared.contains("`Diagnostics Caveat`"))
+        assertTrue(shared.contains("`First Step Strategy`"))
+    }
 }

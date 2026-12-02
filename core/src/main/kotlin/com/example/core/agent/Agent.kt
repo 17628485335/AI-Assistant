@@ -18,6 +18,14 @@ interface Agent {
     fun setRetryListener(listener: ((LlmRetryNotice) -> Unit)?) {}
 
     /**
+     * 设置本轮是否授予 `dispatch_subagent`（取值见 [DispatchPolicy]）。
+     *
+     * 每轮请求前由宿主按任务形状设置，与 [setRetryListener] 同一口径。
+     * 默认空实现：不派子代理的 Agent（子代理自己、测试替身）直接忽略。
+     */
+    fun setDispatchPolicy(policy: DispatchPolicy) {}
+
+    /**
      * 让当前这一轮尽快停下。
      *
      * 默认空实现：不持有外部连接的 Agent（测试替身）无需实现。

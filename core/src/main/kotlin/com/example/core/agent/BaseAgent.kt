@@ -61,7 +61,16 @@ abstract class BaseAgent(
         client.chat(messages, tools.map { it.spec }, onToken)
 
     protected fun chatStream(messages: List<Message>): Flow<LlmStreamEvent> =
-        client.chatStream(messages, tools.map { it.spec })
+        chatStream(messages, tools.map { it.spec })
+
+    /**
+     * 指定工具表的一轮请求：传空表就是「这一轮不允许调用任何工具」。
+     *
+     * 收尾轮必须走这条口子，而不是只靠提示词劝阻：实测子代理第 12 步被提示「不要再调用工具」后
+     * 仍在要 search_code / read_file，正文为空——正文一空，上层就把十几步的取证判成「没有结论」。
+     */
+    protected fun chatStream(messages: List<Message>, toolSpecs: List<ToolSpec>): Flow<LlmStreamEvent> =
+        client.chatStream(messages, toolSpecs)
 
     protected fun executeTool(call: ToolCall): ToolResult =
         // 调用 id 一并传下去：需要「我是哪一次调用」的工具从 ToolCallScope 取

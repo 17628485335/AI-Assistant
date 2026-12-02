@@ -24,9 +24,11 @@ class ReActAgentTest {
     private class FakeClient(private val responses: List<LlmResponse>) : LlmClient {
         var callCount = 0
         val receivedMessages = mutableListOf<List<Message>>()
+        val receivedTools = mutableListOf<List<ToolSpec>>()
 
         override fun chat(messages: List<Message>, tools: List<ToolSpec>, onToken: (String) -> Unit): LlmResponse {
             receivedMessages.add(messages.toList())
+            receivedTools.add(tools.toList())
             return responses.getOrNull(callCount++) ?: LlmResponse("done")
         }
     }
@@ -185,6 +187,79 @@ class ReActAgentTest {
 
         assertEquals(3, result.steps)
         assertEquals(3, client.callCount)
+    }
+
+    /**
+     * 收尾轮不下发任何工具：只靠提示词劝不住。
+     *
+     * 实测 explorer 第 12 步的 thinking 是「system hint says enough info, but let me do a couple
+     * final targeted reads」，正文为空又继续要 search_code / read_file——这一轮的调用不会执行，
+     * 于是子代理交回空结论被判失败，前 11 步的取证全丢。从协议层拿掉工具表，模型只能写文本。
+     */
+    @Test
+    fun `final round is requested without tools`() {
+        val registry = ToolRegistry()
+        registry.register(ToolSpec("read_file", "read a file", mapOf("path" to ToolSpec.ParameterSpec()))) { "内容" }
+        val client = FakeClient(
+            List(6) { i -> LlmResponse("", listOf(ToolCall("$i", "read_file", """{"path":"A.kt"}"""))) },
+        )
+        val agent: Agent = ReActAgent(client, registry, maxSteps = 3)
+
+        agent.run("question")
+
+        // 前两步照常带着工具表，第三步（收尾）清空，并在正文尾声明「工具已关闭」。
+        assertTrue(client.receivedTools[0].isNotEmpty())
+        assertTrue(client.receivedTools[1].isNotEmpty())
+        assertTrue(client.receivedTools[2].isEmpty())
+        assertTrue(client.receivedMessages[2].any { it.content?.contains("本轮工具已关闭") == true })
+    }
+
+    /**
+     * 软上限提示要写出剩余步数。
+     *
+     * 只说「已经很多步」时模型会按原节奏继续读（实测第 8 步收到提示后仍读到第 12 步）；
+     * 把「还剩几步、用完只能写结论」写出来，它才开始收敛。
+     */
+    @Test
+    fun `soft step hint carries the remaining step count`() {
+        val registry = ToolRegistry()
+        registry.register(ToolSpec("read_file", "read a file", mapOf("path" to ToolSpec.ParameterSpec()))) { args ->
+            // 每轮输出都不同，避开「无收获」判定，否则提示会提前变成强制收尾。
+            "文件内容：${args["path"]} —— 这里是一段足够长的正文，用来避开输出指纹去重。"
+        }
+        val client = FakeClient(
+            // 路径用字母而不是数字：数字会被结果指纹归一化抹掉，两轮就变成「同一份输出」。
+            List(8) { i -> LlmResponse("", listOf(ToolCall("$i", "read_file", """{"path":"F${('a' + i)}.kt"}"""))) },
+        )
+        val agent: Agent = ReActAgent(client, registry, maxSteps = 12, softSteps = 8)
+
+        agent.run("question")
+
+        // 第 8 步的请求（下标 7）带软上限提示：距硬上限 12 步还剩 4 步。
+        assertTrue(client.receivedMessages[7].any { it.content?.contains("还剩 4 步") == true })
+    }
+
+    /**
+     * 收尾轮正文为空时用已执行的工具清单兜底。
+     *
+     * 子代理的成败就看 answer 是否为空（`ExplorerSubAgent.report`）：空串会把十几步的取证
+     * 一起丢掉，编排器连「看过哪里」都问不出来。兜底只交回工具名与目标，不伪造结论。
+     */
+    @Test
+    fun `summarizes executed tools when the final round has no text`() {
+        val registry = ToolRegistry()
+        registry.register(ToolSpec("read_file", "read a file", mapOf("path" to ToolSpec.ParameterSpec()))) { "内容" }
+        val client = FakeClient(
+            List(6) { i -> LlmResponse("", listOf(ToolCall("$i", "read_file", """{"path":"A.kt"}"""))) },
+        )
+        val agent: Agent = ReActAgent(client, registry, maxSteps = 3)
+
+        val result = agent.run("question")
+
+        assertTrue(result.answer.contains("框架补写"))
+        assertTrue(result.answer.contains("read_file A.kt"))
+        // 收尾轮的调用不执行：assistant 里带 tool_calls 却没有对应的 tool 结果，网关会判 400。
+        assertEquals(2, result.messages.count { it.role == Role.TOOL })
     }
 
     @Test

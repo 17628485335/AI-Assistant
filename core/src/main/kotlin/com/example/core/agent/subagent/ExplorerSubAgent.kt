@@ -14,14 +14,28 @@ class ExplorerSubAgent : SubAgentStrategy {
     override val type: SubAgentType = SubAgentType.EXPLORER
 
     override fun report(trace: SubAgentTrace): SubAgentResult {
-        if (trace.answer.isBlank()) {
-            return SubAgentResult.failed(type, "explorer 没有给出结论（步数耗尽或最后一次请求失败），请缩小任务范围再派一次", trace.steps)
+        if (trace.answer.isNotBlank()) {
+            return SubAgentResult(
+                type = type,
+                ok = true,
+                answer = trace.answer,
+                steps = trace.steps,
+            )
         }
+        // 步数耗尽时最后一条消息常常只剩思考（正文为空）：整轮判成「没有结论」会把前面十几步
+        // 读到的入口全丢掉，主对话只能从零再派一次。把已经扫过的范围带回主线，
+        // 下一路就能从缺口接着走（见 SubAgentTrace.partialReport）。
+        val partial = trace.partialReport()
         return SubAgentResult(
             type = type,
-            ok = true,
-            answer = trace.answer,
+            ok = false,
+            answer = partial,
             steps = trace.steps,
+            failure = if (partial.isEmpty()) {
+                "explorer 没有给出结论（步数耗尽或最后一次请求失败），请缩小任务范围再派一次"
+            } else {
+                "explorer 没有给出完整结论（步数耗尽或最后一次请求只返回了思考），下面是已经读到的线索"
+            },
         )
     }
 
@@ -69,7 +83,9 @@ class ExplorerSubAgent : SubAgentStrategy {
             ## 风险与待确认
             - 需要用户决定的事、读不到的区域、可能的破坏性影响
 
-            最后一条消息只放这份报告，不要再调用任何工具。
+            最后一条消息只放这份报告，不要再调用任何工具。若剩下的步数已经不多，
+            优先交出已确认的现状与关键路径，把没读到的区域写进「风险与待确认」——
+            不要为了补齐小节再开一轮检索，收尾轮的任何工具调用都不会执行。
         """.trimIndent()
     }
 }

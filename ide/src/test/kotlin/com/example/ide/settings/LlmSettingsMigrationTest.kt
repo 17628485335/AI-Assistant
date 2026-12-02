@@ -99,4 +99,171 @@ class LlmSettingsMigrationTest {
         // 只补一次：结尾句仍然是原来的，不能因为重复跑迁移而堆两份。
         assertEquals(1, Regex("Count Them").findAll(state.promptCodingAndToolRules).count())
     }
+
+    // -----------------------------------------------------------------------
+    // 扫描预算与单点豁免：提示词口径必须与框架闸门一致
+    // -----------------------------------------------------------------------
+
+    /** 旧句把 `read_file` 也算成侦察，而框架的 SCAN_TOOLS 从来不数它：两边口径不一，模型会按更严的那句行事。 */
+    private val legacyScanCounter =
+        "Count Them: three reconnaissance calls into one turn (read_file, search_code, " +
+            "list_directory, glob_files - or the same thing through `run_command`: grep, rg, find, " +
+            "git log/diff) without a single `dispatch_subagent` means the next " +
+            "action is one `explorer` dispatch, not a fourth read - the harness refuses the " +
+            "fourth scan of that kind, shell included. If the scope is unclear, do not read to find out: cut " +
+            "one directory or module, write that boundary into `task`, and let the report " +
+            "tell you what else to look at."
+
+    /** 默认值必须说清「读已定位的文件不算侦察」，否则单文件问题也会被推去派 explorer。 */
+    @Test
+    fun `default rules no longer count reading as reconnaissance`() {
+        val rules = LlmSettings.State().promptCodingAndToolRules
+
+        assertFalse(rules.contains("(read_file, search_code"))
+        assertTrue(rules.contains("Reading a file you have already located is not"))
+        assertTrue(rules.contains("`search_code`, `list_directory`, `glob_files`, `find_symbol`, `git_info`"))
+    }
+
+    /** 已经存过的旧句要整段换掉，而不是在旁边再补一句相反的。 */
+    @Test
+    fun `upgrades the scan counter that counted reads`() {
+        val state = LlmSettings.State().apply {
+            promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                "Count Them: three reconnaissance calls into one turn (`search_code`, `list_directory`, " +
+                    "`glob_files`, `find_symbol`, `git_info` - or the same thing through `run_command`: grep, rg, " +
+                    "find, ls, git log/diff) before you have dispatched an `explorer` means the next " +
+                    "action is one dispatch, not a fourth scan - the harness refuses the " +
+                    "fourth of that kind, shell included. Reading a file you have already located is not " +
+                    "reconnaissance and does not spend that budget: read it, answer, and stop. If the scope is " +
+                    "unclear, do not scan to find out: cut " +
+                    "one directory or module, write that boundary into `task`, and let the report " +
+                    "tell you what else to look at.",
+                legacyScanCounter,
+            )
+        }
+        assertTrue(state.promptCodingAndToolRules.contains("(read_file, search_code"))
+
+        state.migrateLegacy()
+
+        val rules = state.promptCodingAndToolRules
+        assertFalse(rules.contains("(read_file, search_code"))
+        assertEquals(1, Regex("Count Them").findAll(rules).count())
+    }
+
+    /** 单点豁免（框架判窄时不给工具）也要补进旧配置，而且只能有一份。 */
+    @Test
+    fun `adds the single point exemption once`() {
+        val state = LlmSettings.State().apply {
+            promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                "The other direction matters just as much: a single-point question - one class, one method, " +
+                    "one file the user already pointed at, no cross-file change - is answered in this " +
+                    "conversation, not delegated. That call is made for you: on a narrow turn the harness " +
+                    "simply does not put `dispatch_subagent` in your tool list, so read the file and answer " +
+                    "instead of sweeping the module to justify a dispatch that is not available.",
+                "",
+            )
+        }
+        assertFalse(state.promptCodingAndToolRules.contains("single-point question"))
+
+        state.migrateLegacy()
+        state.migrateLegacy()
+
+        assertEquals(1, Regex("single-point question").findAll(state.promptCodingAndToolRules).count())
+    }
+
+    // -----------------------------------------------------------------------
+    // turn_context 描述与实现对齐：折叠策略 + 诊断字段
+    // -----------------------------------------------------------------------
+
+    private val staleRetention =
+        "When the context exceeds the budget, the oldest whole turns are folded away and a short omission " +
+            "note is inserted right after the system prompt."
+
+    private val currentRetention =
+        "Once one request's measured usage passes 90% of the window, the earlier whole turns are compacted " +
+            "into a single `<conversation_summary>` System block placed right after the static prompt, and the " +
+            "two most recent turns stay verbatim (one when that is all there is) - this compaction is the only " +
+            "rewrite of the history. There is no separate omission note, and the new summary replaces the " +
+            "previous one instead of stacking."
+
+    private val diagnosticFields =
+        "`Diagnostics Caveat` (a note that unresolvable-symbol errors are often a stale IDE project model " +
+            "rather than broken code; only when such diagnostics exist), `First Step Strategy` (what to do " +
+            "first about them - check the module classpath with `project_dependencies`; only when such " +
+            "diagnostics exist), "
+
+    /** 默认值必须写实现真实的折叠策略：旧句（丢最早整轮 + 省略说明）已不成立。 */
+    @Test
+    fun `default context rules describe the summarizer`() {
+        val rules = LlmSettings.State().promptContextAndTokenDiscipline
+
+        assertTrue(rules.contains("passes 90% of the window"))
+        assertTrue(rules.contains("<conversation_summary>"))
+        assertFalse(rules.contains(staleRetention))
+        // 诊断字段清单：两个只在「无法解析符号」时出现的字段不能漏。
+        assertTrue(rules.contains("`Diagnostics Caveat`"))
+        assertTrue(rules.contains("`First Step Strategy`"))
+    }
+
+    /** 已经保存过的旧描述要换成新描述，否则手头配置会一直按旧机制理解上下文。 */
+    @Test
+    fun `upgrades the stale retention description`() {
+        val state = LlmSettings.State().apply {
+            promptContextAndTokenDiscipline =
+                promptContextAndTokenDiscipline.replace(currentRetention, staleRetention)
+        }
+        assertTrue(state.promptContextAndTokenDiscipline.contains(staleRetention))
+
+        state.migrateLegacy()
+
+        assertTrue(state.promptContextAndTokenDiscipline.contains("passes 90% of the window"))
+        assertFalse(state.promptContextAndTokenDiscipline.contains("a short omission note is inserted"))
+    }
+
+    /** 旧字段清单里没有诊断两项：按锚点插入一次，重复跑迁移不会堆两份。 */
+    @Test
+    fun `adds the diagnostics fields to an older field list`() {
+        val state = LlmSettings.State().apply {
+            promptContextAndTokenDiscipline =
+                promptContextAndTokenDiscipline.replace(diagnosticFields, "")
+        }
+        assertFalse(state.promptContextAndTokenDiscipline.contains("Diagnostics Caveat"))
+
+        state.migrateLegacy()
+        state.migrateLegacy()
+
+        val rules = state.promptContextAndTokenDiscipline
+        assertTrue(rules.contains(diagnosticFields))
+        assertEquals(1, Regex("Diagnostics Caveat").findAll(rules).count())
+        // 新字段插在诊断与 Selected Code 之间，顺序不能乱到清单末尾。
+        assertTrue(rules.indexOf("First Step Strategy") < rules.indexOf("Selected Code"))
+    }
+
+    /** 最老一代（旧折叠策略 + 无诊断字段）要一次升到位，不能只升一半。 */
+    @Test
+    fun `upgrades the oldest turn context section all the way`() {
+        val state = LlmSettings.State().apply {
+            promptContextAndTokenDiscipline = promptContextAndTokenDiscipline
+                .replace(currentRetention, staleRetention)
+                .replace(diagnosticFields, "")
+        }
+
+        state.migrateLegacy()
+
+        val rules = state.promptContextAndTokenDiscipline
+        assertFalse(rules.contains(staleRetention))
+        assertTrue(rules.contains("passes 90% of the window"))
+        assertTrue(rules.contains(diagnosticFields))
+    }
+
+    /** 用户自己写的 turn_context 说明一字不动：锚点不在就不升级。 */
+    @Test
+    fun `hand written turn context notes are left untouched`() {
+        val custom = "- **Retention Policy**: 我们自己只保留 6 轮，不用摘要，也别插省略说明。"
+        val state = LlmSettings.State().apply { promptContextAndTokenDiscipline = custom }
+
+        state.migrateLegacy()
+
+        assertEquals(custom, state.promptContextAndTokenDiscipline)
+    }
 }

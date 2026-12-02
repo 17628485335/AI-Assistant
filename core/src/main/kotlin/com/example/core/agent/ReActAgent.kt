@@ -16,8 +16,10 @@ import com.example.core.message.Message
 import com.example.core.message.Role
 import com.example.core.message.ToolCall
 import com.example.core.message.ToolMessage
+import com.example.core.tool.Tool
 import com.example.core.tool.ToolRegistry
 import com.example.core.tool.ToolResult
+import com.example.core.tool.ToolSpec
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -39,6 +41,14 @@ class ReActAgent(
     maxSteps: Int? = null,
     /** 软上限：到这一步先注入「请收敛」提示，不强制结束；应小于等于 [maxSteps]。 */
     softSteps: Int? = null,
+    /**
+     * 到软上限后收窄工具表：只留精读类工具，不再放行「扩范围」的那几个。
+     *
+     * 只给子代理用（explorer 12 步、软上限 8）：「请收敛」这句话对它是背景音，实测它会把
+     * 剩下的步数继续花在 search / find 上，到硬上限被截断，十几步读到的入口只剩一段残报告。
+     * 收窄工具表是它读得懂的信号：想再扩范围就没有工具可用，只能把已读到的东西写成结论。
+     */
+    private val convergeAfterSoftSteps: Boolean = false,
     /** true = Chat 模式：只读工具可用，写入/执行类工具直接拒绝，而不是靠提示词自觉。 */
     private val readOnlyTools: Boolean = false,
     /**
@@ -76,7 +86,29 @@ class ReActAgent(
      * 对它拦下来只会给出一个它做不到的指令，把 explorer 卡在第四次扫描上——
      * 而扫描正是它的工作。没有这个工具就当闸门不存在。
      */
-    private val canDelegate: Boolean = tools.any { it.spec.name == DISPATCH_SUBAGENT_TOOL }
+    private val hasDelegateTool: Boolean = tools.any { it.spec.name == DISPATCH_SUBAGENT_TOOL }
+
+    /**
+     * 本轮是否允许派子代理。
+     *
+     * 与「工具表里有没有」分开：工具是常驻的，但简单任务这一轮根本不该派
+     *（见 [DispatchPolicy]、[TaskShapePolicy]），而扫描闸门必须跟着一起失效——
+     * 禁了派发还拦第 4 次扫描，等于给模型一个它做不到的指令。
+     */
+    @Volatile
+    private var dispatchPolicy: DispatchPolicy = DispatchPolicy.ALLOWED
+
+    private val canDelegate: Boolean get() = hasDelegateTool && dispatchPolicy == DispatchPolicy.ALLOWED
+
+    /**
+     * 设置本轮的派发策略；每次请求前由宿主设置，与 [setRetryListener] 同一口径。
+     *
+     * 不能放进构造器：agent 按「模型配置 + 只读」缓存（见 AgentPoolService），
+     * 同一个实例会连着服务多条任务，构造期固定的策略到了下一轮就是上一轮任务的结论。
+     */
+    override fun setDispatchPolicy(policy: DispatchPolicy) {
+        dispatchPolicy = policy
+    }
 
     /**
      * 已执行过的写/执行类调用（key = 工具名 + 参数）。
@@ -185,6 +217,14 @@ class ReActAgent(
         var steps = 0
         var answer = ""
         var finishReason: String? = null
+        // 子代理报告里列出的文件名（小写）：用来发现「派完又自己重读同一批文件」。
+        // 派发本身不是错误，但「派完再读一遍」说明这一派白付了一份上下文，值得直接纠正。
+        val reportedFiles = HashSet<String>()
+        // 本轮派发次数与派发后重读次数：随结果回给宿主做性价比埋点（见 [AgentResult]）。
+        var dispatchCount = 0
+        var dispatchRereads = 0
+        // 上一步新增的重读次数：>0 时本轮下一次请求注入提醒，注入后归零。
+        var dispatchReread = 0
 
         // 整个请求内「工具名 + 参数」完全相同的调用次数；用于识别原样重试。
         val identicalCalls = HashMap<String, Int>()
@@ -217,6 +257,9 @@ class ReActAgent(
         // 分工已经建立：本轮派过子代理、写下了计划，或已经动过文件。
         // 之后读局部代码是执行与复查，不再算侦察。
         var released = false
+        // 本轮真正执行过的工具调用标签（工具名 + 目标，去重、限长）：
+        // 收尾轮拿不到正文时，靠这份清单拼一份最小结论，而不是把十几步的取证整段丢掉。
+        val executedLabels = LinkedHashSet<String>()
 
         while (stepLimit == null || steps < stepLimit || forceSummary) {
             // 每一步都有可能是一段长等待（等首个 token、等工具、退避重试）：先看是否已取消。
@@ -227,23 +270,34 @@ class ReActAgent(
             // 收尾轮：只允许再要一次总结，不再执行任何工具。
             // 提示只作用于本次请求，不写入对话历史；它挂在这份请求的最后一条消息尾部（见 [requestWithHint]）。
             val finalRound = forceSummary || (stepLimit != null && steps >= stepLimit)
+            // 子代理到软上限后收窄工具表：不是「劝它收敛」，而是拿掉扩范围的手段。
+            val narrowed = convergeAfterSoftSteps && hintStep != null && steps >= hintStep
             val hint = when {
                 forceSummary -> FORCE_SUMMARY_HINT
                 finalRound -> LAST_STEP_HINT
-                hintStep != null && steps >= hintStep -> SOFT_STEP_HINT
+                // 子代理到软上限后：不再「劝」，直接拿掉扩范围的手段（见 [convergeAfterSoftSteps]）。
+                narrowed -> CONVERGE_HINT
+                hintStep != null && steps >= hintStep -> softStepHint(stepLimit?.minus(steps), canDelegate)
                 repeatedTarget -> TARGET_REPEAT_HINT
                 stagnated -> NO_PROGRESS_HINT
+                // 子代理已经报过的文件又被亲自读了一遍：这一次派发的性价比很低，提醒它直接用结论。
+                dispatchReread > 0 -> DISPATCH_REREAD_HINT
                 else -> null
             }
             stagnated = false
             repeatedTarget = false
+            dispatchReread = 0
             // 历史不裁剪：全量随请求发送，前缀只增不减，缓存可以一路命中。
             // 唯一的瘦身手段是摘图片——整体超预算时才触发，且图片无法按文本裁剪。
             shedImagesUntilFit(conversation)
             val request = if (hint != null) requestWithHint(conversation, hint) else conversation
 
             var response: LlmResponse? = null
-            chatStream(request).collect { event ->
+            // 收尾轮从协议层就拿掉工具表：提示词只能「劝」，而实测模型会一边说「信息够了」
+            // 一边继续要 search_code / read_file，正文为空——这一轮的正文就是交出去的结论。
+            // 简单任务同理：本轮不授予派发时，`dispatch_subagent` 从声明里直接消失——模型想派也派不了。
+            val requestTools = if (finalRound) emptyList<ToolSpec>() else effectiveTools(narrowed).map { it.spec }
+            chatStream(request, requestTools).collect { event ->
                 // 同一轮里取消也要立刻生效：模型正在持续吐 token 时，收集端每一段都能止损。
                 checkCanceled()
                 when (event) {
@@ -272,6 +326,14 @@ class ReActAgent(
                 // 下一轮请求的历史就会缺失上一轮的回答（多轮对话丢上下文）。
                 if (!current.content.isNullOrBlank()) {
                     conversation.add(AiMessage(current.content))
+                } else if (finalRound) {
+                    // 收尾轮正文为空（网关只回了思考、或被 max_tokens 截断）：不能把空串当回答，
+                    // 上层会据此判「没有给出结论」——子代理那 12 步的取证就全丢了。
+                    answer = wrapUpAnswer(
+                        steps = steps,
+                        reason = if (forceSummary) STALLED_REASON else "达到步数上限（$steps 步）",
+                        labels = executedLabels.toList(),
+                    )
                 }
                 break
             }
@@ -340,6 +402,9 @@ class ReActAgent(
                 released = released || planItems.isNotEmpty(),
             )
 
+            // 这一批真正会被执行的调用：闸门拦下的不在里面。解禁信号只能由「真的执行了」触发。
+            val executed = pending.toSet()
+
             // 同一目标的重复取证：`read_file` 分两次读同一个 .iml、`mvn -q` 换成 `mvn -o -q`
             // 重跑同一条命令——参数确实不同，逐字节判重兜不住，但拿到的仍是同一件事实。
             pending.toList().forEach { index ->
@@ -353,6 +418,10 @@ class ReActAgent(
             }
 
             if (pending.isNotEmpty()) {
+                // 执行前先记下这一批真正要跑的工具：闸门拦下、重复跳过的不算。
+                pending.forEach {
+                    if (executedLabels.size < MAX_EXECUTED_LABELS) executedLabels += callLabel(toolCalls[it])
+                }
                 // 只读且互不干扰的工具之间没有先后依赖，一次调用多个时并发执行，缩短往返；
                 // 写类工具仍按模型给出的顺序串行执行，避免后一个覆盖前一个的结果。
                 val computed = if (pending.size > 1 && pending.all { toolCalls[it].name in PARALLEL_SAFE_TOOLS }) {
@@ -363,19 +432,44 @@ class ReActAgent(
                     pending.map { i -> runTool(toolCalls[i]) }
                 }
                 pending.forEachIndexed { k, i -> results[i] = computed[k] }
+                // 派发性价比：记下子代理报过的文件，以及主对话事后又亲自读了几次。
+                // 后者 >0 就说明这一派白付了一份上下文（子代理读过的东西又进了主对话），
+                // 下一次请求会注入提醒（见 [DISPATCH_REREAD_HINT]），结果里也带着这个数字供宿主埋点。
+                pending.forEachIndexed { k, i ->
+                    val call = toolCalls[i]
+                    val result = computed[k]
+                    when {
+                        call.name == DISPATCH_SUBAGENT_TOOL -> {
+                            dispatchCount++
+                            reportedFiles += reportFileNames(result.content)
+                        }
+                        result.ok && call.name == FILE_READ_TOOL -> {
+                            val path = argString(call.arguments, FILE_PATH_ARG)?.lowercase().orEmpty()
+                            if (path.isNotEmpty() && path.substringAfterLast('/') in reportedFiles) {
+                                dispatchRereads++
+                                dispatchReread++
+                            }
+                        }
+                    }
+                }
             }
 
             // 计划、探索的状态在这里统一推进：结果回来了才知道它们是否真的落地。
             advanceOrchestration(toolCalls, results)
 
-            // 解禁信号同样只看成功：派发失败（如 Chat 模式派 executor 被拒）不算分工已经建立。
-            // 改过文件也算：动手之后的扫描是执行的前提与复查，拦下只会让改动失去验证。
+            // 解禁信号：派发只要真的执行过就解禁，失败也算——explorer 步数耗尽时已经把读到的线索
+            // 带回来了，主对话必须能接着自己读；只认成功会把整轮锁死（实测派发失败后连验证调用都被拦，
+            // 而回执还写着「explorer 已派出即刻解除」，模型只能按错误的前提继续撞）。
+            // 被闸门拦下（没执行）的调用不算：这条只在确实付了派发代价时生效。
             toolCalls.forEachIndexed { index, call ->
+                if (index !in executed) return@forEachIndexed
+                if (call.name == DISPATCH_SUBAGENT_TOOL) {
+                    released = true
+                    return@forEachIndexed
+                }
                 val result = results[index] ?: return@forEachIndexed
                 if (!result.ok) return@forEachIndexed
-                if (call.name == DISPATCH_SUBAGENT_TOOL || call.name == PLAN_TOOL || writesWorkspace(call)) {
-                    released = true
-                }
+                if (call.name == PLAN_TOOL || writesWorkspace(call)) released = true
             }
 
             // 探索结果后直接给出下一步：结论是规划的输入，不是开干许可（抢跑由审批闸门拦）。
@@ -534,16 +628,62 @@ class ReActAgent(
                     finishReason,
                     // ask_user 这类工具结束本轮时，问题就是本轮的全部输出，没有「最终回答」是正常的。
                     awaitingUserInput = stopWith != null || autoAsked,
+                    dispatches = dispatchCount,
+                    dispatchRereads = dispatchRereads,
                 ),
             ),
         )
     }.flowOn(Dispatchers.IO)
 
     /**
+     * 本轮真正发给模型的工具表。
+     *
+     * 两处裁剪都在这里：简单任务拿掉 `dispatch_subagent`（见 [DispatchPolicy]），
+     * 子代理到软上限后拿掉「扩范围」的那几个（见 [convergeAfterSoftSteps]）。
+     * 只影响协议层声明，不动 [tools]：执行层白名单与写缓存仍然按完整工具表算。
+     */
+    private fun effectiveTools(narrowed: Boolean = false): List<Tool> {
+        val forbidDispatch = dispatchPolicy == DispatchPolicy.FORBIDDEN
+        if (!forbidDispatch && !narrowed) return tools
+        return tools.filter { tool ->
+            when {
+                forbidDispatch && tool.spec.name == DISPATCH_SUBAGENT_TOOL -> false
+                narrowed && tool.spec.name in EXPAND_TOOLS -> false
+                else -> true
+            }
+        }
+    }
+
+    /**
+     * 界面发请求前估算上下文用量：必须与实际发出的声明一致（见 [effectiveTools]）。
+     *
+     * 声明少一个工具时预估也要少——否则简单任务显示的开销会比真实发出量高一截。
+     */
+    override fun toolSpecs(): List<ToolSpec> = effectiveTools().map { it.spec }
+
+    /**
+     * 子代理报告里提到的文件名（小写）。
+     *
+     * 报告格式固定成「反引号包住的 `路径:行号`」（见 `ExplorerSubAgent` 的交付格式），
+     * 这里只认反引号里「像路径」的 token：带 `/` 或带扩展名、没有空格、不是 URL。
+     * 只比文件名——报告写的是相对路径，主对话读的可能是绝对路径，按全路径比会全部漏判。
+     */
+    private fun reportFileNames(report: String): Set<String> =
+        REPORT_TOKEN.findAll(report)
+            .map { it.groupValues[1].substringBefore(':').trim() }
+            .filter { token ->
+                token.isNotEmpty() && ' ' !in token && !token.startsWith("http") &&
+                    ('/' in token || '.' in token)
+            }
+            .map { it.substringAfterLast('/').lowercase() }
+            .toSet()
+
+    /**
      * 工具声明的固定开销（每次请求都重发，见 [Agent.toolSchemaTokens]）。
      *
      * 缓存在实例上：agent 被 AgentPoolService 复用，工具表在生命周期内不变，
      * 而估算要跑一遍三十多个工具的完整 schema，不能每步都算。
+     * 按完整工具表估算（不随 [effectiveTools] 变小）：这是上界，偏大的方向误把预算算小，只会更早摘要。
      */
     private val toolSchemaTokenCost: Int by lazy { toolSchemaTokens() }
 
@@ -780,7 +920,8 @@ class ReActAgent(
      * 给出一个做不到的指令（见 [canDelegate]）。
      *
      * @param scans 本轮已经自行扫描的次数（被拦下的不计数，闸门之后保持关闭直到解禁）。
-     * @param released 分工已经建立（派过子代理、写下了计划，或已经动过文件）：随后的扫描是执行，不是侦察。
+     * @param released 分工已经建立（派过子代理——成功或因步数耗尽未完成都算、写下了计划，
+     *   或已经动过文件）：随后的扫描是执行，不是侦察。
      * @return 更新后的本轮扫描次数
      */
     private fun enforceScanGate(
@@ -815,7 +956,26 @@ class ReActAgent(
      * 只认工具名等于给闸门留了一道后门——实测模型会用 run_command 接着扫。
      */
     private fun isScanCall(call: ToolCall): Boolean =
-        call.name in SCAN_TOOLS || isShellScan(call)
+        call.name in SCAN_TOOLS || isShellScan(call) || isGitInfoScan(call)
+
+    /**
+     * `git_info` 是不是一次「自己扫仓库」。
+     *
+     * 与 shell 里的 `git` 是同一个动作：只认 [SHELL_TOOL] 等于给闸门留了一道后门——
+     * 模型只要改用这个专用工具，`git status` / `git log` 就能无限次执行（实测就是这样绕过去的）。
+     * action=diff 且给了 path 时读的是指定文件，与 `read_file` 同类，不算。
+     */
+    private fun isGitInfoScan(call: ToolCall): Boolean {
+        if (call.name != GIT_INFO_TOOL) return false
+        val action = argString(call.arguments, "action")?.trim()?.lowercase().orEmpty()
+        val path = argString(call.arguments, "path")?.trim().orEmpty()
+        return when (action.ifBlank { "status" }) {
+            "diff" -> path.isEmpty()
+            "status", "log" -> true
+            // branch 只回一行当前分支，扫不到仓库内容。
+            else -> false
+        }
+    }
 
     /**
      * `run_command` 里的命令是否也属于「按范围取内容」的只读侦察。
@@ -834,9 +994,24 @@ class ReActAgent(
         val head = tokens.firstOrNull()?.substringAfterLast('/')?.substringAfterLast('\\')?.lowercase()
             ?: return false
         return when (head) {
-            "git" -> gitSubcommand(tokens) in GIT_SCAN_SUBCOMMANDS
+            "git" -> {
+                val subcommand = gitSubcommand(tokens)
+                subcommand in GIT_SCAN_SUBCOMMANDS && !isPathScopedGit(tokens, subcommand)
+            }
             else -> head in SHELL_SCAN_COMMANDS
         }
+    }
+
+    /**
+     * `git diff -- 某个文件`：读的是指定文件，和 `read_file` 同类，不该计入扫描。
+     *
+     * 不带 `--` 时（`git diff HEAD~3`）仍然是整个仓库的差异，照常计数。
+     * 改完文件后看自己的 diff 是验证动作，拦下只会让改动失去复查。
+     */
+    private fun isPathScopedGit(tokens: List<String>, subcommand: String): Boolean {
+        if (subcommand !in GIT_PATH_SCOPED_SUBCOMMANDS) return false
+        val separator = tokens.indexOf("--")
+        return separator in 0 until tokens.lastIndex
     }
 
     /**
@@ -1058,6 +1233,11 @@ class ReActAgent(
         // 只读 shell 是一条单独的口子：工具名在，但每条命令都要过派发方的只读守卫，
         // 所以这里只决定「能不能进工具」，不负责判断命令本身。
         val readOnlyShellCall = readOnlyShell && call.name == RUN_COMMAND_TOOL
+        // 简单任务这一轮没有授予派发：声明里已经拿掉了，这里再兜一次——
+        // 历史里可能残留上一轮的派发调用（工具结果已落库），模型会拿去「再试一次」。
+        if (call.name == DISPATCH_SUBAGENT_TOOL && dispatchPolicy == DispatchPolicy.FORBIDDEN) {
+            return ToolResult(false, DISPATCH_WITHHELD_NOTE)
+        }
         if (readOnlyTools && call.name !in READ_ONLY_TOOLS && !readOnlyShellCall) {
             return ToolResult(
                 false,
@@ -1198,6 +1378,39 @@ class ReActAgent(
     }.getOrNull()
 
     /**
+     * 工具调用的一句话标签：工具名 + 它的目标（路径 / 查询词 / 命令）。
+     *
+     * 只用于收尾兜底结论：把「看过了什么」压成一行，不贴任何结果正文——
+     * 这份文本会作为本轮回答留在历史里，多一个字都要在后面每一轮重付一次 token。
+     */
+    private fun callLabel(call: ToolCall): String {
+        val target = LABEL_KEYS.firstNotNullOfOrNull { key ->
+            argString(call.arguments, key)?.trim()?.takeIf { it.isNotEmpty() }
+        } ?: return call.name
+        return call.name + ' ' + target.lineSequence().first().trim().take(LABEL_CHARS)
+    }
+
+    /**
+     * 收尾轮没有正文时的兜底结论。
+     *
+     * 为什么必须补：子代理的成败取决于 `answer` 是否为空（见 `ExplorerSubAgent.report`），
+     * 而收尾轮一旦只回了思考，前面十几步读过的文件、跑过的命令就随上下文一起丢掉，
+     * 编排器拿到的只有「没有给出结论」——连「看过哪里」都问不出来。
+     * 这里只交回「执行过哪些工具、目标是什么」，不伪造结论，也不占多少 token。
+     */
+    private fun wrapUpAnswer(steps: Int, reason: String, labels: List<String>): String = buildString {
+        append("（框架补写：第 ").append(steps).append(" 步判定结束（").append(reason)
+        append("），模型在收尾轮没有给出正文。）")
+        if (labels.isEmpty()) {
+            append("\n本轮没有完成任何工具调用，没有可交回的线索。")
+            return@buildString
+        }
+        append("\n已执行的工具调用（").append(labels.size).append(" 次，按首次出现顺序）：")
+        labels.forEach { append("\n- ").append(it) }
+        append("\n以上是本次取证到的范围。结论尚未整理：请基于这些线索收尾，或把范围拆小后重新发起。")
+    }
+
+    /**
      * 单条工具结果进上下文前的最后一道闸门。
      *
      * 各工具已按用途自行裁剪，这里只兜「意外超大」的结果：超出上限时保留头尾，
@@ -1240,23 +1453,37 @@ class ReActAgent(
 
         /** 步数耗尽前的收尾提示，只追加到当次请求，不进入对话历史。 */
         private const val LAST_STEP_HINT =
-            "信息已经足够。请立即基于已有的观察结果给出最终回答，不要再调用任何工具。"
+            "本轮工具已关闭：这一轮的任何工具调用都不会执行。请直接输出最终回答；" +
+                "还有没查完的部分就写「已确认 / 未确认 / 建议下一步怎么做」，不要再尝试检索或读文件。"
 
         /**
          * 到达软上限后的收敛提示：先回顾已有输出，再决定是否真的还需要工具。
+         *
+         * 剩余步数是一个可数信号：只说「很多步」时模型会按原节奏继续读（实测第 8 步收到提示后
+         * 仍一路读到第 12 步），写清「还剩 N 步、用完只能写结论」它才开始收敛。
+         * [remaining] 为 null（未设硬上限）时退回不带数字的说法。
          *
          * 必须单独给 `ask_user` 留一句口子：实测模型把「不要再调用工具」读成连提问都算，
          * 于是把「A 还是 B」写进正文末尾——界面上没有可点的选项，用户只能打字，
          * 而打字在界面上会被当成新一轮任务。ask_user 本来就结束本轮，不会多花一次请求。
          */
-        private const val SOFT_STEP_HINT =
-            "已经执行了很多步工具调用。请先回顾已有输出：如果问题已经定位，请直接给出结论；" +
-                "只有确实缺少关键信息时才继续调用工具，并避免重复之前执行过的命令。" +
-                "需要用户拍板的事（范围、方案选择、确认计划）例外：仍要用 ask_user 提出并结束本轮，" +
-                "不要写成正文末尾的一句话——正文里的问题没有可点的选项，用户只能打字，会被当成新一轮任务。" +
-                "若这一轮是从零开始的宽范围排查（找 bug、审计、摸陌生模块）且一次 explorer 都没派过，" +
-                "收尾前先派一次：把已经看过的区域写进 task，让它在独立上下文里接着扫，" +
-                "主对话的上下文留给结论。"
+        private fun softStepHint(remaining: Int?, canDispatch: Boolean): String = buildString {
+            append("已经执行了很多步工具调用")
+            if (remaining != null) {
+                append("，还剩 ").append(remaining).append(" 步可以调用工具（用完后只能写结论）")
+            }
+            append("。请先回顾已有输出：如果问题已经定位，请直接给出结论；")
+            append("只有确实缺少关键信息时才继续调用工具，并避免重复之前执行过的命令。")
+            append("需要用户拍板的事（范围、方案选择、确认计划）例外：仍要用 ask_user 提出并结束本轮，")
+            append("不要写成正文末尾的一句话——正文里的问题没有可点的选项，用户只能打字，会被当成新一轮任务。")
+            // 只有本轮真的授予了派发才提这件事：简单任务里工具表没有 dispatch_subagent，
+            // 再劝它「先派一次」只会让它去调一个不存在的工具，白白丢掉一步。
+            if (canDispatch) {
+                append("若这一轮是从零开始的宽范围排查（找 bug、审计、摸陌生模块）且一次 explorer 都没派过，")
+                append("收尾前先派一次：把已经看过的区域写进 task，让它在独立上下文里接着扫，")
+                append("主对话的上下文留给结论。")
+            }
+        }
 
         /**
          * 「自己扫仓库」的判据：直接按范围取内容的工具。
@@ -1268,6 +1495,9 @@ class ReActAgent(
 
         /** shell 工具名，与 `RunCommandTool` 的 `@ToolMeta(name)` 保持一致。 */
         private const val SHELL_TOOL = "run_command"
+
+        /** git 工具名，与 `GitInfoTool` 的 `@ToolMeta(name)` 保持一致。 */
+        private const val GIT_INFO_TOOL = "git_info"
 
         /**
          * shell 里「按范围取内容」的命令：与 [SCAN_TOOLS] 同义，只是换成命令行说法。
@@ -1288,6 +1518,9 @@ class ReActAgent(
         /** `git` 里带值的开关：跳过它和后面那个词，才不会把 `git -C src log` 的 `src` 当成子命令。 */
         private val GIT_VALUE_FLAGS = setOf("-C", "-c", "--git-dir", "--work-tree")
 
+        /** 能「只看指定文件」的 git 子命令：带 `-- <路径>` 时不算扫描（见 [isPathScopedGit]）。 */
+        private val GIT_PATH_SCOPED_SUBCOMMANDS = setOf("diff", "show", "blame", "grep")
+
         /** 出现即判定「不是在摸仓库」的 shell 语法：`run_command` 不经过 shell，这类命令本就跑不起来。 */
         private val SHELL_SYNTAX_MARKERS = listOf("|", "&&", ";", ">", "<", "`", "$(", "\n")
 
@@ -1296,13 +1529,14 @@ class ReActAgent(
 
         /** 扫描闸门的回执：说清为什么拦，以及下一步只有哪两条路。 */
         private const val SCAN_GATE_NOTE =
-            "本轮不执行：主对话自行扫描已达 $SCAN_GATE_AFTER 次（含只读 shell 里的 grep / find / git 查看），" +
-                "宽范围排查要先派 explorer。" +
+            "本轮不执行：主对话自行扫描已达 $SCAN_GATE_AFTER 次（含只读 shell 里的 grep / find / git 查看、" +
+                "以及 git_info 的 status/log），宽范围排查要先派 explorer。" +
                 "读进主对话的源码会一直留在上下文里——扫到二十个文件时，上下文里只剩源码、没有判断。" +
                 "下一步只有两条：① dispatch_subagent（type=explorer，task=要查清什么，files=3~5 个具体入口文件），" +
                 "一个入口都还没定位到、files 才退化成目录（并在 task 里说明原因）；" +
                 "范围不确定就把范围写进 task，让报告指出还该看哪里；② 直接基于已有结果收尾。" +
-                "计划一旦写下（todo_write）或 explorer 已派出，这道闸门即刻解除，之后照常读局部代码。"
+                "计划一旦写下（todo_write）或 explorer 派出过（即使它没给出结论），这道闸门即刻解除，" +
+                "之后照常读局部代码；`git diff -- 某个文件` 与 read_file 同类，一直不算扫描。"
 
         /**
          * 同批多路派发的回执：说清「为什么只跑了一路」与下一路该怎么接。
@@ -1316,10 +1550,75 @@ class ReActAgent(
                 "重复付几遍，而墙钟时间照样相加。" +
                 "下一步：读上一路报回来的结论，把它写进 context，再按它指出的缺口给出 3~5 个具体入口文件。"
 
+        /**
+         * 简单任务里模型仍要派发的回执。
+         *
+         * 工具声明里已经没有它（见 [effectiveTools]），这条是给「按历史原样重试」的口子堵死用的：
+         * 历史里留着上一轮的派发调用，模型会把它当成可选动作再试一次。
+         */
+        private const val DISPATCH_WITHHELD_NOTE =
+            "本轮没有授予派发：这一问是单点范围（用户已把范围指到具体文件、类或行），" +
+                "直接在主对话里读完并回答即可；确实需要跨模块取证时，先说明为什么必须扩大范围。"
+
+        /**
+         * 子代理到软上限后的收敛提示：与「收窄工具表」配套使用（见 [convergeAfterSoftSteps]）。
+         *
+         * 只劝不收工具时实测无效：它会把剩下的步数继续花在 search / find 上，到硬上限被截断，
+         * 报告只剩半截。这一句告诉它「扩范围的手段已经没了」，免得把最后几步花在被拒的调用上。
+         */
+        private const val CONVERGE_HINT =
+            "扩范围的工具已关闭（search / 目录 / glob / 符号 / shell 这一轮都不执行）：" +
+                "不要再试着扩大范围，剩下的步数只能用来精读已经定位到的文件。" +
+                "请在本轮按交付格式输出报告：已确认的写进正文，读不到的写「未能确认」。"
+
+        /** 派发之后主对话又亲自重读了子代理报过的文件：这一次派发的性价比很低。 */
+        private const val DISPATCH_REREAD_HINT =
+            "子代理已经读过并报告了这些文件，你又亲自读了一遍：同一份源码在上下文里存了两份。" +
+                "接下来直接用它报告里的结论（路径与行号都在里面）；只有要修改文件时才需要读原文。"
+
+        /** 只读文件工具名，与 `ReadFileTool` 的 `@ToolMeta(name)` 保持一致。 */
+        private const val FILE_READ_TOOL = "read_file"
+
+        /** `read_file` 的路径参数名。 */
+        private const val FILE_PATH_ARG = "path"
+
+        /** 子代理报告里的引用：交付格式固定成「反引号包住的 `路径:行号`」（见 `ExplorerSubAgent`）。 */
+        private val REPORT_TOKEN = Regex("`([^`\\n]{3,200})`")
+
+        /**
+         * 子代理到软上限后不再放行的「扩范围」工具：收窄只针对这一类，精读照常。
+         *
+         * 收窄的是「找东西」而不是「看东西」：read_file / library_api / 诊断类工具必须留着，
+         * 否则它连已经定位到的文件都读不完，只能交一份更空的报告。
+         */
+        private val EXPAND_TOOLS = setOf(
+            "search_code", "list_directory", "glob_files", "find_symbol",
+            "find_references", "call_hierarchy", "git_info", SHELL_TOOL,
+        )
+
         /** 死循环或硬上限后的收尾提示：这一轮只允许写结论。 */
         private const val FORCE_SUMMARY_HINT =
-            "本轮必须结束，不会再执行任何工具。请基于已有结果直接给出最终回答，" +
+            "本轮必须结束：工具已关闭，任何调用都不会执行。请基于已有结果直接给出最终回答，" +
                 "说明：已经确认的事实、仍未解决的问题、建议用户下一步怎么做。"
+
+        /** 收尾兜底结论里的结束原因：与步数上限区分开，模型才知道这是被判定绕圈。 */
+        private const val STALLED_REASON = "判定为无效循环，停止继续调用工具"
+
+        /** 收尾兜底结论里保留的调用条数：再多就只是一份清单，不叫结论文。 */
+        private const val MAX_EXECUTED_LABELS = 40
+
+        /** 收尾兜底结论里单条标签的长度上限：命令可能很长，目标只留开头。 */
+        private const val LABEL_CHARS = 120
+
+        /**
+         * 拼收尾标签时按顺序尝试的目标参数。
+         *
+         * 覆盖读文件、搜索、命令、符号、网络与记忆类工具的主要目标字段；
+         * 全部取不到时只写工具名（如 `todo_write`），照样能说明「这一步干了什么类别的事」。
+         */
+        private val LABEL_KEYS = listOf(
+            "path", "command", "query", "pattern", "target", "symbol", "url", "filter",
+        )
 
         /** 同一份输出或整轮无收获时的提示：当前的尝试没有带来新信息。 */
         private const val NO_PROGRESS_HINT =

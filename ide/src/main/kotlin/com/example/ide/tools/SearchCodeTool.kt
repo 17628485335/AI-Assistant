@@ -39,7 +39,9 @@ class SearchCodeTool(private val project: Project) {
         // path 可以是目录，也可以是单个文件：模型常写「某文件里有哪些 xxx」，
         // 之前一律按目录解析，回一句「不是目录」就白跑一轮（实测 333 的第 20 次调用）。
         val base = ToolPaths.resolveTarget(project, cwd, args["path"] as? String ?: ".")
-        val baseLabel = ToolPaths.relative(ToolPaths.root(project), base)
+        // 指到项目根时 relativize 出来是空串：范围标签会变成「搜索范围：——只在这个范围内搜过」，
+        // 等于把最关键的边界写没了（实测模型据此以为搜过的地方比实际多）。
+        val baseLabel = ToolPaths.relative(ToolPaths.root(project), base).ifBlank { "./（项目根）" }
         if (!Files.exists(base)) throw IllegalArgumentException("搜索路径不存在: $baseLabel")
         require(Files.isDirectory(base) || Files.isRegularFile(base)) { "不是文件或目录: $baseLabel" }
         if (Files.isRegularFile(base) && !ToolFiles.isProbablyText(base)) {

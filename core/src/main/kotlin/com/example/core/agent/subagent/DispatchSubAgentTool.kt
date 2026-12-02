@@ -68,10 +68,22 @@ class DispatchSubAgentTool(private val dispatcher: SubAgentDispatcher) {
             ?: throw ToolFailure("type 只能是 ${SubAgentType.ids}（${SubAgentType.describe()}），收到：${rawType ?: "空"}")
         val task = (args["task"] as? String)?.trim().orEmpty()
         if (task.isEmpty()) throw ToolFailure("task 不能为空：写清这一步要查清/改完什么。")
+        // 反编译类取证一律不接：命令守卫本来就会拒掉 javap / unzip -p / jar tf，
+        // 环境规则也明写「不要为了看 jar 里有什么而反编译」。写进 task 只会让子代理
+        // 花掉几步撞在拒执上，最后带着「未能确认」回来——本次实测就占了两步。
+        val forbidden = DECOMPILE_MARKERS.firstOrNull { it in task.lowercase() }
+        if (forbidden != null) {
+            throw ToolFailure(
+                "task 里包含反编译取证（$forbidden）：这类命令会被只读守卫拒绝，子代理跑不出结果。" +
+                    "要看库里的类就用 library_api（只传全限定类名），或改成读项目内的调用方与用法。",
+            )
+        }
 
         val request = SubAgentRequest(
             type = type,
-            task = task,
+            // 验收标准由框架补在 task 末尾，而不是指望模型每次自己写：
+            // 没有它，explorer 会把 12 步全花在扩范围上，最后在软/硬上限被截断。
+            task = task + ACCEPTANCE_APPENDIX,
             context = (args["context"] as? String)?.trim().orEmpty(),
             files = splitPaths(args["files"] as? String),
             verify = (args["verify"] as? String)?.trim().orEmpty(),
@@ -109,5 +121,15 @@ class DispatchSubAgentTool(private val dispatcher: SubAgentDispatcher) {
             .take(MAX_PATHS)
 
         private const val MAX_PATHS = 20
+
+        /** 反编译取证的特征词：命中即拒（大小写不敏感）。 */
+        private val DECOMPILE_MARKERS = listOf(
+            "javap", "unzip -p", "jar tf", "jar -tf", "decompil", "反编译",
+        )
+
+        /** 派发时统一附在 task 末尾的验收标准。 */
+        private const val ACCEPTANCE_APPENDIX =
+            "\n\n【验收标准】只回答上面列出的问题；答完立即按交付格式输出报告，" +
+                "不要为补充证据扩大范围；读不到的内容写「未能确认」，不要猜。"
     }
 }

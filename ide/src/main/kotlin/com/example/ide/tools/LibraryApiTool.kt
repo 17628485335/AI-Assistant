@@ -20,12 +20,12 @@ import java.util.jar.JarFile
  * 模型想确认某个库的类/方法时只能跑 `javap -c`，而 `-c` 会输出完整字节码（几十万字符），
  * 既挤爆上下文又被截断，于是反复重试同一条命令。这里把两件事拆开、都做小：
  * - 给 `filter`：只列匹配的类名（几 KB）；
- * - 给 `class`：只输出该类的公开成员签名（`javap -public`，不带字节码）。
+ * - 给 `class`：只输出该类的公开成员签名与常量取值（`javap -public -constants`，不带字节码）。
  */
 @ToolMeta(
     name = "library_api",
     description = "查看第三方库的 API。只传 class（完整类名）即可：先在项目依赖里找，再查 ~/.m2 与 Gradle 缓存，" +
-        "最后才退回 IDE 自带副本，不需要自己拼路径；返回该类的公开成员签名（javap，无方法体）。" +
+        "最后才退回 IDE 自带副本，不需要自己拼路径；返回该类的公开成员签名与常量取值（javap，无方法体）。" +
         "只想确认某个方法/字段时加 member（正则，如 \"send|complete\"），不要为了找一行签名去读整份源码；" +
         "确实需要实现细节才传 include_source=true（会先去掉 license 头与 import，超长时把全文写入临时文件）。" +
         "只想确定某个类在哪个库时只传 filter（不传 jar），会在项目依赖里按类名搜索。" +
@@ -278,28 +278,33 @@ class LibraryApiTool(private val project: Project) {
      * 就不会出现模型去 unzip 每个 jar 找类名。
      */
     private fun searchProjectLibraries(keyword: String, maxClasses: Int): String {
-        val roots = ProjectLibraries.roots(project)
-        // 空 roots 是**瞬时状态**（项目模型刚在刷新、索引还没建完），不是一个结论：
-        // 实测同一项目前后几次都能正常列出 ~/.m2 的 jar，唯独一次返回了「项目没有可用的依赖库」，
-        // 模型把它当成事实，直接放弃继续找。按可重试失败上报，ok=false 才不会被当作答案。
-        if (roots.isEmpty()) {
-            throw ToolFailure(
-                "项目依赖索引还没就绪（IDE 尚未完成导入或正在刷新），本次没有搜索任何 jar——「项目没有依赖」不是结论。" +
-                    "稍等几秒后重试；也可以传 jar + filter 直接指定要搜的 jar。",
-            )
-        }
-
+        val roots = ProjectLibraries.roots(project).map { it.root }
         val deadline = System.currentTimeMillis() + SEARCH_BUDGET_MILLIS
         val hits = ArrayList<Pair<String, Path>>()
         var scanned = 0
-        for (lib in roots) {
+        for (root in roots) {
             if (hits.size >= maxClasses || System.currentTimeMillis() > deadline) break
             scanned++
-            matchingClasses(lib.root, keyword, maxClasses - hits.size)
-                .forEach { hits += it to lib.root }
+            matchingClasses(root, keyword, maxClasses - hits.size).forEach { hits += it to root }
         }
-        if (hits.isEmpty()) return "项目 $scanned 个依赖库里没有匹配 '$keyword' 的类（已按大小写不敏感搜类名）。"
+        if (hits.isNotEmpty()) return renderHits(hits, maxClasses)
+        if (roots.isNotEmpty()) return "项目 $scanned 个依赖库里没有匹配 '$keyword' 的类（已按大小写不敏感搜类名）。"
 
+        // 空 roots 是**瞬时状态**（项目模型还没导入完），不是一个结论。只回「稍等几秒后重试」
+        // 等于让这一步作废——而实测按 class 查的那条路本来就会退到缓存，两条路的就绪条件不一致。
+        // 这里做同样的事：按 jar 文件名挑候选再搜类名，并说清命中的不是项目实际用的版本。
+        val cached = searchCacheJars(keyword, maxClasses, deadline)
+        val head = "项目依赖索引还没就绪（IDE 尚未完成导入或正在刷新），本次只在 Maven/Gradle 缓存里搜过，" +
+            "命中的版本可能和项目实际用的不一致——「项目没有依赖」不是结论。导入完成后可再查一次，" +
+            "也可以传 jar + filter 指定具体 jar。"
+        if (cached.isEmpty()) {
+            throw ToolFailure(head + "\n缓存里也没有匹配 '$keyword' 的类（候选 jar 按文件名挑，不覆盖全部缓存）。")
+        }
+        return head + "\n\n" + renderHits(cached, maxClasses)
+    }
+
+    /** 搜索结果正文：类名 + 所在 jar，末尾给出下一步怎么查签名。 */
+    private fun renderHits(hits: List<Pair<String, Path>>, maxClasses: Int): String {
         val shown = hits.sortedBy { it.first }.take(maxClasses)
         return ToolText.truncate(
             buildString {
@@ -314,6 +319,46 @@ class LibraryApiTool(private val project: Project) {
             ToolText.SEARCH_MAX_CHARS,
         )
     }
+
+    /**
+     * 在依赖缓存里按类名找（只在项目模型还没就绪时走这条路）。
+     *
+     * 全量一千多个 jar 逐个开在预算内扫不完，所以先按 jar 文件名挑候选：与 [locate]
+     * 同一个上限与预算，只是这里要枚举类名而不是查单个类是否存在。
+     */
+    private fun searchCacheJars(keyword: String, maxClasses: Int, deadline: Long): List<Pair<String, Path>> {
+        val hits = ArrayList<Pair<String, Path>>()
+        var tried = 0
+        for (jar in cacheCandidates(keyword)) {
+            if (hits.size >= maxClasses || tried >= MAX_JARS_TRIED || System.currentTimeMillis() > deadline) break
+            tried++
+            matchingClasses(jar, keyword, maxClasses - hits.size).forEach { hits += it to jar }
+        }
+        return hits
+    }
+
+    /**
+     * filter 的候选 jar 排序。
+     *
+     * 不能直接复用 [candidateJars]：它按完整类名的包名段匹配 jar 文件名，而 filter 是类名片段
+     *（`OpenAiApi`），拆不出 jar 名里的 `openai`。这里按驼峰再切一刀，目标 jar 才排得到前面。
+     */
+    private fun cacheCandidates(keyword: String): List<Path> {
+        val tokens = filterTokens(keyword)
+        val jars = DependencyJarCache.jars()
+        if (tokens.isEmpty()) return jars
+        return jars.sortedByDescending { jar ->
+            val name = jar.fileName.toString().lowercase()
+            tokens.count { name.contains(it) }
+        }
+    }
+
+    /** 类名片段 → 用于匹配 jar 文件名的词：去掉通用段，并按驼峰拆开。 */
+    private fun filterTokens(keyword: String): List<String> =
+        (searchTokens(keyword) + CAMEL_BOUNDARY.split(keyword.removeSuffix(".class")))
+            .map { it.trim().lowercase() }
+            .filter { it.length >= 3 && it !in GENERIC_SEGMENTS }
+            .distinct()
 
     private fun listClasses(root: Path, filter: String, maxClasses: Int): String {
         // 内部类/匿名类默认不列，避免一个类刷出几十条；确实需要时用更精确的 filter。
@@ -383,7 +428,9 @@ class LibraryApiTool(private val project: Project) {
         }
         val result = ProcessRunner.run(
             dir = ToolPaths.root(project),
-            tokens = listOf(javap, "-public", "-classpath", root.toString(), binaryName),
+            // -constants 不能省：没有它，`public static final int MAX = 3` 只打成「有这样一个字段」，
+            // 模型拿到的是一个没有取值的常量，只能去猜（实测直接去查 pom / 反编译）。
+            tokens = listOf(javap, "-public", "-constants", "-classpath", root.toString(), binaryName),
             timeoutMs = 20_000,
             maxOutputChars = 40_000,
         )
@@ -398,7 +445,8 @@ class LibraryApiTool(private val project: Project) {
             filtered
         }
         // 写明「无方法体」：模型知道看不到实现就不会转头去 javap -c / 反编译。
-        return noSourceNote + "class: $binaryName（公开签名，无方法体）\n\n$clipped"
+        // 常量字段带取值（-constants）：只说「有这个常量」等于没给答案。
+        return noSourceNote + "class: $binaryName（公开签名 + 常量取值，无方法体）\n\n$clipped"
     }
 
     /**
@@ -579,6 +627,9 @@ class LibraryApiTool(private val project: Project) {
 
         /** 命中来源标记：缓存命中需要额外提示版本可能对不上（见 versionMismatchHint）。 */
         const val ORIGIN_CACHE = "缓存自动定位"
+
+        /** 类名里的驼峰边界：`OpenAiApi` → open / ai / api，用来匹配 jar 文件名。 */
+        private val CAMEL_BOUNDARY = Regex("""(?<=[a-z0-9])(?=[A-Z])""")
 
         /** 在项目依赖里按类名搜索的预算：正常 JVM 项目几十个库，几百毫秒就能扫完。 */
         const val SEARCH_BUDGET_MILLIS = 4_000L

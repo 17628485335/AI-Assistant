@@ -124,6 +124,9 @@ class SubAgentContext(
             // 只读子代理放行 run_command，但每条命令都要过宿主给的只读守卫；
             // 没有守卫就不放行，避免出现「工具在、却没人校验命令」的窗口。
             readOnlyShell = type.readOnly && readOnlyCommandGuard != null,
+            // 只读探索到软上限后收窄工具表：它是「扫完再写报告」的活，
+            // 继续放行 search / find 只会把剩余步数花在扩范围上，到硬上限被截断（详见 ReActAgent）。
+            convergeAfterSoftSteps = type.readOnly,
         )
         // 恢复时宿主传的是落盘历史（不含 system）：系统提示词必须在这里补在最前面，
         // 否则恢复出来的子代理会丢掉角色设定与工具约定，接着聊的语气和边界全变。

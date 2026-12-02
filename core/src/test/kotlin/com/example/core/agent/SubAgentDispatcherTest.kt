@@ -328,7 +328,10 @@ class SubAgentDispatcherTest {
 
         val system = client.requests.first().first().content.orEmpty()
         assertFalse(system.contains("shared_rules"))
-        assertTrue(system.trimEnd().endsWith("不要再调用任何工具。"))
+        // 收尾句要明确「步数不多就先交结论」：只写「不要再调用工具」时，模型会在最后几步
+        // 仍然决定「再做几次针对性读取」，最后交回空正文。
+        assertTrue(system.contains("不要为了补齐小节再开一轮检索"))
+        assertTrue(system.trimEnd().endsWith("收尾轮的任何工具调用都不会执行。"))
     }
 
     @Test

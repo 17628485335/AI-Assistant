@@ -22,6 +22,26 @@ class SubAgentTrace internal constructor(val type: SubAgentType) {
     var steps: Int = 0
         private set
 
+    /**
+     * 最后一轮模型产出的正文（可能为空：轮次被思考占满）。
+     *
+     * [answer] 只收「收尾那一轮」的正文，而实测步数耗尽时那一轮往往只剩思考：
+     * 于是十一轮读到的路径全被丢掉，编排器只能从零再派一次。这份是兜底报告的原料。
+     */
+    var lastText: String = ""
+        private set
+
+    /**
+     * 成功执行过的「读了什么」摘要（工具名 + 关键参数），按先后顺序。
+     *
+     * 只给没有结论的兜底报告用：告诉编排器这 N 步到底扫过哪些文件/符号，
+     * 下一路就能从缺口接着走，而不是把已经付过的取证成本再付一遍。
+     */
+    val callDigest = ArrayList<String>()
+
+    /** 当前这一轮的流式正文，轮末归档进 [lastText]。 */
+    private val roundText = StringBuilder()
+
     /** 路径 → 带行号的引用；只写路径的工具（write_file）先记路径，拿到行号再原地升级。 */
     val changedFiles = LinkedHashMap<String, String>()
 
@@ -48,12 +68,45 @@ class SubAgentTrace internal constructor(val type: SubAgentType) {
         when (event) {
             is AgentStreamEvent.ToolCallStarted -> markTarget(event.callId, event.name, event.arguments)
             is AgentStreamEvent.ToolExecuted -> recordResult(event)
+            is AgentStreamEvent.Token -> roundText.append(event.text)
+            is AgentStreamEvent.LlmCallFinished -> {
+                lastText = roundText.toString()
+                roundText.setLength(0)
+            }
             is AgentStreamEvent.Complete -> {
                 answer = event.result.answer
                 steps = event.result.steps
             }
             else -> Unit
         }
+    }
+
+    /**
+     * 没有收尾时的半成品报告：把「读到哪里」交回去，而不是只回一句「没有结论」。
+     *
+     * 取舍：这些行不是结论，所以逐条都标明是取证痕迹；但丢掉它们的代价更大——
+     * 实测一个 explorer 花 12 步、92 秒、两万 token 才扫到的入口，全部随空答案蒸发，
+     * 主对话被迫从零再来一遍。
+     */
+    internal fun partialReport(): String {
+        if (lastText.isBlank() && callDigest.isEmpty()) return ""
+        return buildString {
+            appendLine("## 摘要")
+            appendLine("（没有走到收尾，下面是这 $steps 步里已经执行过的动作，均未确认为结论）")
+            if (lastText.isNotBlank()) {
+                appendLine()
+                appendLine("## 最后一段自述")
+                appendLine(lastText.trim().take(PARTIAL_TEXT_CHARS))
+            }
+            if (callDigest.isNotEmpty()) {
+                appendLine()
+                appendLine("## 已读 / 已搜的范围")
+                callDigest.takeLast(PARTIAL_DIGEST_LINES).forEach { appendLine("- $it") }
+            }
+            appendLine()
+            appendLine("## 风险与待确认")
+            appendLine("- 报告不完整：上面只是取证痕迹，不是结论；缩小到 3~5 个入口文件后再派一次")
+        }.trimEnd()
     }
 
     /** 写类工具调用开始：先按参数记下目标路径，等回执成功才真正入账。 */
@@ -74,6 +127,7 @@ class SubAgentTrace internal constructor(val type: SubAgentType) {
                 upgradePositions(event.content)
             }
         }
+        recordDigest(event)
         // 与 changedFiles 独立：那份靠参数与回执文案反解，这份是写工具自带的前后快照。
         recordFileChanges(event.changes)
         verificationOf(event)?.let { fresh ->
@@ -92,6 +146,24 @@ class SubAgentTrace internal constructor(val type: SubAgentType) {
             val previous = fileChanges[fresh.path]
             fileChanges[fresh.path] = if (previous == null) fresh else fresh.copy(before = previous.before)
         }
+    }
+
+    /**
+     * 记下这次调用读了什么（只收成功、只收只读取证类工具）。
+     *
+     * 不记全文、不记回执：兜底报告只需要「扫过哪里」，把回执也带上就又变成一份要计费的上下文。
+     */
+    private fun recordDigest(event: AgentStreamEvent.ToolExecuted) {
+        if (!event.ok || event.name !in DIGEST_TOOLS) return
+        val args = runCatching { JsonParser.parseString(event.arguments).asJsonObject }.getOrNull()
+        val target = DIGEST_ARG_KEYS
+            .mapNotNull { key -> args?.get(key)?.takeIf { it.isJsonPrimitive }?.asString?.trim() }
+            .firstOrNull { it.isNotEmpty() }
+            ?: return
+        val line = "${event.name}: ${target.replace(WHITESPACE, " ").take(DIGEST_CHARS)}"
+        if (callDigest.lastOrNull() == line) return
+        if (callDigest.size >= DIGEST_CAPACITY) callDigest.removeAt(0)
+        callDigest += line
     }
 
     /** 回执里的 `位置：路径:行号` 用来把「只有路径」的条目升级成可跳转的引用。 */
@@ -182,6 +254,26 @@ class SubAgentTrace internal constructor(val type: SubAgentType) {
 
         /** 回执里的机器可读位置（见 `ApplyEditTool.position`）。 */
         val POSITION = Regex("""位置：(\S+):(\d+)""")
+
+        /** 兜底报告里值得回放的只读取证工具：写工具由 changedFiles 单独记账。 */
+        val DIGEST_TOOLS = setOf(
+            "read_file", "file_outline", "search_code", "glob_files", "list_directory",
+            "find_symbol", "find_references", "call_hierarchy", "read_diagnostics",
+            "project_dependencies", "library_api", "git_info",
+        )
+
+        /** 取证工具里表示「看了哪儿」的参数，按优先级取第一个非空的。 */
+        val DIGEST_ARG_KEYS = listOf(
+            "path", "query", "pattern", "symbol", "class", "filter", "action", "command",
+        )
+
+        val WHITESPACE = Regex("""\s+""")
+
+        /** 兜底报告最多回放多少条、每行多长、文本截多少：它只是线索，不该自己撑爆上下文。 */
+        private const val DIGEST_CAPACITY = 60
+        private const val DIGEST_CHARS = 120
+        private const val PARTIAL_DIGEST_LINES = 20
+        private const val PARTIAL_TEXT_CHARS = 1_200
 
         private const val DETAIL_CHARS = 240
     }

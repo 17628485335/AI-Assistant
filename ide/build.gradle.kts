@@ -18,7 +18,10 @@ dependencies {
     implementation(project(":core"))
 
     intellijPlatform {
-        intellijIdeaCommunity("2025.2")
+        // 必须与「实际安装并运行插件的 IDE」保持同一 build：Compose/Jewel 的平台内部 API
+        // 在小版本之间也会变签名（例如 2025.2.4 给 List.Unordered.create 加了 markerMinWidth），
+        // 编译目标落后就会在运行时抛 NoSuchMethodError。
+        intellijIdeaCommunity("2025.2.4")
         bundledPlugin("com.intellij.java")
         testFramework(TestFrameworkType.Platform)
         // 引入平台自带的 Compose 运行时与 Jewel UI 组件（2025.1+ 提供）。
@@ -39,7 +42,8 @@ dependencies {
 intellijPlatform {
     pluginConfiguration {
         ideaVersion {
-            sinceBuild = "242"
+            // 代码按 2025.2.4（252.27397）的 Jewel 桥接 API 编译，早于该 build 会缺方法。
+            sinceBuild = "252.27397"
         }
     }
 }

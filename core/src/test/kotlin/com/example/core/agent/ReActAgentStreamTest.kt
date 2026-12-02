@@ -317,4 +317,148 @@ class ReActAgentStreamTest {
             .runStream("看目录").toList()
         assertTrue(opened.filterIsInstance<AgentStreamEvent.ToolExecuted>().single().ok)
     }
+
+    /**
+     * 测试用的工具表：名字对得上即可。
+     *
+     * 返回内容带上参数，否则五条 `read_file` 的结果逐字相同，会先被「输出指纹重复」判成死循环，
+     * 测到的东西就不再是扫描闸门了。
+     */
+    private fun scanRegistry(): ToolRegistry = ToolRegistry().apply {
+        listOf(
+            "search_code", "list_directory", "glob_files", "find_symbol",
+            "read_file", "apply_edit", "dispatch_subagent",
+        )
+            .forEach { name ->
+                register(ToolSpec(name, name)) { args ->
+                    "$name " + args.entries.joinToString { "${it.key}=${it.value}" }
+                }
+            }
+    }
+
+    /**
+     * 宽范围排查：主对话自己扫到第 4 次就不再执行。
+     *
+     * 实测「查找这个项目的bug」一轮 27 条工具结果、0 次 dispatch，模型在 thinking 里四次复述
+     * 「broad read-only sweeps must start with one explorer call」之后仍然自己读了二十多步。
+     * 提示词对它只是背景音，只有「不执行」这个信号能把它掰回来。
+     */
+    @Test
+    fun `blocks the fourth self scan of a turn`() = runBlocking {
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("1", "list_directory", """{"path":"."}"""),
+                        ToolCall("2", "search_code", """{"query":"bug"}"""),
+                        ToolCall("3", "glob_files", """{"pattern":"**/*.java"}"""),
+                        ToolCall("4", "find_symbol", """{"name":"Foo"}"""),
+                    ),
+                ),
+                emptyList<String>() to LlmResponse("先派 explorer 看看"),
+            ),
+        )
+        val agent = ReActAgent(client, scanRegistry())
+
+        val executed = agent.runStream("查找这个项目的bug")
+            .toList().filterIsInstance<AgentStreamEvent.ToolExecuted>()
+
+        assertEquals(4, executed.size)
+        assertTrue(executed.take(3).all { it.ok })
+        val blocked = executed.last()
+        assertEquals("find_symbol", blocked.name)
+        assertFalse(blocked.ok)
+        assertTrue(blocked.content.contains("先派 explorer"))
+        assertTrue(blocked.content.contains("dispatch_subagent"))
+    }
+
+    /** 派过一次子代理，闸门就解除：之后的扫描是执行，不是侦察。 */
+    @Test
+    fun `a dispatched explorer releases the scan gate`() = runBlocking {
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("1", "list_directory", """{"path":"."}"""),
+                        ToolCall("2", "search_code", """{"query":"bug"}"""),
+                        ToolCall("3", "glob_files", """{"pattern":"**/*.java"}"""),
+                        ToolCall(
+                            "4", "dispatch_subagent",
+                            """{"type":"explorer","task":"扫一遍 api 模块"}""",
+                        ),
+                    ),
+                ),
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("5", "find_symbol", """{"name":"Foo"}""")),
+                ),
+                emptyList<String>() to LlmResponse("汇总完成"),
+            ),
+        )
+        val agent = ReActAgent(client, scanRegistry())
+
+        val executed = agent.runStream("查找这个项目的bug")
+            .toList().filterIsInstance<AgentStreamEvent.ToolExecuted>()
+
+        assertTrue(executed.all { it.ok }, "派过 explorer 之后不该再拦：${executed.map { it.content }}")
+        assertEquals(5, executed.size)
+    }
+
+    /**
+     * 动过文件之后解禁：那之后的扫描是改动的前提与复查，拦下只会让改动失去验证。
+     *
+     * 不加上会被真实场景咬到：搜两次、看一眼目录、改一处、再搜一次验证——最后那次被拒，
+     * 模型手里就只剩一个没验证过的编辑。
+     */
+    @Test
+    fun `a successful edit releases the scan gate`() = runBlocking {
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("1", "list_directory", """{"path":"."}"""),
+                        ToolCall("2", "search_code", """{"query":"bug"}"""),
+                        ToolCall("3", "glob_files", """{"pattern":"**/*.java"}"""),
+                        ToolCall("4", "apply_edit", """{"path":"A.java"}"""),
+                    ),
+                ),
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("5", "find_symbol", """{"name":"Foo"}""")),
+                ),
+                emptyList<String>() to LlmResponse("改完并核对过"),
+            ),
+        )
+        val agent = ReActAgent(client, scanRegistry())
+
+        val executed = agent.runStream("修掉这个 bug")
+            .toList().filterIsInstance<AgentStreamEvent.ToolExecuted>()
+
+        assertTrue(executed.all { it.ok }, "动过文件之后不该再拦：${executed.map { it.content }}")
+        assertEquals(5, executed.size)
+    }
+
+    /** `read_file` 不计入：定位之后的精读是正常动作，改一个小 bug 读四个文件不该被拦。 */
+    @Test
+    fun `reads are not counted as scans`() = runBlocking {
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    (1..5).map { ToolCall("$it", "read_file", """{"path":"F$it.java"}""") },
+                ),
+                emptyList<String>() to LlmResponse("看完了"),
+            ),
+        )
+        val agent = ReActAgent(client, scanRegistry())
+
+        val executed = agent.runStream("看看这几个文件")
+            .toList().filterIsInstance<AgentStreamEvent.ToolExecuted>()
+
+        assertEquals(5, executed.size)
+        assertTrue(executed.all { it.ok })
+    }
 }

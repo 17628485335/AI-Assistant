@@ -15,6 +15,7 @@ import com.example.core.message.HumanMessage
 import com.example.core.message.Message
 import com.example.core.message.Role
 import com.example.core.message.ToolCall
+import com.example.core.message.ToolMessage
 import com.example.core.tool.ToolRegistry
 import com.example.core.tool.ToolResult
 import com.google.gson.JsonParser
@@ -196,13 +197,18 @@ class ReActAgent(
         val targetHits = HashMap<String, Int>()
         // 上一轮出现「同一目标反复查」：下一轮请求里注入换目标的提示。
         var repeatedTarget = false
+        // 本轮主对话自己扫了几次（见 [SCAN_TOOLS]）：第 [SCAN_GATE_AFTER] 次之后不再放行。
+        var scanCalls = 0
+        // 分工已经建立：本轮派过子代理、写下了计划，或已经动过文件。
+        // 之后读局部代码是执行与复查，不再算侦察。
+        var released = false
 
         while (stepLimit == null || steps < stepLimit || forceSummary) {
             steps++
             emit(AgentStreamEvent.LlmCallStarted(steps))
 
             // 收尾轮：只允许再要一次总结，不再执行任何工具。
-            // 提示只作用于本次请求，不写入对话历史。
+            // 提示只作用于本次请求，不写入对话历史；它挂在这份请求的最后一条消息尾部（见 [requestWithHint]）。
             val finalRound = forceSummary || (stepLimit != null && steps >= stepLimit)
             val hint = when {
                 forceSummary -> FORCE_SUMMARY_HINT
@@ -217,10 +223,7 @@ class ReActAgent(
             // 历史不裁剪：全量随请求发送，前缀只增不减，缓存可以一路命中。
             // 唯一的瘦身手段是摘图片——整体超预算时才触发，且图片无法按文本裁剪。
             shedImagesUntilFit(conversation)
-            val request = buildList {
-                addAll(conversation)
-                if (hint != null) add(Message.system(hint))
-            }
+            val request = if (hint != null) requestWithHint(conversation, hint) else conversation
 
             var response: LlmResponse? = null
             chatStream(request).collect { event ->
@@ -308,6 +311,13 @@ class ReActAgent(
             // 审批闸门：计划还没被用户确认（或刚探索完、还没有计划）时，写操作一律不执行。
             enforceApprovalGate(toolCalls, pending, results)
 
+            // 扫描闸门：宽范围排查该由 explorer 完成，主对话自己扫到第 4 次起不再执行（见 [enforceScanGate]）。
+            scanCalls = enforceScanGate(
+                toolCalls, pending, results,
+                scans = scanCalls,
+                released = released || planItems.isNotEmpty(),
+            )
+
             // 同一目标的重复取证：`read_file` 分两次读同一个 .iml、`mvn -q` 换成 `mvn -o -q`
             // 重跑同一条命令——参数确实不同，逐字节判重兜不住，但拿到的仍是同一件事实。
             pending.toList().forEach { index ->
@@ -335,6 +345,16 @@ class ReActAgent(
 
             // 计划、探索的状态在这里统一推进：结果回来了才知道它们是否真的落地。
             advanceOrchestration(toolCalls, results)
+
+            // 解禁信号同样只看成功：派发失败（如 Chat 模式派 executor 被拒）不算分工已经建立。
+            // 改过文件也算：动手之后的扫描是执行的前提与复查，拦下只会让改动失去验证。
+            toolCalls.forEachIndexed { index, call ->
+                val result = results[index] ?: return@forEachIndexed
+                if (!result.ok) return@forEachIndexed
+                if (call.name == DISPATCH_SUBAGENT_TOOL || call.name == PLAN_TOOL || writesWorkspace(call)) {
+                    released = true
+                }
+            }
 
             // 探索结果后直接给出下一步：结论是规划的输入，不是开干许可（抢跑由审批闸门拦）。
             toolCalls.forEachIndexed { index, call ->
@@ -543,6 +563,30 @@ class ReActAgent(
     }
 
     /**
+     * 把一次性提示挂进这次请求：并入最后一条消息的正文尾部，而不是再追加一条 System。
+     *
+     * 提示（收敛/换目标/收尾）本来就只在本次请求生效、不进历史，挂在哪里对模型是等价的；
+     * 之所以不追加 System，是为了少一种前缀变化：有的网关会把散落的 System 重新归并回头部，
+     * 那样这次请求从第一个字节起就和上一次对不上，整段前缀缓存作废。并进最后一条 tool 消息
+     * （或助手正文）只动尾巴，公共前缀仍止于上一步的末尾。
+     *
+     * [conversation] 原样不动：提示既不会进历史，也不会被落盘或重放。
+     */
+    private fun requestWithHint(conversation: List<Message>, hint: String): List<Message> {
+        val last = conversation.lastOrNull()
+        val merged = when (last) {
+            is ToolMessage -> last.copy(content = last.content + hintSuffix(hint))
+            is AiMessage -> last.copy(content = last.content.orEmpty() + hintSuffix(hint))
+            // 没有可挂载的正文（比如第一步就要求收尾）：退回追加一条 System，提示不能丢。
+            else -> return conversation + Message.system(hint)
+        }
+        return conversation.dropLast(1) + merged
+    }
+
+    /** 提示并入正文时的包裹：与工具回执隔开，模型才分得清哪句是结果、哪句是约束。 */
+    private fun hintSuffix(hint: String): String = "\n\n<system_hint>\n$hint\n</system_hint>"
+
+    /**
      * 实测上下文超过窗口 [HistorySummarizer.TRIGGER_RATIO] 时压缩较早轮次。
      *
      * 触发点放在每次 LLM 调用结束后：服务端刚返回的 usage 是这一次请求的真实输入量，
@@ -661,6 +705,46 @@ class ReActAgent(
             iterator.remove()
             results[index] = ToolResult(false, "本轮不执行 ${call.name}：$reason")
         }
+    }
+
+    /**
+     * 扫描闸门：主对话自己扫仓库时，第 [SCAN_GATE_AFTER] 次之后一律不执行。
+     *
+     * 判据是「按范围取了多少次」而不是「读了多少文件」：[SCAN_TOOLS] 那四个工具回答的是
+     * 「仓库里有什么」，一次就能带回几十条路径；`read_file` 不算——定位之后的精读是正常动作，
+     * 改一个小 bug 读四个文件不该被拦。
+     *
+     * 为什么必须拦而不是只提示：实测「查找这个项目的bug」那一轮 27 条工具结果、0 次 dispatch，
+     * 模型在 thinking 里四次复述「every broad read-only sweep must start with one explorer call」
+     * 之后仍然自己读了二十多步——提示词对它只是背景音，只有「不执行」才是它读得懂的信号。
+     *
+     * @param scans 本轮已经自行扫描的次数（被拦下的不计数，闸门之后保持关闭直到解禁）。
+     * @param released 分工已经建立（派过子代理、写下了计划，或已经动过文件）：随后的扫描是执行，不是侦察。
+     * @return 更新后的本轮扫描次数
+     */
+    private fun enforceScanGate(
+        toolCalls: List<ToolCall>,
+        pending: MutableList<Int>,
+        results: Array<ToolResult?>,
+        scans: Int,
+        released: Boolean,
+    ): Int {
+        if (released) return scans
+        var count = scans
+        val iterator = pending.iterator()
+        while (iterator.hasNext()) {
+            val index = iterator.next()
+            if (toolCalls[index].name !in SCAN_TOOLS) continue
+            if (count < SCAN_GATE_AFTER) {
+                count++
+                continue
+            }
+            iterator.remove()
+            // noNewInfo：这是回执不是观察。它既不算「本轮有收获」，也不该进输出指纹的重复计数
+            // （回执文案每步都一样，不声明就会被当成「同一份输出出现三次」直接判死循环）。
+            results[index] = ToolResult(false, SCAN_GATE_NOTE, noNewInfo = true)
+        }
+        return count
     }
 
     /**
@@ -999,7 +1083,30 @@ class ReActAgent(
             "已经执行了很多步工具调用。请先回顾已有输出：如果问题已经定位，请直接给出结论；" +
                 "只有确实缺少关键信息时才继续调用工具，并避免重复之前执行过的命令。" +
                 "需要用户拍板的事（范围、方案选择、确认计划）例外：仍要用 ask_user 提出并结束本轮，" +
-                "不要写成正文末尾的一句话——正文里的问题没有可点的选项，用户只能打字，会被当成新一轮任务。"
+                "不要写成正文末尾的一句话——正文里的问题没有可点的选项，用户只能打字，会被当成新一轮任务。" +
+                "若这一轮是从零开始的宽范围排查（找 bug、审计、摸陌生模块）且一次 explorer 都没派过，" +
+                "收尾前先派一次：把已经看过的区域写进 task，让它在独立上下文里接着扫，" +
+                "主对话的上下文留给结论。"
+
+        /**
+         * 「自己扫仓库」的判据：按范围取东西的探索调用。
+         *
+         * 不收 `read_file`（定位后的精读是正常动作）、不收 `run_command`（grep / find / git diff 与
+         * 跑测试在同一个工具里，靠字符串猜会把 CI 一起拦掉）。改用 shell 绕过时这道闸门拦不住，
+         * 那一段交给提示词里的计数规则兜。
+         */
+        private val SCAN_TOOLS = setOf("search_code", "list_directory", "glob_files", "find_symbol")
+
+        /** 本轮允许自行扫描的次数：第 4 次起不执行，要先派 explorer。 */
+        private const val SCAN_GATE_AFTER = 3
+
+        /** 扫描闸门的回执：说清为什么拦，以及下一步只有哪两条路。 */
+        private const val SCAN_GATE_NOTE =
+            "本轮不执行：主对话自行扫描已达 $SCAN_GATE_AFTER 次，宽范围排查要先派 explorer。" +
+                "读进主对话的源码会一直留在上下文里——扫到二十个文件时，上下文里只剩源码、没有判断。" +
+                "下一步只有两条：① dispatch_subagent（type=explorer，task=要查清什么，files=一个目录或模块），" +
+                "范围不确定就把范围本身写进 task，让报告指出还该看哪里；② 直接基于已有结果收尾。" +
+                "计划一旦写下（todo_write）或 explorer 已派出，这道闸门即刻解除，之后照常读局部代码。"
 
         /** 死循环或硬上限后的收尾提示：这一轮只允许写结论。 */
         private const val FORCE_SUMMARY_HINT =

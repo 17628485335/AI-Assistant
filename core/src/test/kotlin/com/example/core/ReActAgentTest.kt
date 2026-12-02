@@ -544,9 +544,33 @@ class ReActAgentTest {
 
         agent.run("question")
 
-        val hint = client.receivedMessages[2].lastOrNull { it.role == Role.SYSTEM }?.content.orEmpty()
+        val hint = client.receivedMessages[2].last().content.orEmpty()
         assertTrue(hint.contains("ask_user"))
         assertTrue(hint.contains("不要写成正文末尾"))
+    }
+
+    /**
+     * 提示挂在最后一条工具结果尾部，而不是再追加一条 System。
+     *
+     * 追加 System 会让这次请求多出一条尾部消息：网关若把散落的 System 归并回头部，
+     * 从第一个字节起就和上一次对不上，整段前缀缓存作废。并进正文只动尾巴。
+     */
+    @Test
+    fun `soft step hint rides on the last tool message`() {
+        val infinite = LlmResponse("", listOf(ToolCall("1", "unknown", "{}")))
+        val client = FakeClient(List(20) { infinite })
+        val agent: Agent = ReActAgent(client, ToolRegistry(), maxSteps = 10, softSteps = 3)
+
+        agent.run("question")
+
+        val request = client.receivedMessages[2]
+        // 尾部仍是 tool 消息本身，提示并进了它的正文。
+        assertEquals(Role.TOOL, request.last().role)
+        assertTrue(request.last().content.orEmpty().endsWith("</system_hint>"))
+        assertEquals(0, request.count { it.role == Role.SYSTEM })
+
+        // 提示不进历史：下一次请求里只有本次这一条，上一步的工具回执仍是原文。
+        assertEquals(1, client.receivedMessages[3].count { it.content?.contains("<system_hint>") == true })
     }
 
     @Test

@@ -70,4 +70,33 @@ class LlmSettingsMigrationTest {
 
         assertEquals(custom, state.promptCodingAndToolRules)
     }
+
+    /**
+     * 数到 3 就派：判据从「任务类型」改成计数器。
+     *
+     * 实测「查找这个项目的bug」那一轮，模型四次复述了「宽范围扫描要先派 explorer」之后仍然自己读了
+     * 二十多步——规则越需要它自己解释越容易被跳过，所以这句必须跟着默认值一起发出去。
+     */
+    @Test
+    fun `default rules count self scans`() {
+        assertTrue(LlmSettings.State().promptCodingAndToolRules.contains("Count Them: three reconnaissance calls"))
+    }
+
+    /** 已经存过旧版编排规则的配置要补上这一句（否则手头会话永远拿不到新规则）。 */
+    @Test
+    fun `upgrades configs that predate the scan counter`() {
+        val state = LlmSettings.State().apply {
+            promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                "Count Them: three reconnaissance calls",
+                "",
+            )
+        }
+        assertFalse(state.promptCodingAndToolRules.contains("Count Them"))
+
+        state.migrateLegacy()
+
+        assertTrue(state.promptCodingAndToolRules.contains("Count Them: three reconnaissance calls"))
+        // 只补一次：结尾句仍然是原来的，不能因为重复跑迁移而堆两份。
+        assertEquals(1, Regex("Count Them").findAll(state.promptCodingAndToolRules).count())
+    }
 }

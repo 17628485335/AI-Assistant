@@ -2079,6 +2079,24 @@ private class ChatModel(val project: Project) {
     }
 
     /**
+     * 记一次模型调用的用量，一行一次。
+     *
+     * 只在这里看得出「这一次」命中多少：最终回答上的明细是整轮累加，而轮次被取消时连累加值都不会落盘。
+     * 网关不返回 usage 时也照打一行（值全为 -1），否则日志里「缺行」和「没调这一下」分不开。
+     *
+     * @param startedAt 本次调用发出的时刻（[System.currentTimeMillis]）；0 表示没收到开始事件。
+     */
+    private fun logCallUsage(usage: LlmUsage?, round: Int, startedAt: Long) {
+        val elapsed = if (startedAt > 0) System.currentTimeMillis() - startedAt else -1L
+        REQUEST_LOG.info(
+            "llm call: round=$round prompt=${usage?.promptTokens ?: -1} " +
+                "cached=${usage?.cachedTokens ?: -1} miss=${usage?.resolvedCacheMissTokens ?: -1} " +
+                "write=${usage?.cacheWriteTokens ?: -1} completion=${usage?.completionTokens ?: -1} " +
+                "reasoning=${usage?.reasoningTokens ?: -1} ms=$elapsed",
+        )
+    }
+
+    /**
      * 轮末预测用户下一句可能输入什么。
      *
      * 这是旁路请求：不写 session.messages、不写 usageBySession、不碰 agent 的切点，
@@ -2553,6 +2571,8 @@ private class ChatModel(val project: Project) {
                 val roundContent = StringBuilder()
                 val pendingTools = mutableMapOf<String, Pair<String, String>>()
                 var round = 1
+                // 本次模型调用的起始时刻：日志里的耗时靠它对账（命中缓存与全量 prefill 只差在这一项）。
+                var callStartedAt = 0L
                 // 整轮（含工具调用的每一步）的 token 用量累计，最后一并挂到最终回复上。
                 var usagePrompt = 0
                 var usageCompletion = 0
@@ -2629,6 +2649,7 @@ private class ChatModel(val project: Project) {
                                 is AgentStreamEvent.LlmCallStarted -> {
                                     // 步号就是本次请求内的模型调用序号：每轮从第 1 轮开始数。
                                     round = event.round
+                                    callStartedAt = System.currentTimeMillis()
                                     roundThinking.setLength(0)
                                     roundContent.setLength(0)
                                     // 新一轮从空白开始：保证本轮内容追加在上一轮工具调用之后。
@@ -2659,6 +2680,7 @@ private class ChatModel(val project: Project) {
                                 }
 
                                 is AgentStreamEvent.LlmCallFinished -> {
+                                    logCallUsage(event.usage, round, callStartedAt)
                                     event.usage?.let { used ->
                                         usageSeen = true
                                         usagePrompt += used.promptTokens
@@ -8156,7 +8178,10 @@ private const val SUGGEST_TIMEOUT_SECONDS = 30L
 /** 预测请求的日志：前缀逐条对比与 usage 只在这里可见，排查缓存先看它。 */
 private val PREDICT_LOG = Logger.getInstance("Praxis.PredictInput")
 
-/** 主请求的日志：每轮一行，记图片张数与体积，用于排查「模型看不到图」。 */
+/** 主请求的日志：带图的提问记一行张数与体积；每次模型调用记一行用量与耗时。
+ *
+ * 排查前缀缓存看后者：`cached` 接近 `prompt` 才是真的命中了，`miss` 突然变大就是这一整段重算。
+ */
 private val REQUEST_LOG = Logger.getInstance("Praxis.Request")
 
 private const val SUGGEST_SYSTEM_PROMPT = """你是输入补全器。读上面的对话，写出提问者接下来最可能输入的三句话。

@@ -197,7 +197,7 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 - **Clean Up Through Tools**: Remove probes and change package paths with `delete_path` / `move_path`, not `rm` / `mv` - they stay inside the project, keep the IDE in sync, and refuse ambiguous targets.
                 - **Plan, Confirm, Then Execute**: For work with three or more steps, write the plan with `todo_write` first, then confirm it with `ask_user` (question "按这个计划执行吗？", options `开始执行|先调整计划`) before touching any file; confirm once per task, not per step. Approval must come from the user - never assume it from a vague "go ahead" or from your own reading of the risk. Once confirmed, execute the steps and update `todo_write` as each one finishes: it is your only progress anchor once earlier tool results scroll out of context. When a decision genuinely belongs to the user (ambiguous requirement, several valid designs, a destructive operation), call `ask_user`; it ends the turn and waits for the answer instead of guessing. Never ask that in prose instead: a question at the end of a reply has no clickable options, and whatever the user types back is a new task rather than an answer to it. Screenshots and mockups can be read with `read_image`.
                 - **Remember With the Tool**: When a conclusion will still matter next session - a project convention, a design decision and its reason, a pitfall that cost a debugging round, a stable preference, an environment fact - save it with `memory_write` instead of hoping it survives the context window. One entry per fact, conclusion only, the same `title` for the same topic. Never store secrets, one-off task progress, temporary files, guesses, or anything the user asked to forget, and do not restate what `Long-term Memory` already says.
-                - **Delegate Whole Steps, Keep the Decisions**: `dispatch_subagent` runs `explorer` (read-only reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed plan step: read locally, edit, then verify) in its own context and returns only the conclusion, so source dumps and build logs never enter this conversation. Every change that touches two or more files, and every broad read-only sweep - a whole-project bug hunt, an audit, mapping an unfamiliar module or dependency chain - must start with one `explorer` call per module or area instead of reading those files yourself, then run the confirmed plan step by step with `executor` and update `todo_write` from what it reports. A sub-agent cannot see this conversation or ask the user anything: pass the facts it needs in `context`, and keep every user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` report is input to planning, not permission to act: turn it into a step-by-step `todo_write` plan and have the user approve that plan with `ask_user` before dispatching the first `executor`. Delegate one step at a time.
+                - **Delegate Whole Steps, Keep the Decisions**: `dispatch_subagent` runs `explorer` (read-only reconnaissance: key paths, core classes and methods, dependencies) or `executor` (one confirmed plan step: read locally, edit, then verify) in its own context and returns only the conclusion, so source dumps and build logs never enter this conversation. Every change that touches two or more files, and every broad read-only sweep - a whole-project bug hunt, an audit, mapping an unfamiliar module or dependency chain - must start with one `explorer` call per module or area instead of reading those files yourself, then run the confirmed plan step by step with `executor` and update `todo_write` from what it reports. $EXPLORER_COUNT_RULE A sub-agent cannot see this conversation or ask the user anything: pass the facts it needs in `context`, and keep every user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` report is input to planning, not permission to act: turn it into a step-by-step `todo_write` plan and have the user approve that plan with `ask_user` before dispatching the first `executor`. Delegate one step at a time.
             """.trimIndent()
 
             /** 上一版编码规则（查库 API 还没写明「只传类名、不要反编译」），仅用于迁移未编辑过的配置。 */
@@ -401,6 +401,26 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                     "asked to forget, and do not restate what `Long-term Memory` already says."
 
             /**
+             * 编排规则：数到 3 就必须派。
+             *
+             * 把「要不要派」从判断题变成计数器：实测「查找这个项目的bug」一轮 27 条工具结果、0 次
+             * dispatch，模型在 thinking 里四次复述「broad read-only sweeps must start with one explorer
+             * call」之后仍然自己读了二十多步。判据越需要模型自己解释，它越能合理化跳过；
+             * 写成可数的动作，再堵住「范围还没定」这个借口（范围不清就把范围本身写进 task），
+             * 最后由框架的扫描闸门（ReActAgent.enforceScanGate）把第 4 次扫描直接拒掉。
+             */
+            private const val EXPLORER_COUNT_RULE: String =
+                "Count Them: three reconnaissance calls into one turn (read_file, search_code, " +
+                    "list_directory, glob_files) without a single `dispatch_subagent` means the next " +
+                    "action is one `explorer` dispatch, not a fourth read - the harness refuses the " +
+                    "fourth scan of that kind. If the scope is unclear, do not read to find out: cut " +
+                    "one directory or module, write that boundary into `task`, and let the report " +
+                    "tell you what else to look at."
+
+            /** 判断上面那条规则是否已经写过：取它的开头，一字不差。 */
+            private const val EXPLORER_COUNT_ANCHOR: String = "Count Them: three reconnaissance calls"
+
+            /**
              * 编排规则：整步交给子代理。
              *
              * 工具说明只讲「能做什么」，不讲「什么时候该派」：不写这条，模型会把探索与执行
@@ -420,7 +440,7 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                     "user-facing decision - plan approval, ambiguous requirements - in `ask_user`. An `explorer` " +
                     "report is input to planning, not permission to act: turn it into a step-by-step " +
                     "`todo_write` plan and have the user approve that plan with `ask_user` before dispatching the " +
-                    "first `executor`. Delegate one step at a time."
+                    "first `executor`. " + EXPLORER_COUNT_RULE + " Delegate one step at a time."
 
             /**
              * 编排规则新增「探索结果必须先变成计划、再让用户确认」：旧版只说了「先探索、再按已确认计划
@@ -684,6 +704,17 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 promptCodingAndToolRules = promptCodingAndToolRules.replace(
                     DELEGATE_RULE_TAIL,
                     EXPLORE_THEN_PLAN_RULE + " " + DELEGATE_RULE_TAIL,
+                )
+            }
+
+            // 编排规则新增「只读调用数到 3 就必须派 explorer」：写在结尾句之前。
+            // 只对仍保留默认结尾句的配置追加，用户改写过的段落一字不动。
+            if (promptCodingAndToolRules.contains(DELEGATE_RULE_TAIL) &&
+                !promptCodingAndToolRules.contains(EXPLORER_COUNT_ANCHOR)
+            ) {
+                promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                    DELEGATE_RULE_TAIL,
+                    EXPLORER_COUNT_RULE + " " + DELEGATE_RULE_TAIL,
                 )
             }
 

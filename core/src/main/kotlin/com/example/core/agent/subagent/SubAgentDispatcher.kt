@@ -1,8 +1,11 @@
 package com.example.core.agent.subagent
 
+import com.example.core.agent.AgentStreamEvent
 import com.example.core.context.ContextPolicy
 import com.example.core.llm.LlmClient
+import com.example.core.message.Message
 import com.example.core.tool.Tool
+import java.util.UUID
 
 /**
  * 子代理派发入口：按 [SubAgentRequest.type] 选择策略，用独立上下文执行。
@@ -32,6 +35,27 @@ class SubAgentDispatcher(
      * 具体平台的命令集，core 不硬编码一份白名单；不传时只读子代理的 `run_command` 会在执行时被拒。
      */
     private val readOnlyCommandGuard: ((String) -> String?)? = null,
+    /**
+     * 子代理每一轮事件（含首轮）的转发口。
+     *
+     * 宿主（IDE）用它把子代理的过程写进会话文件、刷到独立窗口；不传就是原来的「用完即弃」。
+     * 回调在子代理的执行线程上，实现必须自己切到 UI 线程。
+     */
+    private val onSessionEvent: (SubAgentSession, AgentStreamEvent) -> Unit = { _, _ -> },
+    /**
+     * 会话一次执行结束时回调（成功/失败都会调）。
+     *
+     * 派发那一路的异常被 [dispatch] 吞成了失败结果，事件流里不会有收尾信号；
+     * 宿主靠这个把窗口上的「执行中」改回来。
+     */
+    private val onSessionClosed: (SubAgentSession) -> Unit = {},
+    /**
+     * 宿主的共享规则（语气、安全边界、引用格式、项目规范）。
+     *
+     * 子代理拿不到主对话的 system，用户/项目级的约定由这里补进角色段之后（见
+     * [SubAgentContext.systemPromptFor]）。不给就只跑角色提示词，行为与原来一致。
+     */
+    private val sharedRules: () -> String = { "" },
 ) {
 
     private val strategies: Map<SubAgentType, SubAgentStrategy> = mapOf(
@@ -39,7 +63,7 @@ class SubAgentDispatcher(
         SubAgentType.EXECUTOR to ExecutorSubAgent(),
     )
 
-    fun dispatch(request: SubAgentRequest): SubAgentResult {
+    fun dispatch(request: SubAgentRequest, sessionId: String = UUID.randomUUID().toString()): SubAgentResult {
         if (request.task.isBlank()) {
             return SubAgentResult.failed(request.type, "task 不能为空：写清这一步要查清/改完什么")
         }
@@ -51,16 +75,44 @@ class SubAgentDispatcher(
         }
         val strategy = strategies[request.type]
             ?: return SubAgentResult.failed(request.type, "没有登记子代理策略：${request.type.id}")
+        val session = try {
+            start(request, sessionId)
+        } catch (e: Exception) {
+            return SubAgentResult.failed(request.type, "子代理执行失败：${e.message ?: e.javaClass.simpleName}")
+        }
         return try {
-            strategy.run(
-                SubAgentContext(
-                    client, budget, availableTools(), rootPath, decorateTools, readOnlyCommandGuard,
-                ),
-                request,
-            )
+            session.stream { event -> onSessionEvent(session, event) }
+            strategy.report(session.trace)
         } catch (e: Exception) {
             // 子代理内部的失败不能把编排器那一轮一起崩掉：把原因带回主线，它还能换策略继续。
             SubAgentResult.failed(request.type, "子代理执行失败：${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            onSessionClosed(session)
         }
     }
+
+    /**
+     * 建一个子代理会话（不执行）。
+     *
+     * [history] 为空 = 新派发；非空 = 重启后按落盘历史恢复，继续聊时用同一套工具与提示词。
+     */
+    fun start(
+        request: SubAgentRequest,
+        sessionId: String,
+        history: List<Message> = emptyList(),
+    ): SubAgentSession {
+        val strategy = strategies[request.type]
+            ?: throw IllegalArgumentException("没有登记子代理策略：${request.type.id}")
+        val context = context()
+        val systemPrompt = context.systemPromptFor(strategy.systemPrompt(context))
+        return context.startSession(request.type, request, sessionId, systemPrompt, history)
+    }
+
+    /** 恢复用的工厂：宿主只持有 request 与落盘历史，不需要知道策略细节。 */
+    fun resume(request: SubAgentRequest, sessionId: String, history: List<Message>): SubAgentSession =
+        start(request, sessionId, history)
+
+    private fun context(): SubAgentContext = SubAgentContext(
+        client, budget, availableTools(), rootPath, decorateTools, readOnlyCommandGuard, sharedRules,
+    )
 }

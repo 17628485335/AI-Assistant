@@ -1,6 +1,7 @@
 package com.example.core.agent.subagent
 
 import com.example.core.tool.Tool
+import com.example.core.tool.ToolCallScope
 import com.example.core.tool.ToolFailure
 import com.example.core.tool.ToolIcons
 import com.example.core.tool.ToolMeta
@@ -45,7 +46,12 @@ internal const val DISPATCH_SUBAGENT_TOOL = "dispatch_subagent"
             name = "context",
             description = "已知前提：explorer 的关键路径、用户的确认、上一步的报错；子代理看不到本对话",
         ),
-        ToolParam(name = "files", description = "相关文件或目录，逗号/换行分隔；子代理从这里开始定位"),
+        ToolParam(
+            name = "files",
+            description = "3~5 个具体入口文件，逗号/换行分隔：告诉子代理「从哪个文件开始读」，它就能直接开工。" +
+                "不要只写目录或整个模块——一路的步数上限扫不完一个包，实测范围的量级就决定了它能不能收尾；" +
+                "确实定位不到具体文件时才写目录，并在 task 里说明为什么只能给目录",
+        ),
         ToolParam(
             name = "verify",
             description = "executor 的验证方式，如 `./gradlew :core:compileKotlin` 或具体测试类；留空由子代理选最小范围",
@@ -71,7 +77,7 @@ class DispatchSubAgentTool(private val dispatcher: SubAgentDispatcher) {
             verify = (args["verify"] as? String)?.trim().orEmpty(),
             step = (args["step"] as? String)?.trim().orEmpty(),
         )
-        val result = dispatcher.dispatch(request)
+        val result = dispatcher.dispatch(request, sessionId())
         // 失败走 ToolFailure：编排器侧的 ok=false 会进入它的终止与收敛判断，
         // 而把它当普通结果返回，模型容易读成「这一步做完了」继续往下走。
         // 已经落地的改动仍要随失败一起交回：子代理可能改了两个文件才被第三步卡住。
@@ -81,6 +87,15 @@ class DispatchSubAgentTool(private val dispatcher: SubAgentDispatcher) {
     }
 
     companion object {
+        /**
+         * 子代理会话 id：复用本次工具调用的 callId。
+         *
+         * 界面上的胶囊/卡片就是按这个 id 找会话文件的；拿不到调用 id 时（测试直接调 handler）
+         * 退回一个随机 id——会话仍能跑，只是不会和任何卡片对应。
+         */
+        private fun sessionId(): String =
+            ToolCallScope.callId?.takeIf { it.isNotBlank() } ?: java.util.UUID.randomUUID().toString()
+
         /** 注册入口：工具需要运行期的 dispatcher（持有 client 与工具表），不能走无参构造。 */
         fun tool(dispatcher: SubAgentDispatcher): Tool =
             Tool.of<DispatchSubAgentTool> { DispatchSubAgentTool(dispatcher).handle(it) }

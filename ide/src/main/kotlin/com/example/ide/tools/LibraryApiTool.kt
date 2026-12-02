@@ -1,5 +1,6 @@
 package com.example.ide.tools
 
+import com.example.core.tool.ToolFailure
 import com.example.core.tool.ToolIcons
 import com.example.core.tool.ToolMeta
 import com.example.core.tool.ToolParam
@@ -278,9 +279,14 @@ class LibraryApiTool(private val project: Project) {
      */
     private fun searchProjectLibraries(keyword: String, maxClasses: Int): String {
         val roots = ProjectLibraries.roots(project)
+        // 空 roots 是**瞬时状态**（项目模型刚在刷新、索引还没建完），不是一个结论：
+        // 实测同一项目前后几次都能正常列出 ~/.m2 的 jar，唯独一次返回了「项目没有可用的依赖库」，
+        // 模型把它当成事实，直接放弃继续找。按可重试失败上报，ok=false 才不会被当作答案。
         if (roots.isEmpty()) {
-            return "项目没有可用的依赖库（可能还没导入完，或不是 JVM 项目）。" +
-                "可传 jar + filter 指定要搜的 jar。"
+            throw ToolFailure(
+                "项目依赖索引还没就绪（IDE 尚未完成导入或正在刷新），本次没有搜索任何 jar——「项目没有依赖」不是结论。" +
+                    "稍等几秒后重试；也可以传 jar + filter 直接指定要搜的 jar。",
+            )
         }
 
         val deadline = System.currentTimeMillis() + SEARCH_BUDGET_MILLIS

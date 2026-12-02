@@ -59,6 +59,13 @@ data class SubAgentResult(
                 append('\n')
             }
         }
+        // 撞上步数上限：这一路的范围本身就超标了，得让编排器知道。
+        // 不说这句，它只会按同样的粒度去切下一路：实测三个 explorer 全部 12/12 步、
+        // 报告都是在收尾时被截断的，看着「完成」实际没扫完。
+        if (steps >= type.maxSteps) {
+            append("\n注意：已达到步数上限（").append(type.maxSteps).append(" 步），本轮是在收尾时被截断的，")
+            append("扫描范围可能没有覆盖完。下一路请给出 3~5 个具体入口文件，或把已确认的结论写进 context，从缺口继续。\n")
+        }
         if (ok && type == SubAgentType.EXECUTOR) {
             if (changedFiles.isEmpty()) append("\n注意：没有检测到文件改动。\n")
             if (verifications.isEmpty()) append("\n注意：没有检测到验证动作（未跑编译/测试），改动未经验证。\n")

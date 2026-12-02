@@ -205,10 +205,7 @@ object ToolText {
             }
         }
         val scope = if (start == 1 && end == total) "全文 $total 行" else "第 $start-$end 行"
-        if (scan.matched == 0) {
-            return "没有匹配：$scope 里没有出现「$pattern」（字面量，不区分大小写）。" +
-                "换更短的关键字更容易命中；需要正则语义（.*、\\b 等）请用 search_code 并设 regex=true。"
-        }
+        if (scan.matched == 0) return missMessage(pattern, scope, alternatives)
         return buildString {
             append(alternationNote)
             append("匹配 ${scan.matched} 处（$scope，不区分大小写）")
@@ -226,6 +223,32 @@ object ToolText {
 
     /** 一次搜串的结果：命中总数与列出的行（最多 [MAX_HITS] 条）。 */
     private class Scan(val matched: Int, val lines: List<String>)
+
+    /**
+     * 零命中时的回执：说清「到底搜了什么」，而不是把整串 pattern 当成一个结论。
+     *
+     * 实测两种误判都源于口径不清：
+     * - pattern 已经按「或」拆开逐个搜过，回执却只说「没有出现 A|B|C」，模型以为 `|` 没生效；
+     * - pattern 带反斜杠转义（`A\(|B\(`）时本就不拆，回执仍是「字面量」字样，
+     *   模型据此又白读了两个行段。
+     * 因此这里把真正搜过的关键字列出来，并把「为什么没拆」写进同一句。
+     */
+    private fun missMessage(pattern: String, scope: String, alternatives: List<String>): String = buildString {
+        append("没有匹配：$scope 里没有出现")
+        if (alternatives.isNotEmpty()) {
+            append("「${alternatives.joinToString("」「")}」中的任何一个（已按 | 拆成 ${alternatives.size} 个关键字逐个搜过）")
+        } else {
+            append("「$pattern」（字面量，不区分大小写")
+            if ('|' in pattern) append("，因带反斜杠转义未按 | 拆分")
+            append("）")
+        }
+        append("。换更短的关键字更容易命中")
+        if (alternatives.isEmpty() && '\\' in pattern) {
+            append("；pattern 里的反斜杠按字面量匹配，永远命不中——你要的是正则，请去掉转义写纯文本，或改用 search_code 并设 regex=true")
+        } else {
+            append("；需要正则语义（.*、\\b 等）请用 search_code 并设 regex=true")
+        }
+    }
 
     /** 在 [start]..[end] 内逐行找任意一个关键字（不区分大小写），一行只计一次。 */
     private fun scanLines(lines: List<String>, start: Int, end: Int, keywords: List<String>): Scan {

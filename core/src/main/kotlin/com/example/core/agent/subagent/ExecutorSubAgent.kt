@@ -14,8 +14,7 @@ class ExecutorSubAgent : SubAgentStrategy {
 
     override val type: SubAgentType = SubAgentType.EXECUTOR
 
-    override fun run(context: SubAgentContext, request: SubAgentRequest): SubAgentResult {
-        val trace = context.run(type, systemPrompt(context), request.prompt())
+    override fun report(trace: SubAgentTrace): SubAgentResult {
         val failedVerification = trace.verifications.firstOrNull { !it.ok }
         val failure = when {
             failedVerification != null ->
@@ -37,7 +36,8 @@ class ExecutorSubAgent : SubAgentStrategy {
         )
     }
 
-    private fun systemPrompt(context: SubAgentContext): String = SYSTEM_PROMPT.replace(ROOT_PLACEHOLDER, context.rootNote)
+    override fun systemPrompt(context: SubAgentContext): String =
+        SYSTEM_PROMPT.replace(ROOT_PLACEHOLDER, context.rootNote)
 
     private companion object {
         const val ROOT_PLACEHOLDER = "{{root}}"

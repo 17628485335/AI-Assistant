@@ -4,11 +4,10 @@ import com.example.core.agent.ReActAgent
 import com.example.core.context.ContextPolicy
 import com.example.core.llm.LlmClient
 import com.example.core.message.Message
+import com.example.core.message.Role
 import com.example.core.tool.Tool
 import com.example.core.tool.ToolFailure
 import com.example.core.tool.ToolRegistry
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.runBlocking
 
 /**
  * 一次派发可用的资源：模型客户端、上下文预算、父 agent 的工具表与项目根目录。
@@ -36,6 +35,18 @@ class SubAgentContext(
      * 只会诱发模型换参数重试，不如干脆看不到。
      */
     private val readOnlyCommandGuard: ((String) -> String?)? = null,
+    /**
+     * 宿主的共享规则：语气、安全边界、引用格式、项目规范这类「与角色无关」的规矩。
+     *
+     * 子代理看不到主对话的 system 提示词，用户和项目级的约定只能由这里补进去。
+     * 用 lambda 而不是 String：设置改了之后，下一个子代理会话就该拿到新内容，
+     * 不必等宿主把派发器重建一遍。
+     *
+     * 由核心决定「怎么拼」（接在角色段之后、包在 `<shared_rules>` 里），由宿主决定「给什么」：
+     * 编排器专属的规则（派发、计划、todo）必须由宿主挡在外面——子代理没有那些工具，
+     * 给了只会得到一串它做不到的指令。
+     */
+    private val sharedRules: () -> String = { "" },
 ) {
 
     fun toolsFor(type: SubAgentType): List<Tool> =
@@ -74,13 +85,33 @@ class SubAgentContext(
             ?: "所有路径都相对于项目根目录"
 
     /**
-     * 在独立上下文里跑一轮子代理对话，并把过程记进 [SubAgentTrace]。
+     * 子代理的系统提示词 = 角色段 + 共享段。
      *
-     * 这里用 `runBlocking`：调用方是工具的同步 handler，本身就跑在 IO 线程上；
-     * 子代理的 flow 另起调度器（`flowOn(Dispatchers.IO)`），不会与当前线程互相等死。
+     * 顺序固定：角色段的末尾是交付格式，共享段必须排在它之后，不能插进格式说明中间，
+     * 否则模型会把格式要求只当作上一段内容的一部分。共享段为空时保持原文不变，
+     * 不输出空标签。
      */
-    fun run(type: SubAgentType, systemPrompt: String, userPrompt: String): SubAgentTrace {
-        val trace = SubAgentTrace(type)
+    fun systemPromptFor(rolePrompt: String): String {
+        val shared = sharedRules().trim()
+        if (shared.isEmpty()) return rolePrompt
+        return rolePrompt.trimEnd() + "\n\n<shared_rules>\n" + SHARED_ADAPTER + "\n" + shared + "\n</shared_rules>"
+    }
+
+    /**
+     * 按类型建一个可续聊的子代理会话。
+     *
+     * 工具表在这里就裁好并注册进独立 registry：会话后续的每一轮都复用同一份工具与 agent 实例，
+     * 与主对话按会话复用 agent 同一口径（工具缓存、步数状态都留在这一份里）。
+     *
+     * [history] 为空表示首轮，用 `system + user(prompt)` 起头；恢复时由宿主传完整历史（含 system）。
+     */
+    fun startSession(
+        type: SubAgentType,
+        request: SubAgentRequest,
+        sessionId: String,
+        systemPrompt: String,
+        history: List<Message> = emptyList(),
+    ): SubAgentSession {
         val registry = ToolRegistry().also { target -> toolsFor(type).forEach(target::register) }
         val agent = ReActAgent(
             client,
@@ -94,15 +125,27 @@ class SubAgentContext(
             // 没有守卫就不放行，避免出现「工具在、却没人校验命令」的窗口。
             readOnlyShell = type.readOnly && readOnlyCommandGuard != null,
         )
-        runBlocking {
-            agent.runStream(listOf(Message.system(systemPrompt), Message.user(userPrompt)))
-                .collect { trace.record(it) }
+        // 恢复时宿主传的是落盘历史（不含 system）：系统提示词必须在这里补在最前面，
+        // 否则恢复出来的子代理会丢掉角色设定与工具约定，接着聊的语气和边界全变。
+        val messages = when {
+            history.isEmpty() -> listOf(Message.system(systemPrompt), Message.user(request.prompt()))
+            history.first().role == Role.SYSTEM -> history
+            else -> listOf(Message.system(systemPrompt)) + history
         }
-        return trace
+        return SubAgentSession(sessionId, type, request, agent, messages)
     }
 
     private companion object {
         /** `run_command` 的命令参数名：与工具声明一致。 */
         const val COMMAND_ARG = "command"
+
+        /**
+         * 共享段前的适配句：主对话那套规矩里含有「先问用户/先确认」的要求。
+         *
+         * 子代理看不到用户，没有这个转换就会停在那里等一个永远不会来的回答；
+         * 也不能让它自作主张——正确的出口是把问题写进报告，由编排器转达。
+         */
+        const val SHARED_ADAPTER =
+            "以下规矩同样适用于子代理；但「问用户 / 请用户确认」一律换成写进最终报告、由编排器转达——子代理看不到用户。"
     }
 }

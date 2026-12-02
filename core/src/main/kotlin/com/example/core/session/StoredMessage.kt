@@ -24,6 +24,13 @@ data class StoredMessage(
      * 读取时再用 [ChatSessionStore.loadImages] 换回 data URL。
      */
     var images: List<String> = emptyList(),
+    /**
+     * 图片块的显示名（发送时输入框里的 `@名字`），与 [images] 按下标一一对应。
+     *
+     * 只服务界面：气泡不再摊缩略图，只列一行文件名，点开在编辑器里看原图。
+     * 缺这一列的是旧会话，界面退回按序号命名；读不出来的那张图连名字一起跳过，不能错位。
+     */
+    var imageLabels: List<String> = emptyList(),
     var createdAt: Long = 0L,
     var kind: String = KIND_MESSAGE,
     var ok: Boolean? = null,
@@ -163,6 +170,7 @@ fun StoredMessage.dedupeKey(): String? = when {
  *
  * @param imageNames 用户消息附带的图片文件名（由 [ChatSessionStore.saveImages] 先写字节再换来），
  *   图片本体不进 jsonl，见 [StoredMessage.images]。
+ * @param imageLabels 这些图片在界面上的显示名，与 [imageNames] 一一对应，见 [StoredMessage.imageLabels]。
  * @param round 这条消息来自第几次模型调用（1 开始）；0 表示未知。
  *   只有最终回答需要它：恢复后「第 N 轮」标题与折叠摘要里的模型调用次数都靠它，
  *   其余历史消息的轮次已由 thinking / tool / process_text 三条投影各自记录，重复记会造成同一个轮次算两次。
@@ -171,6 +179,7 @@ fun Message.toStored(
     createdAt: Long = System.currentTimeMillis(),
     imageNames: List<String> = emptyList(),
     round: Int = 0,
+    imageLabels: List<String> = emptyList(),
 ): StoredMessage = StoredMessage(
     id = UUID.randomUUID().toString(),
     role = role,
@@ -178,6 +187,7 @@ fun Message.toStored(
     toolCalls = toolCalls.map { StoredToolCall(it.id, it.name, it.arguments) },
     toolCallId = toolCallId,
     images = imageNames,
+    imageLabels = imageLabels,
     createdAt = createdAt,
     kind = StoredMessage.KIND_MESSAGE,
     round = round,

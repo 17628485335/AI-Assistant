@@ -67,4 +67,28 @@ class ToolTextSearchTest {
         assertTrue(text.contains("search_code"), text)
         assertTrue(text.contains("regex=true"), text)
     }
+
+    @Test
+    fun `zero hit names the keywords it actually searched`() {
+        val target = file("Config.java", "class A {}")
+
+        val text = ToolText.searchFile(target, "NotHere|AlsoGone")
+
+        // 已经按「或」拆开逐个搜过：回执必须点名这两个关键字，
+        // 否则模型会以为 `|` 没被当成分隔符，又去白读一轮。
+        assertTrue(text.contains("NotHere"), text)
+        assertTrue(text.contains("AlsoGone"), text)
+        assertTrue(text.contains("拆成 2 个关键字"), text)
+    }
+
+    @Test
+    fun `escaped pattern explains why it was not split`() {
+        val target = file("Escaped.kt", "class A {}")
+
+        val text = ToolText.searchFile(target, """Foo\(|Bar\(""")
+
+        // 带反斜杠转义本就不拆：必须说明「没拆」并指出字面量搜不到正则写法。
+        assertTrue(text.contains("未按 | 拆分"), text)
+        assertTrue(text.contains("regex=true"), text)
+    }
 }

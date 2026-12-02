@@ -1,11 +1,13 @@
 package com.example.core.agent
 import com.example.core.context.ContextPolicy
 import com.example.core.context.TokenCounter
+import com.example.core.llm.CANCELED_MESSAGE
 import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmResponse
 import com.example.core.llm.LlmRetryNotice
 import com.example.core.llm.LlmStreamEvent
 import com.example.core.message.ToolCall
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import com.example.core.message.Message
 import com.example.core.tool.Tool
@@ -30,6 +32,31 @@ abstract class BaseAgent(
         client.setRetryListener(listener)
     }
 
+    /**
+     * 用户是否已经请求停止本轮（见 [cancel]）。
+     *
+     * 同一份 agent 会被同一会话反复复用，所以每次新请求开始时要清掉（见 [ReActAgent.runStream]）。
+     */
+    @Volatile
+    protected var canceled: Boolean = false
+        private set
+
+    override fun cancel() {
+        canceled = true
+        // 关流是关键：等首个 token 的那几十秒里，循环一事件都没有，光靠标记停不下来。
+        client.cancelStream()
+    }
+
+    /** 取消检查点：每个可能长时间等待的位置前面都要过一次。 */
+    protected fun checkCanceled() {
+        if (canceled) throw CancellationException(CANCELED_MESSAGE)
+    }
+
+    /** 新一轮开始前清掉上一轮的取消标记（同一份 agent 会被同一会话反复复用）。 */
+    protected fun resetCancellation() {
+        canceled = false
+    }
+
     protected fun chat(messages: List<Message>, onToken: (String) -> Unit): LlmResponse =
         client.chat(messages, tools.map { it.spec }, onToken)
 
@@ -37,6 +64,8 @@ abstract class BaseAgent(
         client.chatStream(messages, tools.map { it.spec })
 
     protected fun executeTool(call: ToolCall): ToolResult =
-        tools.firstOrNull { it.spec.name == call.name }?.execute(call.arguments)
+        // 调用 id 一并传下去：需要「我是哪一次调用」的工具从 ToolCallScope 取
+        //（如 dispatch_subagent 拿它当子代理会话 id，界面据此把卡片与会话对上）。
+        tools.firstOrNull { it.spec.name == call.name }?.execute(call.arguments, call.id)
             ?: ToolResult(false, "Unknown tool: ${call.name}")
 }

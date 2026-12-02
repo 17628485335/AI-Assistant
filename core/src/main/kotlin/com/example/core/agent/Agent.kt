@@ -18,6 +18,15 @@ interface Agent {
     fun setRetryListener(listener: ((LlmRetryNotice) -> Unit)?) {}
 
     /**
+     * 让当前这一轮尽快停下。
+     *
+     * 默认空实现：不持有外部连接的 Agent（测试替身）无需实现。
+     * 真实实现要做两件事：标记「已取消」让循环在下一个检查点退出，
+     * 并关掉正在读的响应流——只标记是等不到中断的，首个 token 到达之前根本没有任何事件可检查。
+     */
+    fun cancel() {}
+
+    /**
      * 每次请求随 tools 字段重发的工具声明开销（token）。
      *
      * 界面在发请求前估算上下文用量时必须把它算进去：只算 messages 会低估几个千 token，

@@ -60,6 +60,8 @@
         <postStartupActivity implementation="com.example.ide.startup.SystemPromptCacheWarmer"/>
         <!-- 选中代码后在选区旁浮出「添加到对话 / 生成代码」小条；按编辑器挂选区监听，释放时一并撤销。 -->
         <editorFactoryListener implementation="com.example.ide.action.SelectionToolbarListener"/>
+        <!-- 子代理会话页：主对话里的卡片/胶囊点击后，用虚拟文件在编辑区打开同一个子代理的会话。 -->
+        <fileEditorProvider implementation="com.example.ide.chat.SubAgentEditorProvider"/>
     </extensions>
 
     <actions>

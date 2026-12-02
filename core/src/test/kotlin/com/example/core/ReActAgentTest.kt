@@ -7,6 +7,7 @@ import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmResponse
 import com.example.core.message.Role
 import com.example.core.message.ToolCall
+import com.example.core.message.HumanMessage
 import com.example.core.message.Message
 import com.example.core.tool.ToolFailure
 import com.example.core.tool.ToolOutput
@@ -111,6 +112,40 @@ class ReActAgentTest {
         agent.run("开始执行")
 
         assertEquals(1, writes)
+    }
+
+    /**
+     * 同一条命令在下一轮必须真正重跑。
+     *
+     * 旧的行为按「工具名 + 参数」缓存成功结果：改完代码再跑同一条 `mvn compile`，
+     * 拿到的是上一次的日志（实测连「已省略 N 行」都一模一样），模型据此宣布验证通过。
+     */
+    @Test
+    fun `never reuses a command result across turns`() {
+        val registry = ToolRegistry()
+        var runs = 0
+        registry.register(
+            ToolSpec("run_command", "Run a command", mapOf("command" to ToolSpec.ParameterSpec())),
+        ) { _ ->
+            runs++
+            "BUILD SUCCESS $runs"
+        }
+
+        val command = """{"command":"mvn -o -q compile"}"""
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "run_command", command))),
+                LlmResponse("编译通过"),
+                LlmResponse("", listOf(ToolCall("2", "run_command", command))),
+                LlmResponse("再次通过"),
+            ),
+        )
+        val agent: Agent = ReActAgent(client, registry)
+
+        agent.run("编译")
+        agent.run("重新编译")
+
+        assertEquals(2, runs)
     }
 
     @Test
@@ -573,6 +608,41 @@ class ReActAgentTest {
         assertEquals(1, client.receivedMessages[3].count { it.content?.contains("<system_hint>") == true })
     }
 
+    /**
+     * 看图之后的那一步，提示要挂在补出来的那条带图用户消息上。
+     *
+     * 工具读图后 agent 会在 tool 消息之后补一条 synthetic 用户消息，那一步的尾部就不是 tool。
+     * 若这里退回「追加 System」，Claude 类协议会把 System 搬到 prompt 最前面（system 是顶层字段），
+     * 整段前缀当场作废——正好是这次改动要消除的形态。
+     */
+    @Test
+    fun `hint rides on the synthetic image note`() {
+        val registry = ToolRegistry()
+        registry.register(ToolSpec("read_image", "读图", mapOf("path" to ToolSpec.ParameterSpec()))) {
+            ToolOutput("已读取", images = listOf("data:image/png;base64,AAA"))
+        }
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "read_image", """{"path":"a.png"}"""))),
+                LlmResponse("done"),
+            ),
+        )
+        val agent: Agent = ReActAgent(client, registry, maxSteps = 10, softSteps = 2)
+
+        val result = agent.run("这是啥")
+
+        // 第 2 步尾部是「上面这张图…」：提示并进它，图片仍随它发出。
+        val request = client.receivedMessages[1]
+        assertEquals(Role.USER, request.last().role)
+        val note = request.last() as HumanMessage
+        assertTrue(note.images.isNotEmpty())
+        assertTrue(note.content.startsWith("（上面这张图由 read_image 读取）"))
+        assertTrue(note.content.endsWith("</system_hint>"))
+        assertEquals(0, request.count { it.role == Role.SYSTEM })
+        // 落盘/重放用的历史仍是原文：提示不进任何一条消息。
+        assertTrue(result.messages.none { it.content?.contains("<system_hint>") == true })
+    }
+
     @Test
     fun `tool failure is reported with ok false`() {
         val registry = ToolRegistry()
@@ -808,6 +878,195 @@ class ReActAgentTest {
 
         assertEquals(0, executorRuns)
         assertTrue(result.messages.any { it.content?.contains("explorer 已经把现状查清") == true })
+    }
+
+    /**
+     * 已确认的计划只是把条目写得更具体：写操作照常执行。
+     *
+     * 实测这种「润色」被逐字比对判成「改写了计划」，于是每改一次措辞就重新确认一轮；
+     * 模型明说「This is a loop trap」之后干脆不再更新计划，进度卡停在 2/5。
+     */
+    @Test
+    fun `allows writes when the approved plan is only reworded`() {
+        val registry = ToolRegistry()
+        var writes = 0
+        registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
+        registry.register(ToolSpec("write_demo", "write", mapOf("text" to ToolSpec.ParameterSpec()))) {
+            writes++
+            "written"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall(
+                            "1",
+                            "todo_write",
+                            """{"items":"[ ] 修 UserRealNameServiceImpl 空指针\n[ ] mvn compile 验证"}""",
+                        ),
+                    ),
+                ),
+                LlmResponse("plan ready"),
+                // 用户回应后：同一片地，只是写得更具体（加了「已确认」与「最终」）。
+                LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall(
+                            "2",
+                            "todo_write",
+                            """{"items":"[~] 修 UserRealNameServiceImpl 空指针（已确认）\n[ ] mvn compile 最终验证"}""",
+                        ),
+                        ToolCall("3", "write_demo", """{"text":"x"}"""),
+                    ),
+                ),
+                LlmResponse("final answer"),
+            ),
+        )
+        val agent: Agent = ReActAgent(client, registry)
+
+        agent.run("do it")
+        agent.run("开始执行")
+
+        assertEquals(1, writes)
+    }
+
+    /**
+     * 已确认的计划被换成另一片地（不同类）：同批写操作仍然要拦。
+     *
+     * 「措辞变化」与「换目标」的区分就在这里：中文怎么改都可以，
+     * 但出现了已确认计划没提过的类名，就等于拿用户没看过的范围去改文件。
+     */
+    @Test
+    fun `blocks writes when the approved plan switches target`() {
+        val registry = ToolRegistry()
+        var writes = 0
+        registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
+        registry.register(ToolSpec("write_demo", "write", mapOf("text" to ToolSpec.ParameterSpec()))) {
+            writes++
+            "written"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "todo_write", """{"items":"[ ] 修 UserService 空指针"}"""))),
+                LlmResponse("plan ready"),
+                LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("2", "todo_write", """{"items":"[ ] 修 OrderService 空指针"}"""),
+                        ToolCall("3", "write_demo", """{"text":"x"}"""),
+                    ),
+                ),
+                LlmResponse("final answer"),
+            ),
+        )
+        val agent: Agent = ReActAgent(client, registry)
+
+        agent.run("do it")
+        agent.run("换一个")
+
+        assertEquals(0, writes)
+    }
+
+    /**
+     * 单条计划不必让用户再点一次：他发起「修这个 NPE」时已经表达了意图。
+     *
+     * 实测小改动也会写 todo_write（为了显示进度），旧口径下每写一次就回到待确认，
+     * 模型只能再 ask_user 一次，它在思考里把这条链叫作 "a loop trap"。
+     */
+    @Test
+    fun `a single step plan runs without asking for confirmation`() {
+        val registry = ToolRegistry()
+        var edits = 0
+        registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
+        registry.register(ToolSpec("apply_edit", "edit", mapOf("path" to ToolSpec.ParameterSpec()))) {
+            edits++
+            "edited"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "todo_write", """{"items":"[~] 修 UserService 的空指针"}"""))),
+                LlmResponse("", listOf(ToolCall("2", "apply_edit", """{"path":"A.kt"}"""))),
+                LlmResponse("done"),
+            ),
+        )
+
+        val result = ReActAgent(client, registry).run("修一下这个 NPE")
+
+        assertEquals(1, edits)
+        assertTrue(result.messages.none { it.content?.contains("用户还没有确认") == true })
+    }
+
+    /** 单条里带破坏性动作时照旧要点头：删除、重置正是用户最想看一眼的那类改动。 */
+    @Test
+    fun `a single destructive step still waits for confirmation`() {
+        val registry = ToolRegistry()
+        var edits = 0
+        registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
+        registry.register(ToolSpec("apply_edit", "edit", mapOf("path" to ToolSpec.ParameterSpec()))) {
+            edits++
+            "edited"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse("", listOf(ToolCall("1", "todo_write", """{"items":"[ ] 删除 ssh 包与 MyFeignInterceptor"}"""))),
+                LlmResponse("", listOf(ToolCall("2", "apply_edit", """{"path":"A.kt"}"""))),
+                LlmResponse("done"),
+            ),
+        )
+
+        val result = ReActAgent(client, registry).run("清理掉不该提交的东西")
+
+        assertEquals(0, edits)
+        assertTrue(result.messages.any { it.content?.contains("用户还没有确认") == true })
+    }
+
+    /**
+     * 同一批里的多个 dispatch 只放行第一个。
+     *
+     * 实测一轮「查这个项目的 bug」在**同一条 assistant 消息**里并行派了三个 explorer
+     * （biz 主代码 / ssh+api / 配置脚本），三路互相看不到结论，却各自付了一遍开机成本；
+     * 而派发不在并发名单里，实际是串行执行，墙钟时间照样相加。
+     */
+    @Test
+    fun `dispatches only one sub agent per batch`() {
+        val registry = ToolRegistry()
+        val tasks = mutableListOf<String>()
+        registry.register(
+            ToolSpec(
+                "dispatch_subagent",
+                "sub agent",
+                mapOf("type" to ToolSpec.ParameterSpec(), "task" to ToolSpec.ParameterSpec()),
+            ),
+        ) { args ->
+            tasks += args["task"] as String
+            "探索结论"
+        }
+
+        val client = FakeClient(
+            listOf(
+                LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("1", "dispatch_subagent", """{"type":"explorer","task":"查 biz"}"""),
+                        ToolCall("2", "dispatch_subagent", """{"type":"explorer","task":"查 ssh"}"""),
+                        ToolCall("3", "dispatch_subagent", """{"type":"explorer","task":"查配置"}"""),
+                    ),
+                ),
+                LlmResponse("final answer"),
+            ),
+        )
+
+        val result = ReActAgent(client, registry).run("查这个项目的 bug")
+
+        assertEquals(listOf("查 biz"), tasks)
+        assertTrue(result.messages.any { it.content?.contains("同一步里只派一个") == true })
+        // 回执要把下一路的 files 口径说清：3~5 个具体入口文件，而不是「缩小范围」这种空话。
+        assertTrue(result.messages.any { it.content?.contains("3~5 个具体入口文件") == true })
     }
 
     /**

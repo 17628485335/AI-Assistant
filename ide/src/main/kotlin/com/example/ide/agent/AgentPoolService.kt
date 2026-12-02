@@ -14,6 +14,8 @@ import com.example.core.llm.LlmProtocol
 import com.example.core.session.ChatSessionStore
 import com.example.core.session.SessionPlan
 import com.example.core.tool.ToolRegistry
+import com.example.ide.chat.SubAgentSessionService
+import com.example.ide.context.SystemPromptBuilder
 import com.example.ide.session.ChatSessionStoreService
 import com.example.ide.settings.LlmSettings
 import com.example.ide.tools.CommandGuards
@@ -26,7 +28,15 @@ import com.intellij.openapi.project.Project
 @Service(Service.Level.PROJECT)
 class AgentPoolService(private val project: Project) : Disposable {
 
-    private val pool = AgentPool<Agent>(maxSize = 12)
+    /**
+     * 一个缓存项：主 agent 与它配套的子代理派发器。
+     *
+     * 两者必须同生共死：派发器持有同一个 client / budget 与那份 registry 的惰性引用，
+     * 子代理会话窗口续聊时也要靠它重建同一个子代理。分开缓存会出现「agent 已换、会话还指着旧工具表」。
+     */
+    private class Bundle(val agent: Agent, val subAgents: SubAgentDispatcher)
+
+    private val pool = AgentPool<Bundle>(maxSize = 12)
 
     /**
      * 取一个当前配置对应的 agent。
@@ -39,7 +49,19 @@ class AgentPoolService(private val project: Project) : Disposable {
      *   会话文件：计划状态每次变化都落盘（见 [ChatSessionStore.writePlan]），
      *   重建 agent 时再按它恢复。
      */
-    fun agent(settings: LlmSettings.State, readOnly: Boolean = false, owner: String? = null): Agent {
+    fun agent(settings: LlmSettings.State, readOnly: Boolean = false, owner: String? = null): Agent =
+        bundle(settings, readOnly, owner).agent
+
+    /**
+     * 取与 [agent] 配套的子代理派发器。
+     *
+     * 子代理会话窗口（编辑器页）续聊时用：同一个 owner 拿到的是同一个派发器，
+     * 工具表与命令守卫都与本次派发时完全一致。
+     */
+    fun subAgents(settings: LlmSettings.State, readOnly: Boolean = false, owner: String? = null): SubAgentDispatcher =
+        bundle(settings, readOnly, owner).subAgents
+
+    private fun bundle(settings: LlmSettings.State, readOnly: Boolean, owner: String?): Bundle {
         val profile = settings.getActiveModel()
         val key = listOfNotNull(
             owner,
@@ -69,6 +91,7 @@ class AgentPoolService(private val project: Project) : Disposable {
             )
             // 子代理与本 agent 共用模型客户端与上下文预算：派发只是在同一客户端上再开一个 ReActAgent，
             // 差别只有过滤后的工具表与步数上限。工具表惰性取用——此刻 registry 还没自动注册完。
+            val sessions = SubAgentSessionService.getInstance(project)
             val subAgents = SubAgentDispatcher(
                 client = client,
                 budget = budget,
@@ -81,6 +104,16 @@ class AgentPoolService(private val project: Project) : Disposable {
                 // explorer 也拿 run_command（大范围扫描离不了 find / grep），
                 // 命令能不能执行由 IDE 的同一套规则判定，与主对话共用一份白名单。
                 readOnlyCommandGuard = CommandGuards::readOnlyViolation,
+                // 子代理的每一轮事件都要落盘并刷到它自己的窗口：派发结束后上下文不再丢弃，
+                // 而是留在会话里供继续追问（见 SubAgentSessionService）。
+                onSessionEvent = { session, event ->
+                    sessions.onDispatchEvent(owner, readOnly, session, event)
+                },
+                onSessionClosed = { session -> sessions.onDispatchClosed(session) },
+                // 子代理看不到主对话的 system：把「与角色无关」的共享规矩（语气、安全边界、
+                // 引用格式、项目文档与 AGENTS.md）带进去。派发/计划/ todo 那几段不给——
+                // 子代理没有那些工具，给它只会得到一串做不到的指令（见 SystemPromptBuilder.buildSharedRules）。
+                sharedRules = { SystemPromptBuilder.buildSharedRules(project) },
             )
             registry.autoRegister(IdeToolContext(project, settings.tavilyApiKey, subAgents))
             // 只读模式不暴露记忆写入：否则模型看得到工具、每次必在 runTool 拦下来，
@@ -90,7 +123,7 @@ class AgentPoolService(private val project: Project) : Disposable {
             // 没有这一步，“待确认”就只活在内存里，重建后的第一件事就是直改文件。
             val sessionId = owner?.takeIf { it.isNotBlank() }
             val store = ChatSessionStoreService.getInstance(project)
-            ReActAgent(
+            val agent = ReActAgent(
                 client, registry,
                 budget,
                 // 两级步数上限：软上限先要求收敛，硬上限强制收尾。
@@ -105,6 +138,7 @@ class AgentPoolService(private val project: Project) : Disposable {
                     if (sessionId != null) store.writePlan(sessionId, snapshot.toSessionPlan())
                 },
             )
+            Bundle(agent, subAgents)
         }
     }
 

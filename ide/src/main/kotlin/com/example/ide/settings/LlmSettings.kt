@@ -407,13 +407,15 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
              * dispatch，模型在 thinking 里四次复述「broad read-only sweeps must start with one explorer
              * call」之后仍然自己读了二十多步。判据越需要模型自己解释，它越能合理化跳过；
              * 写成可数的动作，再堵住「范围还没定」这个借口（范围不清就把范围本身写进 task），
-             * 最后由框架的扫描闸门（ReActAgent.enforceScanGate）把第 4 次扫描直接拒掉。
+             * 最后由框架的扫描闸门（ReActAgent.enforceScanGate）把第 4 次扫描直接拒掉——
+             * shell 里的 grep / find / git 同一个算，否则换个工具就能绕过去。
              */
             private const val EXPLORER_COUNT_RULE: String =
                 "Count Them: three reconnaissance calls into one turn (read_file, search_code, " +
-                    "list_directory, glob_files) without a single `dispatch_subagent` means the next " +
+                    "list_directory, glob_files - or the same thing through `run_command`: grep, rg, find, " +
+                    "git log/diff) without a single `dispatch_subagent` means the next " +
                     "action is one `explorer` dispatch, not a fourth read - the harness refuses the " +
-                    "fourth scan of that kind. If the scope is unclear, do not read to find out: cut " +
+                    "fourth scan of that kind, shell included. If the scope is unclear, do not read to find out: cut " +
                     "one directory or module, write that boundary into `task`, and let the report " +
                     "tell you what else to look at."
 

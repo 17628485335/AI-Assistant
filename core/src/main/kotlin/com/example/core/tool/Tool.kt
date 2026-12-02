@@ -7,9 +7,15 @@ data class Tool(
     val spec: ToolSpec,
     val handler: (Map<String, Any?>) -> ToolOutput,
 ) {
-    fun execute(argumentsJson: String): ToolResult = try {
+    /**
+     * 执行一次工具调用。
+     *
+     * [callId] 只在本次调用期间通过 [ToolCallScope] 可见：需要「我是哪一次调用」的工具
+     * （如 `dispatch_subagent` 拿它当子代理会话 id）从这里取，不必改 handler 签名。
+     */
+    fun execute(argumentsJson: String, callId: String = ""): ToolResult = try {
         val args = gson.fromJson<Map<String, Any?>>(argumentsJson, MAP_TYPE) ?: emptyMap()
-        val output = handler(args)
+        val output = ToolCallScope.withCallId(callId) { handler(args) }
         ToolResult(
             ok = true,
             content = output.text,

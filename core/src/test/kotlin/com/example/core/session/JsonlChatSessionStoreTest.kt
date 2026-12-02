@@ -552,19 +552,29 @@ class JsonlChatSessionStoreTest {
         val names = store.saveImages(meta.id, listOf(IMAGE_DATA_URL))
         store.appendMessages(
             meta.id,
-            listOf(StoredMessage(role = Role.USER, content = "这是什么问题？", images = names)),
+            listOf(
+                StoredMessage(
+                    role = Role.USER,
+                    content = "这是什么问题？",
+                    images = names,
+                    // 界面上显示的是这个名字而不是内容哈希，必须跟着图一起活过重启。
+                    imageLabels = listOf("截图.png"),
+                ),
+            ),
         )
         store.close()
 
         // 图片字节不进 jsonl：文件里只有文件名，否则启动时整体解析会话文件会被 base64 拖慢。
         val line = Files.readAllLines(dir.resolve("sessions").resolve("${meta.id}.jsonl"), UTF_8)[1]
         assertTrue(line.contains(names.single()))
+        assertTrue(line.contains("截图.png"))
         assertFalse(line.contains("base64"))
         assertTrue(Files.exists(dir.resolve("images").resolve(meta.id).resolve(names.single())))
 
         val reopened = JsonlChatSessionStore(dir)
         val record = reopened.loadMessages(meta.id).single()
         assertEquals(names, record.images)
+        assertEquals(listOf("截图.png"), record.imageLabels)
         // 读回来的 data URL 要能直接拼回请求：多模态消息靠它带图。
         assertEquals(listOf(IMAGE_DATA_URL), reopened.loadImages(meta.id, record.images))
         val message = record.toMessage(reopened.loadImages(meta.id, record.images))

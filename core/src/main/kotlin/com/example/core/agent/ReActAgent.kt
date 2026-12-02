@@ -70,6 +70,15 @@ class ReActAgent(
     private val hintStep: Int? = softSteps?.let { soft -> minOf(soft, stepLimit ?: Int.MAX_VALUE) }
 
     /**
+     * 手里有没有「派子代理」这个手段。
+     *
+     * 扫描闸门的下一步就是派 explorer，而子代理自己的工具表里没有 `dispatch_subagent`：
+     * 对它拦下来只会给出一个它做不到的指令，把 explorer 卡在第四次扫描上——
+     * 而扫描正是它的工作。没有这个工具就当闸门不存在。
+     */
+    private val canDelegate: Boolean = tools.any { it.spec.name == DISPATCH_SUBAGENT_TOOL }
+
+    /**
      * 已执行过的写/执行类调用（key = 工具名 + 参数）。
      *
      * AgentPoolService 按配置缓存 agent 实例，所以这张表能跨请求生效：
@@ -109,7 +118,11 @@ class ReActAgent(
      */
     private var planItems = ""
 
-    /** 上一次写出的计划正文（已去掉状态标记），用来识别「计划被改写了」。 */
+    /**
+     * 用户确认过的那份计划正文（已去掉状态标记），用来识别「计划被换成了另一份」。
+     *
+     * 只在计划需要重新确认时更新：勾进度、措辞润色都不动它，[planRewritten] 才有稳定的比对基准。
+     */
     private var lastPlanBody = ""
 
     /**
@@ -158,6 +171,8 @@ class ReActAgent(
 
     /** 直接消费完整消息序列，不再追加任何消息；最后一条由调用方保证是 user。 */
     override fun runStream(messages: List<Message>): Flow<AgentStreamEvent> = flow {
+        // 上一轮点过停止不影响这一轮。
+        resetCancellation()
         // 上一轮以「计划待确认」收尾时，用户这条消息就是对计划的回应：解锁写操作。
         // 框架读不出「同意/不同意」的语义，只保证「用户开口之前不许动工作区」；
         // 不同意时用户的话会作为新输入被模型读到，它据此改写计划，状态又回到待确认。
@@ -204,6 +219,8 @@ class ReActAgent(
         var released = false
 
         while (stepLimit == null || steps < stepLimit || forceSummary) {
+            // 每一步都有可能是一段长等待（等首个 token、等工具、退避重试）：先看是否已取消。
+            checkCanceled()
             steps++
             emit(AgentStreamEvent.LlmCallStarted(steps))
 
@@ -227,6 +244,8 @@ class ReActAgent(
 
             var response: LlmResponse? = null
             chatStream(request).collect { event ->
+                // 同一轮里取消也要立刻生效：模型正在持续吐 token 时，收集端每一段都能止损。
+                checkCanceled()
                 when (event) {
                     is LlmStreamEvent.ThinkingToken -> emit(AgentStreamEvent.ThinkingToken(event.text))
                     is LlmStreamEvent.Token -> emit(AgentStreamEvent.Token(event.text))
@@ -304,6 +323,9 @@ class ReActAgent(
                     else -> pending += index
                 }
             }
+
+            // 派发闸门：同一批里只放行一个子代理（见 [enforceDispatchGate]）。
+            enforceDispatchGate(toolCalls, pending, results)
 
             // 计划闸门：本轮 todo_write 写出了更大的计划时，丢掉同一批里的写类调用。
             enforcePlanGate(toolCalls, pending, results)
@@ -566,9 +588,12 @@ class ReActAgent(
      * 把一次性提示挂进这次请求：并入最后一条消息的正文尾部，而不是再追加一条 System。
      *
      * 提示（收敛/换目标/收尾）本来就只在本次请求生效、不进历史，挂在哪里对模型是等价的；
-     * 之所以不追加 System，是为了少一种前缀变化：有的网关会把散落的 System 重新归并回头部，
-     * 那样这次请求从第一个字节起就和上一次对不上，整段前缀缓存作废。并进最后一条 tool 消息
-     * （或助手正文）只动尾巴，公共前缀仍止于上一步的末尾。
+     * 之所以不追加 System，是因为它会在 Claude 一类协议里被搬到 prompt 最前面
+     *（system 是请求体顶层字段），改一个字节就让整段前缀作废；并进正文只动尾巴，
+     * 公共前缀仍止于上一步的末尾。
+     *
+     * 三条分支都要有：工具读图后 agent 会补一条带图的用户消息（synthetic），
+     * 那一步的尾部就不是 tool 而是用户消息——漏掉它，看图之后的每一步又回到尾部 System。
      *
      * [conversation] 原样不动：提示既不会进历史，也不会被落盘或重放。
      */
@@ -577,7 +602,9 @@ class ReActAgent(
         val merged = when (last) {
             is ToolMessage -> last.copy(content = last.content + hintSuffix(hint))
             is AiMessage -> last.copy(content = last.content.orEmpty() + hintSuffix(hint))
-            // 没有可挂载的正文（比如第一步就要求收尾）：退回追加一条 System，提示不能丢。
+            // copy 会带上 images：那正是「上面这张图…」要一起发出去的东西。
+            is HumanMessage -> last.copy(content = last.content + hintSuffix(hint))
+            // 尾部是 System（例如调用方自带收尾指令）：在它后面再插一条没有意义，也不能拼进它。
             else -> return conversation + Message.system(hint)
         }
         return conversation.dropLast(1) + merged
@@ -630,7 +657,7 @@ class ReActAgent(
      *
      * 为什么按「计划变了」而不是「出现 todo_write」：确认之后每一步都会在同一批里
      * 勾掉一步再继续改文件，那属于已确认计划内的动作，拦下来只会白多一轮；
-     * 但正文被改写成另一份计划时必须重新确认。
+     * 但换成另一份计划时必须重新确认（口径见 [needsReapproval]）。
      *
      * 这里只管「同一批」；跨批与跨轮的拦截在 [enforceApprovalGate]，
      * 阈值与状态推进在 [advanceOrchestration]。
@@ -643,10 +670,9 @@ class ReActAgent(
         val planCalls = toolCalls.filter { it.name == PLAN_TOOL }
         if (planCalls.isEmpty()) return
         val summary = planCalls.map { planSummaryOf(it.arguments) }.maxByOrNull { it.count } ?: return
-        // 与 [advanceOrchestration] 同一口径：条目变多或正文被改写都算「新计划」。
-        // 已跑完的计划是在收尾，同批的清理动作不该被拦。
-        val fresh = !summary.finished &&
-            (summary.count > plannedItemCount || summary.body != lastPlanBody)
+        // 与 [advanceOrchestration] 同一口径（见 [needsReapproval]）：条目变多或换成了另一片地都算「新计划」。
+        // 已跑完的计划是在收尾，同批的清理动作不该被拦；单条非破坏性计划由 [selfApproving] 自己放行。
+        val fresh = !summary.finished && needsReapproval(summary) && !selfApproving(summary)
         if (!fresh) return
 
         val iterator = pending.iterator()
@@ -662,6 +688,37 @@ class ReActAgent(
                 false,
                 "计划刚更新，本轮不执行 $name：先用 ask_user 把这份计划交给用户确认，确认后再动手。",
             )
+        }
+    }
+
+    /**
+     * 派发闸门：同一批里只放行一个子代理。
+     *
+     * 为什么必须拦而不是只提示：工具说明里早就写了「一次只派一个，拿到结果再决定下一步」，
+     * 但实测一轮「查这个项目的 bug」里，模型在**同一条 assistant 消息**里并行派了三个 explorer
+     * （biz 主代码 / ssh+api / 配置脚本），三个全部撞上 12 步上限。并行派出的几路看不到彼此的
+     * 结论，却各自把「开机成本」（列目录、找入口、读入口文件）重新付了一遍；而派发又不在并发名单里，
+     * 实际是串行执行——墙钟时间等于三份相加，与并行毫无关系。
+     *
+     * 只限「同一批」：下一批再派第二个是完全正常的编排动作，这里不设总量上限。
+     */
+    private fun enforceDispatchGate(
+        toolCalls: List<ToolCall>,
+        pending: MutableList<Int>,
+        results: Array<ToolResult?>,
+    ) {
+        var kept = false
+        val iterator = pending.iterator()
+        while (iterator.hasNext()) {
+            val index = iterator.next()
+            if (toolCalls[index].name != DISPATCH_SUBAGENT_TOOL) continue
+            if (!kept) {
+                kept = true
+                continue
+            }
+            iterator.remove()
+            // noNewInfo：回执不是观察，同类回执每步都一样，声明之后才不会被当成「同一份输出重复」。
+            results[index] = ToolResult(false, DISPATCH_SERIAL_NOTE, noNewInfo = true)
         }
     }
 
@@ -710,13 +767,17 @@ class ReActAgent(
     /**
      * 扫描闸门：主对话自己扫仓库时，第 [SCAN_GATE_AFTER] 次之后一律不执行。
      *
-     * 判据是「按范围取了多少次」而不是「读了多少文件」：[SCAN_TOOLS] 那四个工具回答的是
-     * 「仓库里有什么」，一次就能带回几十条路径；`read_file` 不算——定位之后的精读是正常动作，
-     * 改一个小 bug 读四个文件不该被拦。
+     * 判据是「按范围取了多少次」而不是「读了多少文件」：[SCAN_TOOLS] 那四个工具与 shell 里的
+     * `grep -rn` / `find .` / `git log` 回答的是同一个问题——「仓库里有什么」，一次就能带回
+     * 几十条路径；`read_file` 与 `cat` 不算，定位之后的精读是正常动作，改一个小 bug 读四个文件
+     * 不该被拦。
      *
      * 为什么必须拦而不是只提示：实测「查找这个项目的bug」那一轮 27 条工具结果、0 次 dispatch，
      * 模型在 thinking 里四次复述「every broad read-only sweep must start with one explorer call」
      * 之后仍然自己读了二十多步——提示词对它只是背景音，只有「不执行」才是它读得懂的信号。
+     *
+     * 只对「能派子代理」的 agent 生效：子代理的工具表里没有 `dispatch_subagent`，对它拦只会
+     * 给出一个做不到的指令（见 [canDelegate]）。
      *
      * @param scans 本轮已经自行扫描的次数（被拦下的不计数，闸门之后保持关闭直到解禁）。
      * @param released 分工已经建立（派过子代理、写下了计划，或已经动过文件）：随后的扫描是执行，不是侦察。
@@ -729,12 +790,12 @@ class ReActAgent(
         scans: Int,
         released: Boolean,
     ): Int {
-        if (released) return scans
+        if (released || !canDelegate) return scans
         var count = scans
         val iterator = pending.iterator()
         while (iterator.hasNext()) {
             val index = iterator.next()
-            if (toolCalls[index].name !in SCAN_TOOLS) continue
+            if (!isScanCall(toolCalls[index])) continue
             if (count < SCAN_GATE_AFTER) {
                 count++
                 continue
@@ -745,6 +806,52 @@ class ReActAgent(
             results[index] = ToolResult(false, SCAN_GATE_NOTE, noNewInfo = true)
         }
         return count
+    }
+
+    /**
+     * 这条调用是不是一次「自己扫仓库」。
+     *
+     * 必须连 shell 一起算：`grep -rn` / `find .` / `git log --stat` 与 `search_code` 是同一个动作，
+     * 只认工具名等于给闸门留了一道后门——实测模型会用 run_command 接着扫。
+     */
+    private fun isScanCall(call: ToolCall): Boolean =
+        call.name in SCAN_TOOLS || isShellScan(call)
+
+    /**
+     * `run_command` 里的命令是否也属于「按范围取内容」的只读侦察。
+     *
+     * 只认第一个词（`git` 再看子命令）：构建、测试、启服务一律不认——拦下 `./gradlew test`
+     * 等于把验证环节一起掐掉，而验证不是侦察。认不准时不算，宁可漏计一次也不误伤正常命令。
+     *
+     * 带 shell 语法的命令也不算：`run_command` 直接以 argv 执行、不经过 shell，这类命令本就
+     * 必然失败，再给它一句「被闸门拦下」只会把真因藏起来。
+     */
+    private fun isShellScan(call: ToolCall): Boolean {
+        if (call.name != SHELL_TOOL) return false
+        val command = argString(call.arguments, "command")?.trim().orEmpty()
+        if (command.isEmpty() || SHELL_SYNTAX_MARKERS.any { it in command }) return false
+        val tokens = command.split(WHITESPACE).filter { it.isNotEmpty() }
+        val head = tokens.firstOrNull()?.substringAfterLast('/')?.substringAfterLast('\\')?.lowercase()
+            ?: return false
+        return when (head) {
+            "git" -> gitSubcommand(tokens) in GIT_SCAN_SUBCOMMANDS
+            else -> head in SHELL_SCAN_COMMANDS
+        }
+    }
+
+    /**
+     * `git` 后面真正执行的那条子命令。
+     *
+     * 要先跳过带值的开关，否则 `git -C src log` 会被判成「子命令是 src」，白白漏计一次。
+     */
+    private fun gitSubcommand(tokens: List<String>): String {
+        var index = 1
+        while (index < tokens.size) {
+            val token = tokens[index]
+            if (!token.startsWith("-")) return token.lowercase()
+            index += if (token in GIT_VALUE_FLAGS) 2 else 1
+        }
+        return ""
     }
 
     /**
@@ -793,10 +900,10 @@ class ReActAgent(
             plannedItemCount = 0
             lastPlanBody = ""
             planItems = ""
-        } else if (summary.count > plannedItemCount || summary.body != lastPlanBody) {
-            // 条目变多，或计划正文被改写：用户确认的是具体内容，改了就得重新确认。
-            // 只勾状态不触发——那属于同一份已确认计划内的推进，否则每执行一步都要问一次。
-            planApproval = PlanApproval.PENDING
+        } else if (needsReapproval(summary)) {
+            // 条目变多，或换成了另一片地（见 [planRewritten]）：用户确认的是具体内容。
+            // 只勾状态、只润色措辞不触发——那属于同一份已确认计划内的推进，否则每执行一步都要问一次。
+            planApproval = if (selfApproving(summary)) PlanApproval.APPROVED else PlanApproval.PENDING
             plannedItemCount = summary.count
             lastPlanBody = summary.body
             planItems = summary.raw
@@ -885,7 +992,69 @@ class ReActAgent(
         )
     }
 
+    /**
+     * 这份计划要不要重新让用户确认。
+     *
+     * 两种变化算：条目变多（范围扩大），或者换成了另一片地（[planRewritten]）。
+     */
+    private fun needsReapproval(summary: PlanSummary): Boolean =
+        summary.count > plannedItemCount || planRewritten(summary)
+
+    /**
+     * 这份计划能不能自己放行，不进待确认。
+     *
+     * 只豁免「一件事」：单条计划＝用户发起请求时已经表达了意图，再为「修一行 NPE」让他点一次确认，
+     * 是把审批变成仪式——实测模型为了显示进度而写 `todo_write`，于是小改动也触发确认卡，
+     * 它在思考里把这条链叫作 "a loop trap"。
+     *
+     * 破坏性动作不豁免（[DESTRUCTIVE_PLAN]）：删除、清空、重置正是用户最想看一眼的那类改动，
+     * 而且模型可以把任何大改动塞进一条里，豁免它等于给一条后门。
+     *
+     * 已经有过计划时也不豁免：那是把已确认的一件事换成另一件（`UserService` → `OrderService`），
+     * 即使都只有一条，改的也已经不是用户点头的那片地。
+     */
+    private fun selfApproving(summary: PlanSummary): Boolean =
+        summary.count == 1 &&
+            plannedItemCount == 0 &&
+            !DESTRUCTIVE_PLAN.containsMatchIn(summary.body)
+
+    /**
+     * 计划是不是「换成了另一份」，而不只是措辞变了。
+     *
+     * 为什么不逐字比对正文：实测模型会把条目写得更具体（添一句「（编译通过）」）、
+     * 或把合并过的条目再精简一遍，逐字比对每次都判「用户确认的内容变了」，
+     * 于是每改一次措辞就重新要一轮确认。模型在后面的思考里明说「This is a loop trap」，
+     * 随后干脆不再更新计划，界面上的进度卡停在 2/5 直到收尾。
+     *
+     * 真正要拦的是「换一片地动手」：新计划里出现了已确认计划从未提过的类名 / 文件 / 命令
+     * （[planIdentifiers]），那才是拿用户没看过的范围去改文件。
+     * 两份计划都没有任何标识（纯中文条目）时无从比较，退回逐字比对——错也只错在「多问一次」。
+     */
+    private fun planRewritten(summary: PlanSummary): Boolean {
+        if (summary.body == lastPlanBody) return false
+        val approved = planIdentifiers(lastPlanBody)
+        val current = planIdentifiers(summary.body)
+        if (approved.isEmpty() && current.isEmpty()) return true
+        return current.any { it !in approved }
+    }
+
+    /**
+     * 计划条目里的「代码标识」：类名、方法名、文件名与命令。
+     *
+     * 只认 ASCII 标识符：中文是散文，「写得更具体」与「换成另一件事」在字面上分不开，
+     * 而真正决定「动了哪里」的永远是这些标识（`UserRealNameServiceImpl`、`mvn compile`）。
+     * 长度不足 [PLAN_IDENTIFIER_MIN] 的词（`a`、`ok`）不收：它们只是条目里的编号与语气词。
+     */
+    private fun planIdentifiers(body: String): Set<String> =
+        PLAN_IDENTIFIER.findAll(body)
+            .map { it.value.lowercase() }
+            .filter { it.length >= PLAN_IDENTIFIER_MIN }
+            .toSet()
+
     private fun runTool(call: ToolCall): ToolResult {
+        // 工具一跑可能就是几分钟（测试、构建、子代理派发）：动手前先看是否已取消，
+        // 否则用户点完停止还要等这一整段跑完。
+        checkCanceled()
         // 只读 shell 是一条单独的口子：工具名在，但每条命令都要过派发方的只读守卫，
         // 所以这里只决定「能不能进工具」，不负责判断命令本身。
         val readOnlyShellCall = readOnlyShell && call.name == RUN_COMMAND_TOOL
@@ -896,7 +1065,8 @@ class ReActAgent(
             )
         }
         // 白名单里的工具每次都真正执行：文件内容会变、计划每轮都要落一次，缓存结果会变成幻觉。
-        if (call.name in READ_ONLY_TOOLS) return executeTool(call)
+        // 构建/测试类命令同理（见 [UNCACHEABLE_TOOLS]）：它们不改文件，但结果取决于「改完之后」的代码。
+        if (call.name in READ_ONLY_TOOLS || call.name in UNCACHEABLE_TOOLS) return executeTool(call)
 
         val key = call.name + '\u0000' + call.arguments
         synchronized(executedWrites) {
@@ -1089,24 +1259,62 @@ class ReActAgent(
                 "主对话的上下文留给结论。"
 
         /**
-         * 「自己扫仓库」的判据：按范围取东西的探索调用。
+         * 「自己扫仓库」的判据：直接按范围取内容的工具。
          *
-         * 不收 `read_file`（定位后的精读是正常动作）、不收 `run_command`（grep / find / git diff 与
-         * 跑测试在同一个工具里，靠字符串猜会把 CI 一起拦掉）。改用 shell 绕过时这道闸门拦不住，
-         * 那一段交给提示词里的计数规则兜。
+         * 不收 `read_file`：定位之后的精读是正常动作。shell 里的同类动作单独判（见 [isShellScan]），
+         * 否则改个前缀就能绕过去。
          */
         private val SCAN_TOOLS = setOf("search_code", "list_directory", "glob_files", "find_symbol")
+
+        /** shell 工具名，与 `RunCommandTool` 的 `@ToolMeta(name)` 保持一致。 */
+        private const val SHELL_TOOL = "run_command"
+
+        /**
+         * shell 里「按范围取内容」的命令：与 [SCAN_TOOLS] 同义，只是换成命令行说法。
+         *
+         * 不收 `cat` / `head` / `tail` / `wc` / `sort`：它们读的是**指定文件**，与 `read_file` 同类，
+         * 定位之后的精读不该被拦。
+         */
+        private val SHELL_SCAN_COMMANDS = setOf(
+            "ls", "tree", "find", "fd", "locate", "grep", "egrep", "fgrep", "rg", "ag", "ack",
+        )
+
+        /** `git` 里只读的查看类子命令：看历史、看差异、找字符串，都是在摸仓库。 */
+        private val GIT_SCAN_SUBCOMMANDS = setOf(
+            "status", "log", "show", "diff", "grep", "ls-files", "ls-tree",
+            "blame", "rev-parse", "branch", "remote", "tag", "shortlog", "describe",
+        )
+
+        /** `git` 里带值的开关：跳过它和后面那个词，才不会把 `git -C src log` 的 `src` 当成子命令。 */
+        private val GIT_VALUE_FLAGS = setOf("-C", "-c", "--git-dir", "--work-tree")
+
+        /** 出现即判定「不是在摸仓库」的 shell 语法：`run_command` 不经过 shell，这类命令本就跑不起来。 */
+        private val SHELL_SYNTAX_MARKERS = listOf("|", "&&", ";", ">", "<", "`", "$(", "\n")
 
         /** 本轮允许自行扫描的次数：第 4 次起不执行，要先派 explorer。 */
         private const val SCAN_GATE_AFTER = 3
 
         /** 扫描闸门的回执：说清为什么拦，以及下一步只有哪两条路。 */
         private const val SCAN_GATE_NOTE =
-            "本轮不执行：主对话自行扫描已达 $SCAN_GATE_AFTER 次，宽范围排查要先派 explorer。" +
+            "本轮不执行：主对话自行扫描已达 $SCAN_GATE_AFTER 次（含只读 shell 里的 grep / find / git 查看），" +
+                "宽范围排查要先派 explorer。" +
                 "读进主对话的源码会一直留在上下文里——扫到二十个文件时，上下文里只剩源码、没有判断。" +
-                "下一步只有两条：① dispatch_subagent（type=explorer，task=要查清什么，files=一个目录或模块），" +
-                "范围不确定就把范围本身写进 task，让报告指出还该看哪里；② 直接基于已有结果收尾。" +
+                "下一步只有两条：① dispatch_subagent（type=explorer，task=要查清什么，files=3~5 个具体入口文件），" +
+                "一个入口都还没定位到、files 才退化成目录（并在 task 里说明原因）；" +
+                "范围不确定就把范围写进 task，让报告指出还该看哪里；② 直接基于已有结果收尾。" +
                 "计划一旦写下（todo_write）或 explorer 已派出，这道闸门即刻解除，之后照常读局部代码。"
+
+        /**
+         * 同批多路派发的回执：说清「为什么只跑了一路」与下一路该怎么接。
+         *
+         * 不写「派发是串行的」这种框架视角的理由：模型要的是「我接下来该干什么」。
+         * 下一路的价值恰恰在于带上这一路的结论去缩小范围，所以回执直接把这件事说出来。
+         */
+        private const val DISPATCH_SERIAL_NOTE =
+            "本轮已经派出一个子代理，这一路没有执行：同一步里只派一个，拿到它的结论再派下一个。" +
+                "并行派出的几路彼此看不到对方的结论，只会把同一份「开机成本」（列目录、找入口、读入口文件）" +
+                "重复付几遍，而墙钟时间照样相加。" +
+                "下一步：读上一路报回来的结论，把它写进 context，再按它指出的缺口给出 3~5 个具体入口文件。"
 
         /** 死循环或硬上限后的收尾提示：这一轮只允许写结论。 */
         private const val FORCE_SUMMARY_HINT =
@@ -1232,6 +1440,29 @@ class ReActAgent(
         /** 空计划：解析失败或 items 为空时的统一哨兵。 */
         private val EMPTY_PLAN = PlanSummary(0, false, "", "")
 
+        /**
+         * 计划里的 ASCII 标识符：类名、方法名、文件名、命令与英文关键字。
+         *
+         * 只用来回答「计划有没有换一片地」：中文措辞怎么变都撞不上它，
+         * 而换了文件 / 类 / 命令则一定撞得上。
+         */
+        private val PLAN_IDENTIFIER = Regex("[A-Za-z_][A-Za-z0-9_.-]{2,}")
+
+        /** 标识符的最短长度：`a`、`ok` 这类编号与语气词不算「换了一片地」。 */
+        private const val PLAN_IDENTIFIER_MIN = 3
+
+        /**
+         * 计划条目里的破坏性动作：单条计划免确认时，见到这些词照旧要用户点头（见 [selfApproving]）。
+         *
+         * 只收「会丢掉东西」的动词（删除类、重置类）。`改`、`覆盖` 这类太常见，收进来等于取消豁免。
+         * 英文分支用词边界：`rm` 作为子串会在 `form`、`perform` 里误命中。
+         */
+        private val DESTRUCTIVE_PLAN = Regex(
+            "删除|删掉|删去|清除|清空|重置|移除|销毁|回滚|" +
+                "\\b(?:delete|remove|drop|reset|revert|truncate|wipe|purge|uninstall|rmdir|rm|kill)\\b",
+            RegexOption.IGNORE_CASE,
+        )
+
         /** 长期记忆工具名，与 `MemoryWriteTool` 的 `@ToolMeta(name)` 保持一致。 */
         private const val MEMORY_TOOL = "memory_write"
 
@@ -1288,6 +1519,15 @@ class ReActAgent(
 
         /** 工具失败占位前缀：只用于识别并剔除，不进最终文案。 */
         private const val FAILURE_PREFIX = "工具执行失败: "
+
+        /**
+         * 结果取决于「跑的时候代码长什么样」的工具：一律不进 [executedWrites]。
+         *
+         * 判据不是「改不改文件」而是「结果稳不稳」：`mvn compile` 不改文件，
+         * 但改完代码再跑，结果本来就该不同。实测模型第二次跑同一条命令，拿到的是逐字节相同的旧日志
+         *（连「[已省略 54 行…]」都一样），据此宣布验证通过；直到第三次换了参数才真跑。
+         */
+        private val UNCACHEABLE_TOOLS = setOf(SHELL_TOOL, "run_tests")
 
         /**
          * 只读工具白名单：Chat（只读）模式下只有它们能执行，且结果不进 [executedWrites] 缓存。

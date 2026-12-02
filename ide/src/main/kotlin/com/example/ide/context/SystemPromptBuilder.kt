@@ -93,6 +93,21 @@ object SystemPromptBuilder {
     /** 自定义文档的段名：正文不来自设置，而是在 [build] 里现读一次，拼在其余各段之后。 */
     private const val CUSTOM_RULES_TAG = "project_custom_rules"
 
+    /**
+     * 子代理能拿的段：与角色无关、与工具无关的那几段。
+     *
+     * 不能整份抄给子代理：`role` 会让它以为自己是编排器；`coding_and_tool_rules` 与
+     * `mode_policy` 里写的是派发、计划、todo 这些子代理根本没有的工具有关的指令
+     * （工具表被 `SubAgentContext.toolsFor` 裁过）；`output_format` 与每类子代理自己的
+     * 报告结构冲突。剩下的四段 + 项目文档 + `<project_rules>` 才是它真能用的规矩。
+     */
+    private val sharedTags = setOf(
+        "communication_rules",
+        "safety_and_boundaries",
+        "context_and_token_discipline",
+        "citation_format",
+    )
+
     private val cacheLock = Any()
     private var cacheKey: String? = null
     private var cacheValue: String? = null
@@ -122,6 +137,34 @@ object SystemPromptBuilder {
         settings: LlmSettings.State = LlmSettings.getInstance().settings,
         project: Project? = null,
     ): Message? = build(settings, project).takeIf { it.isNotBlank() }?.let { Message.system(it) }
+
+    /**
+     * 子代理的共享段（不含角色专属内容）。
+     *
+     * 子代理看不到主对话的 system：用户在设置里写的语气要求、项目自定义文档、
+     * AGENTS.md 里的命令约定，不从这里补就只能靠任务描述复述，漏一句就猜一次。
+     *
+     * 与 [build] 的区别只有两处：只取 [sharedTags] 那几段；不进单条缓存——
+     * 它只在子代理开工时算一次，读两个小文件比维护第二份缓存（还要记得一起失效）便宜，
+     * 也避免出现「设置改了、子代理还在用旧规矩」。
+     */
+    fun buildSharedRules(
+        project: Project? = null,
+        settings: LlmSettings.State = LlmSettings.getInstance().settings,
+    ): String {
+        val sectionsWithRules = sections.filter { it.first in sharedTags } +
+            (CUSTOM_RULES_TAG to { _: LlmSettings.State ->
+                ProjectCustomRules.load(settings.promptCustomRulesFile).orEmpty()
+            })
+        val rendered = sectionsWithRules.mapNotNull { (tag, read) ->
+            val text = substitute(read(settings).trim(), project?.basePath)
+            if (text.isEmpty()) null else "<$tag>\n$text\n</$tag>"
+        }.joinToString("\n\n")
+        // 项目规则和主对话一样放在最后：它是项目自己的约定，优先级高于通用规矩。
+        val rules = ProjectRules.load(project)?.takeIf { it.isNotBlank() } ?: return rendered
+        val block = "<project_rules>\n$rules\n</project_rules>"
+        return if (rendered.isEmpty()) block else "$rendered\n\n$block"
+    }
 
     /**
      * 丢弃缓存。设置页保存 / 恢复默认 / 应用之后必须调用，

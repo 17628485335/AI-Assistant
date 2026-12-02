@@ -7,6 +7,8 @@ import com.example.core.tool.ToolParam
 import com.example.core.tool.ToolParamType
 import com.example.core.tool.ToolParams
 import com.intellij.openapi.project.Project
+import java.io.IOException
+import java.nio.file.Files
 import java.nio.file.Path
 
 @ToolMeta(
@@ -61,7 +63,12 @@ class RunCommandTool(private val project: Project) {
         // 与 run_tests 共用同一套定位顺序，找不到时给明确提示而不是让它盲试。
         val argv = BuildCommands.rewrite(dir, tokens)
 
-        val result = ProcessRunner.run(dir, argv, timeoutMs, maxOutputChars = RAW_OUTPUT_LIMIT)
+        val result = try {
+            ProcessRunner.run(dir, argv, timeoutMs, maxOutputChars = RAW_OUTPUT_LIMIT)
+        } catch (e: IOException) {
+            // 进程压根没起来：把真因翻译成人话（见 [startupFailure]）。
+            throw ToolFailure(startupFailure(tokens, e))
+        }
         // 二进制输出（cat 了一个 .class、脚本打印了图片）：内容对模型不可读，
         // 发出去只会占满上下文并被当成「没有进展」，所以直接丢弃并指路。
         if (isBinary(result.output)) {
@@ -88,6 +95,29 @@ class RunCommandTool(private val project: Project) {
         }
         if (result.exitCode != 0 && !allowNonZero) throw ToolFailure(content)
         return content
+    }
+
+    /**
+     * 「程序起不来」的说明。
+     *
+     * 最常见的两种：程序不在 PATH 里（沙箱里的 `mvn` 往往没有，该用项目自带的 ./mvnw），
+     * 以及**路径含空格**——`run_command` 以 argv 执行，`/Applications/IntelliJ IDEA.app/...`
+     * 会被拆成两段，剩下的报错只有 `Cannot run program "/Applications/IntelliJ"`，
+     * 模型看不出真因（实测靠猜、最后自己加上引号才成功）。
+     */
+    private fun startupFailure(tokens: List<String>, cause: IOException): String = buildString {
+        append("无法启动命令（${cause.javaClass.simpleName}: ${cause.message}）")
+        val spaced = (2..minOf(SPACED_PATH_MAX_TOKENS, tokens.size)).firstNotNullOfOrNull { count ->
+            val joined = tokens.take(count).joinToString(" ")
+            runCatching { Path.of(joined).takeIf { Files.isRegularFile(it) } }.getOrNull()
+        }
+        if (spaced != null) {
+            append("\n看起来是路径里有空格：`${spaced}` 被拆分成了多个参数。")
+            append("把整个路径用双引号包起来再试（如 \"/Applications/xxx yyy/bin/tool\" --version）。")
+        } else {
+            append("\n检查命令名是否拼错、是否在 PATH 里（构建工具优先用项目自带的 ./mvnw、./gradlew），")
+            append("或用 cwd 指定工作目录后只写相对命令。")
+        }
     }
 
     /**
@@ -264,6 +294,9 @@ class RunCommandTool(private val project: Project) {
 
         /** 小于该长度的输出不做去重：短日志里的重复往往有意义（diff、代码片段）。 */
         const val MIN_DEDUPE_CHARS = 2_000
+
+        /** 拼回路径时最多尝试的 token 数：含空格的程序路径很少超过三段。 */
+        const val SPACED_PATH_MAX_TOKENS = 4
 
         /** 构建工具的下载/进度行：一次几百行，对定位问题没有任何帮助。 */
         val PROGRESS_PREFIXES = listOf(

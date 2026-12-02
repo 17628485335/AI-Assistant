@@ -13,8 +13,7 @@ class ExplorerSubAgent : SubAgentStrategy {
 
     override val type: SubAgentType = SubAgentType.EXPLORER
 
-    override fun run(context: SubAgentContext, request: SubAgentRequest): SubAgentResult {
-        val trace = context.run(type, systemPrompt(context), request.prompt())
+    override fun report(trace: SubAgentTrace): SubAgentResult {
         if (trace.answer.isBlank()) {
             return SubAgentResult.failed(type, "explorer 没有给出结论（步数耗尽或最后一次请求失败），请缩小任务范围再派一次", trace.steps)
         }
@@ -26,7 +25,8 @@ class ExplorerSubAgent : SubAgentStrategy {
         )
     }
 
-    private fun systemPrompt(context: SubAgentContext): String = SYSTEM_PROMPT.replace(ROOT_PLACEHOLDER, context.rootNote)
+    override fun systemPrompt(context: SubAgentContext): String =
+        SYSTEM_PROMPT.replace(ROOT_PLACEHOLDER, context.rootNote)
 
     private companion object {
         const val ROOT_PLACEHOLDER = "{{root}}"

@@ -1,6 +1,6 @@
 package com.example.core.agent
 
-class AgentPool<T : Agent>(private val maxSize: Int = 8) {
+class AgentPool<T>(private val maxSize: Int = 8) {
 
     private val lock = Any()
     private val agents = object : LinkedHashMap<String, T>(16, 0.75f, true) {

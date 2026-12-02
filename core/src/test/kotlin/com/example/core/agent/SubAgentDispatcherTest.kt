@@ -29,6 +29,7 @@ class SubAgentDispatcherTest {
 
     private class ScriptedClient(private val rounds: List<LlmResponse>) : LlmClient {
         val requestedTools = mutableListOf<List<ToolSpec>>()
+        val requests = mutableListOf<List<Message>>()
         private var call = 0
 
         override fun chat(messages: List<Message>, tools: List<ToolSpec>, onToken: (String) -> Unit): LlmResponse =
@@ -36,6 +37,7 @@ class SubAgentDispatcherTest {
 
         override fun chatStream(messages: List<Message>, tools: List<ToolSpec>): Flow<LlmStreamEvent> = flow {
             requestedTools += tools
+            requests += messages
             emit(LlmStreamEvent.Complete(rounds[call++]))
         }
     }
@@ -106,6 +108,38 @@ class SubAgentDispatcherTest {
         assertTrue(result.ok)
         assertTrue(result.verifications.single().ok)
         assertFalse(result.render().contains("改动未经验证"))
+    }
+
+    /**
+     * 撞上步数上限的报告要自己说出来：头部写着「完成」，实际是在收尾时被截断的。
+     *
+     * 不说这句，编排器会按同样粒度切下一路（实测三个 explorer 全部 12/12 步、
+     * 报告看着都是完成的），于是范围超标的代价被重复付三遍。
+     */
+    @Test
+    fun `a report that hits the step cap says it was truncated`() {
+        val capped = SubAgentResult(SubAgentType.EXPLORER, ok = true, answer = "## 摘要", steps = SubAgentType.EXPLORER.maxSteps)
+        val normal = capped.copy(steps = SubAgentType.EXPLORER.maxSteps - 1)
+
+        assertTrue(capped.render().contains("已达到步数上限"))
+        assertFalse(normal.render().contains("已达到步数上限"))
+    }
+
+    /**
+     * files 的说明要和「3~5 个具体入口文件」的派发口径一致。
+     *
+     * 写成「相关文件或目录」等于默许模型把一个模块丢进去：实测三路 explorer 的 files
+     * 都是整个 src/main/java，三路全部 12/12 步被截断——范围的量级在派发那一刻就定了。
+     */
+    @Test
+    fun `files parameter asks for a few concrete entry files`() {
+        val tool = DispatchSubAgentTool.tool(SubAgentDispatcher(ScriptedClient(emptyList()), BUDGET, { tools() }))
+
+        val files = tool.spec.parameters.getValue("files")
+
+        assertTrue(files.description.contains("3~5"))
+        // 退化路径必须留着：确实定位不到入口时只能给目录，不能逼它编一个文件名。
+        assertTrue(files.description.contains("目录"))
     }
 
     @Test
@@ -256,6 +290,45 @@ class SubAgentDispatcherTest {
         val ok = tool.execute("""{"type":"explorer","task":"看看 A.kt"}""")
         assertTrue(ok.ok)
         assertTrue(ok.content.contains("## 摘要"))
+    }
+
+    /**
+     * 共享规则接在角色段之后，而不是插进交付格式里。
+     *
+     * 子代理看不到主对话的 system：语气、安全边界、引用格式、项目文档全靠这一段补。
+     * 位置错了模型会把「最后一条消息只放报告」当成共享段的前置条件。
+     */
+    @Test
+    fun `shared rules follow the role prompt under their own tag`() {
+        val client = ScriptedClient(explorerRounds("## 摘要\n完成"))
+        val dispatcher = SubAgentDispatcher(
+            client, BUDGET,
+            availableTools = { tools() },
+            sharedRules = { "引用统一写 `路径:行号`" },
+        )
+
+        dispatcher.dispatch(SubAgentRequest(SubAgentType.EXPLORER, "看看 A.kt"))
+
+        val system = client.requests.first().first().content.orEmpty()
+        assertTrue(system.startsWith("你是一个只读探索子代理"))
+        assertTrue(system.trimEnd().endsWith("</shared_rules>"))
+        assertTrue(system.contains("引用统一写 `路径:行号`"))
+        // 共享段开头先提醒「子代理没有人可问」：否则共享段里的「先问用户」会把它卡住。
+        assertTrue(system.contains("由编排器转达"))
+        assertTrue(system.indexOf("<shared_rules>") > system.indexOf("## 交付格式"))
+    }
+
+    /** 没有共享规则时不输出空标签：空标签会让模型以为「这里面本来有内容」。 */
+    @Test
+    fun `no shared rules leaves the role prompt untouched`() {
+        val client = ScriptedClient(explorerRounds("## 摘要\n完成"))
+        val dispatcher = SubAgentDispatcher(client, BUDGET, availableTools = { tools() })
+
+        dispatcher.dispatch(SubAgentRequest(SubAgentType.EXPLORER, "看看 A.kt"))
+
+        val system = client.requests.first().first().content.orEmpty()
+        assertFalse(system.contains("shared_rules"))
+        assertTrue(system.trimEnd().endsWith("不要再调用任何工具。"))
     }
 
     @Test

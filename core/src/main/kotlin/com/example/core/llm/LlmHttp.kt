@@ -10,6 +10,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
 import java.time.Duration
+import java.util.concurrent.CancellationException
 import kotlin.random.Random
 
 /**
@@ -37,6 +38,9 @@ internal object LlmHttp {
 
     private const val MAX_RETRY_AFTER_MILLIS = 30_000L
 
+    /** 退避期间的取消轮询粒度：一次退避最长 8 秒，分片睡才能及时响应停止。 */
+    private const val CANCEL_POLL_MILLIS = 100L
+
     private val client: HttpClient = HttpClient.newBuilder()
         .connectTimeout(CONNECT_TIMEOUT)
         .build()
@@ -55,27 +59,31 @@ internal object LlmHttp {
      *
      * @param onRetry 每次退避等待**开始前**回调一次（跑在当前请求线程上，实现需自行切 UI 线程）。
      *   界面靠它把状态行从「等待模型响应」变成「连接失败，2 秒后重试（2/4）」。
+     * @param isCanceled 用户是否已点过停止。退避等待按片轮询它：一次退避可能长达 8 秒，
+     *   睡完才发现取消会让停止按钮在这段时间里完全没反应。
      */
     fun send(
         request: HttpRequest,
         onRetry: (LlmRetryNotice) -> Unit = {},
+        isCanceled: () -> Boolean = { false },
     ): HttpResponse<InputStream> {
         var attempt = 0
         while (true) {
+            if (isCanceled()) throw CancellationException(CANCELED_MESSAGE)
             val response = try {
                 client.send(request, HttpResponse.BodyHandlers.ofInputStream())
             } catch (e: IOException) {
                 // HttpTimeoutException / ConnectException 都是 IOException：一个字节都没收到，
                 // 重发不会产生重复内容。
                 if (attempt >= maxRetries) throw networkFailure(attempt, e)
-                pause(attempt++, null, networkReason(e), onRetry)
+                pause(attempt++, null, networkReason(e), onRetry, isCanceled)
                 continue
             }
             if (response.statusCode() !in RETRYABLE_STATUS) return response
             // 重试前必须把这份响应的流关掉，否则连接会一直挂在服务端这边。
             if (attempt >= maxRetries) return response
             runCatching { response.body().close() }
-            pause(attempt++, retryAfterMillis(response), statusReason(response.statusCode()), onRetry)
+            pause(attempt++, retryAfterMillis(response), statusReason(response.statusCode()), onRetry, isCanceled)
         }
     }
 
@@ -93,6 +101,7 @@ internal object LlmHttp {
         retryAfterMillis: Long?,
         reason: String,
         onRetry: (LlmRetryNotice) -> Unit,
+        isCanceled: () -> Boolean,
     ) {
         val exponential = baseDelayMillis shl attempt
         val jittered = exponential + Random.nextLong(0, baseDelayMillis + 1)
@@ -102,12 +111,18 @@ internal object LlmHttp {
         // 先通知再睡：用户看到的应该是「N 秒后重试」，而不是等完了才被告知。
         // 回调包一层 runCatching——状态行报错不该把整轮请求带下去。
         runCatching { onRetry(LlmRetryNotice(attempt + 1, maxRetries, delay, reason)) }
-        try {
-            Thread.sleep(delay)
-        } catch (e: InterruptedException) {
-            // 线程被要求停下（用户取消/退出）：恢复中断标记后往上抛，不要吞掉。
-            Thread.currentThread().interrupt()
-            throw e
+        val deadline = System.nanoTime() + delay * 1_000_000
+        while (true) {
+            if (isCanceled()) throw CancellationException(CANCELED_MESSAGE)
+            val left = (deadline - System.nanoTime()) / 1_000_000
+            if (left <= 0) return
+            try {
+                Thread.sleep(minOf(left, CANCEL_POLL_MILLIS))
+            } catch (e: InterruptedException) {
+                // 线程被要求停下（用户取消/退出）：恢复中断标记后往上抛，不要吞掉。
+                Thread.currentThread().interrupt()
+                throw e
+            }
         }
     }
 

@@ -324,10 +324,12 @@ class ReActAgentStreamTest {
      * 返回内容带上参数，否则五条 `read_file` 的结果逐字相同，会先被「输出指纹重复」判成死循环，
      * 测到的东西就不再是扫描闸门了。
      */
-    private fun scanRegistry(): ToolRegistry = ToolRegistry().apply {
-        listOf(
+    private fun scanRegistry(delegates: Boolean = true): ToolRegistry = ToolRegistry().apply {
+        listOfNotNull(
             "search_code", "list_directory", "glob_files", "find_symbol",
-            "read_file", "apply_edit", "dispatch_subagent",
+            "read_file", "apply_edit", "run_command",
+            // 子代理的工具表里没有 dispatch_subagent（见 SubAgentContext.toolsFor）。
+            "dispatch_subagent".takeIf { delegates },
         )
             .forEach { name ->
                 register(ToolSpec(name, name)) { args ->
@@ -371,6 +373,32 @@ class ReActAgentStreamTest {
         assertFalse(blocked.ok)
         assertTrue(blocked.content.contains("先派 explorer"))
         assertTrue(blocked.content.contains("dispatch_subagent"))
+    }
+
+    /**
+     * 子代理自己不受这道闸门约束。
+     *
+     * 扫描正是 explorer 的工作，而它的工具表里没有 `dispatch_subagent`——拦下来只会给出一个
+     * 它做不到的指令（「下一步只有派 explorer 或收尾」），把只读探索卡死在第四次扫描上。
+     */
+    @Test
+    fun `sub-agents without dispatch_subagent are not gated`() = runBlocking {
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    (1..5).map { ToolCall("$it", "search_code", """{"query":"bug$it"}""") },
+                ),
+                emptyList<String>() to LlmResponse("扫完了"),
+            ),
+        )
+        val agent = ReActAgent(client, scanRegistry(delegates = false))
+
+        val executed = agent.runStream("扫一遍 api 模块")
+            .toList().filterIsInstance<AgentStreamEvent.ToolExecuted>()
+
+        assertEquals(5, executed.size)
+        assertTrue(executed.all { it.ok }, "子代理不该撞上扫描闸门：${executed.map { it.content }}")
     }
 
     /** 派过一次子代理，闸门就解除：之后的扫描是执行，不是侦察。 */
@@ -439,6 +467,73 @@ class ReActAgentStreamTest {
 
         assertTrue(executed.all { it.ok }, "动过文件之后不该再拦：${executed.map { it.content }}")
         assertEquals(5, executed.size)
+    }
+
+    /**
+     * shell 里的同类动作同样计数。
+     *
+     * `grep -rn` / `find .` / `git log` 与 `search_code` 问的是同一件事；只认工具名等于给闸门
+     * 留一道后门，模型换个入口接着扫就行。
+     */
+    @Test
+    fun `read-only shell sweeps count as scans`() = runBlocking {
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("1", "run_command", """{"command":"grep -rn bug src"}"""),
+                        ToolCall("2", "run_command", """{"command":"find . -name *.java"}"""),
+                        ToolCall("3", "run_command", """{"command":"git -C src log --oneline"}"""),
+                        ToolCall("4", "run_command", """{"command":"rg Layout"}"""),
+                    ),
+                ),
+                emptyList<String>() to LlmResponse("先派 explorer 看看"),
+            ),
+        )
+        val agent = ReActAgent(client, scanRegistry())
+
+        val executed = agent.runStream("查找这个项目的bug")
+            .toList().filterIsInstance<AgentStreamEvent.ToolExecuted>()
+
+        assertEquals(4, executed.size)
+        assertTrue(executed.take(3).all { it.ok })
+        val blocked = executed.last()
+        assertEquals("run_command", blocked.name)
+        assertFalse(blocked.ok)
+        assertTrue(blocked.content.contains("先派 explorer"))
+    }
+
+    /**
+     * 构建、测试、带重定向的命令不计入。
+     *
+     * 拦下它们等于把验证环节一起掐掉：`./gradlew test` 是「改完该做的事」，不是侦察。
+     */
+    @Test
+    fun `build commands are not scans`() = runBlocking {
+        val commands = listOf(
+            "./gradlew compileJava",
+            "./gradlew :core:test",
+            "mvn -q compile",
+            "grep bug src > /tmp/out.txt",
+            "python3 tools/check.py",
+        )
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    commands.mapIndexed { i, cmd -> ToolCall("$i", "run_command", """{"command":"$cmd"}""") },
+                ),
+                emptyList<String>() to LlmResponse("跑完了"),
+            ),
+        )
+        val agent = ReActAgent(client, scanRegistry())
+
+        val executed = agent.runStream("跑一下构建").toList()
+            .filterIsInstance<AgentStreamEvent.ToolExecuted>()
+
+        assertEquals(5, executed.size)
+        assertTrue(executed.all { it.ok }, "构建类命令不该被拦：${executed.map { it.content }}")
     }
 
     /** `read_file` 不计入：定位之后的精读是正常动作，改一个小 bug 读四个文件不该被拦。 */

@@ -12,11 +12,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import java.io.IOException
 import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.util.concurrent.CancellationException
 
 abstract class BaseOpenAiCompatibleClient(
     protected val config: LlmConfig,
@@ -45,6 +47,19 @@ abstract class BaseOpenAiCompatibleClient(
 
     override fun setRetryListener(listener: ((LlmRetryNotice) -> Unit)?) {
         retryListener = listener
+    }
+
+    /** 用户是否已请求停止本轮（见 [cancelStream]）。 */
+    @Volatile
+    private var canceled: Boolean = false
+
+    /** 正在读的响应体：取消时关掉它，阻塞在 socket 读上的请求线程才能立刻返回。 */
+    @Volatile
+    private var activeBody: InputStream? = null
+
+    override fun cancelStream() {
+        canceled = true
+        runCatching { activeBody?.close() }
     }
 
     /**
@@ -85,6 +100,8 @@ abstract class BaseOpenAiCompatibleClient(
         messages: List<Message>,
         tools: List<ToolSpec>,
     ): Flow<LlmStreamEvent> = flow {
+        // 上一轮点过停止不影响这一轮：标记随请求重置。
+        canceled = false
         for (event in streamEvents(messages, tools)) {
             emit(event)
         }
@@ -101,13 +118,18 @@ abstract class BaseOpenAiCompatibleClient(
             val error = response.body().bufferedReader().readText().take(500)
             throw RuntimeException("LLM API ${response.statusCode()}: $error")
         }
+        // 停止可能恰好卡在「拿到响应、还没开始读」这一瞬：这里没有可关的流，直接放弃。
+        if (canceled) {
+            runCatching { response.body().close() }
+            throw CancellationException(CANCELED_MESSAGE)
+        }
 
         val content = StringBuilder()
         val toolCalls = LinkedHashMap<Int, PartialToolCall>()
         var finishReason: String? = null
         var usage: LlmUsage? = null
 
-        response.body().bufferedReader(Charsets.UTF_8).useLines { lines ->
+        readStream(response.body()) { lines ->
             lines.forEach { line ->
                 if (!line.startsWith("data:")) return@forEach
                 val data = line.removePrefix("data:").trim()
@@ -176,6 +198,24 @@ abstract class BaseOpenAiCompatibleClient(
                 ),
             ),
         )
+    }
+
+    /**
+     * 读完整个流；用户点停止时响应体会被另一个线程关掉。
+     *
+     * 读到 IOException 也可能是取消而不是网络故障，按 [canceled] 区分：
+     * 不区分的话，停止会在界面上显示成「调用失败: closed」。
+     */
+    private inline fun readStream(stream: InputStream, block: (Sequence<String>) -> Unit) {
+        activeBody = stream
+        try {
+            stream.bufferedReader(Charsets.UTF_8).useLines(block)
+        } catch (e: IOException) {
+            if (canceled) throw CancellationException(CANCELED_MESSAGE)
+            throw e
+        } finally {
+            activeBody = null
+        }
     }
 
     protected open fun buildRequestBody(messages: List<Message>, tools: List<ToolSpec>): JsonObject =
@@ -274,7 +314,7 @@ abstract class BaseOpenAiCompatibleClient(
             .build()
         // 取一次快照：回调可能在这期间被清掉（本轮结束），不该对着 null 调用。
         val listener = retryListener
-        return LlmHttp.send(request) { notice -> listener?.invoke(notice) }
+        return LlmHttp.send(request, onRetry = { notice -> listener?.invoke(notice) }, isCanceled = { canceled })
     }
 
     protected open fun messageToJson(message: Message): JsonObject = JsonObject().apply {

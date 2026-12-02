@@ -106,7 +106,6 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
@@ -140,6 +139,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.agent.AgentStreamEvent
+import com.example.core.agent.subagent.SubAgentRequest
 import com.example.core.agent.subagent.SubAgentType
 import com.example.core.llm.LlmClients
 import com.example.core.llm.LlmConfig
@@ -200,6 +200,7 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.impl.EditorHistoryManager
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.application.ApplicationManager.getApplication
+import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.progress.ProgressIndicator
@@ -236,9 +237,13 @@ import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.awt.image.BufferedImage
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Paths
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -260,6 +265,12 @@ class ChatComposePanel(private val project: Project) {
     private val model = ChatModel(project)
 
     /**
+     * 子代理会话窗口（编辑器页）没有面板实例，却必须和主对话共用同一份 Markdown 排版，
+     * 所以把工厂放进伴生对象：两处的正文、工具卡、代码块才会是同一套字号与配色。
+     */
+    internal companion object {
+
+    /**
      * 覆盖 Jewel 默认的 Markdown 样式，目标是「层级清晰 + 重点可见 + 长回复好读」：
      * - 标题：字号逐级收敛（H1 16 → H6 12）、字重区分，H3 与正文同字号时改用强调色建立层级；
      * - 正文：13sp / 21sp 行高，块间距 8dp，段与段之间留出呼吸；
@@ -272,7 +283,7 @@ class ChatComposePanel(private val project: Project) {
      * 它内部要走 skiko 的字体加载，而 toolwindow 注册时 skiko 的原生库还没初始化，
      * 提前调用会抛 ExceptionInInitializerError。
      */
-    private fun buildMarkdownStyling(): MarkdownStyling {
+    internal fun buildMarkdownStyling(): MarkdownStyling {
         // 正文/标题使用系统 UI 的中文字面（见 chatTextFontFamily）。
         // 不能直接用 FontFamily.Default：在 macOS 上它会落到 skiko 的系统回退字体，
         // 中文比浏览器/原生渲染更粗、字面更宽，和参考稿的 PingFang SC 观感对不上。
@@ -455,6 +466,7 @@ class ChatComposePanel(private val project: Project) {
             ),
         )
     }
+    }
 
     val component: JComponent = JewelComposePanel {
         // Jewel 的 Markdown 组件要求上层提供 MarkdownStyling（桥接 IDE 主题），
@@ -633,6 +645,17 @@ private class UiSession(val id: String) {
     var indicator: ProgressIndicator? = null
 
     /**
+     * 掐断在飞请求的句柄（agent.cancel）：会关掉正在读的响应流。
+     *
+     * 与 [indicator] 两套各管一头：indicator 只在「下一个事件到达时」被检查，
+     * 而等首个 token、工具执行、退避重试期间一个事件都没有，只能靠它立刻断掉。
+     */
+    var cancelTurn: (() -> Unit)? = null
+
+    /** 已经点过停止、但这一轮还没收尾：状态行据此显示「正在取消」，给出即时反馈。 */
+    var canceling by mutableStateOf(false)
+
+    /**
      * 用户已经点了停止，但那一轮的任务还没拿到 indicator（启动初期或还在排队）。
      *
      * 不记下来的话，发送后立刻点停止会让取消落空，请求照跑不误。
@@ -653,6 +676,8 @@ private class UiSession(val id: String) {
 private class QueuedTurn(
     val text: String,
     val images: List<String>,
+    /** 图片块的显示名，与 [images] 一一对应：气泡上只列名字，点开才看原图。 */
+    val imageLabels: List<String>,
     val mode: String,
     /**
      * 这句是对提问卡片（ask_user）的回答。
@@ -701,6 +726,12 @@ private sealed interface UiItem {
     class User(
         val text: String,
         val images: List<String> = emptyList(),
+        /**
+         * 图片块的显示名，与 [images] 按下标一一对应。
+         *
+         * 气泡不再逐张摊缩略图，只列一行文件名（见 `UserImageChips`）；缺名字的旧会话按序号兜底。
+         */
+        val imageLabels: List<String> = emptyList(),
         val mentions: List<String> = emptyList(),
         /**
          * 引用名 → 真实路径（发送时的快照，项目相对或绝对均可）。
@@ -739,7 +770,7 @@ private sealed interface UiItem {
         var highlighted by mutableStateOf(false)
 
         /**
-         * 本轮任务进度卡片的展开态（与轮次归档的计划块共用）；null 表示跟随默认：折叠。
+         * 本轮任务进度卡片的展开态；null 表示跟随默认：折叠。
          *
          * 与 [processExpanded] 同理挂在提问上：LazyColumn 会回收离屏条目，
          * 组件内状态会丢，历史恢复时新建 User 也天然回到默认态。
@@ -791,7 +822,16 @@ private sealed interface UiItem {
         var expanded by mutableStateOf(false)
     }
 
-    class Tool(val name: String, val arguments: String, override val round: Int = 0) : UiItem {
+    class Tool(
+        val name: String,
+        val arguments: String,
+        override val round: Int = 0,
+        /**
+         * 工具调用的 id：子代理会话直接复用它当会话 id，界面卡片与落盘文件靠它对上。
+         * 历史记录里也是同一条 id（见 `StoredMessage.toolCallId`）。
+         */
+        val callId: String = "",
+    ) : UiItem {
         var result by mutableStateOf<String?>(null)
         var ok by mutableStateOf<Boolean?>(null)
         var expanded by mutableStateOf(false)
@@ -925,6 +965,14 @@ private fun StoredUsage.toLlmUsageOrNull(): LlmUsage? = if (!measured) null else
 private enum class AgentPhase(val label: String) {
     WaitingModel("等待模型响应..."),
     RunningTool("工具执行中..."),
+
+    /**
+     * 派发子代理期间单独一档。
+     *
+     * 一个 explorer 要跑十几轮模型调用、几十次工具，整段时间都说「工具执行中」会让人
+     * 以为卡住了，也不知道到底在等谁；这期间说清是子代理在跑，主对话并没有停。
+     */
+    RunningSubAgent("子代理执行中..."),
 }
 
 /**
@@ -1036,9 +1084,10 @@ private class ChatModel(val project: Project) {
         }
     }
 
-    /** 待发送的图片：只取正文里仍然留着块的那些。 */
-    private fun imagesIn(text: String): List<String> =
-        imageChips.entries.filter { (name, _) -> text.contains("@$name") }.map { it.value }
+    /** 待发送的图片：(显示名, data URL)，只取正文里仍然留着块的那些。 */
+    private fun imagesIn(text: String): List<Pair<String, String>> =
+        imageChips.entries.filter { (name, _) -> text.contains("@$name") }
+            .map { it.key to it.value }
 
     /**
      * 从正文里摘掉图片块。
@@ -1520,17 +1569,28 @@ private class ChatModel(val project: Project) {
         session.items.count { it is UiItem.User }
 
     private fun restore(session: UiSession, stored: List<StoredMessage>) {
-        // 图片只落文件名，字节另存：这里统一读回 data URL，气泡缩略图与下一轮请求共用同一份。
-        // 没图的记录直接给空列表，不会为了读图多碰一次磁盘。
+        // 图片只落文件名，字节另存：这里统一读回 data URL，供气泡上的文件名块与下一轮请求共用。
+        // 逐张读而不是一把读：某一张读不出来（旧数据、文件被删）时连它的名字一起跳过，
+        // 否则后面几张的文件名会整体前移，点点那张图就开出了别的图。
         val imagesByRecord = stored.associateWith { item ->
-            if (item.images.isEmpty()) emptyList() else store.loadImages(session.id, item.images)
+            item.images.indices.mapNotNull { index ->
+                val url = store.loadImages(session.id, listOf(item.images[index])).firstOrNull()
+                    ?: return@mapNotNull null
+                url to item.imageLabels.getOrNull(index)
+            }
         }
+        val imageUrls = imagesByRecord.mapValues { (_, pairs) -> pairs.map { it.first } }
         stored.forEach { item ->
             when (item.kind) {
                 StoredMessage.KIND_THINKING ->
                     session.items += UiItem.Thinking(item.content.orEmpty(), item.round).also { it.expanded = false }
                 StoredMessage.KIND_TOOL ->
-                    session.items += UiItem.Tool(item.toolName.orEmpty(), item.toolArgs.orEmpty(), item.round).also {
+                    session.items += UiItem.Tool(
+                        item.toolName.orEmpty(),
+                        item.toolArgs.orEmpty(),
+                        item.round,
+                        item.toolCallId.orEmpty(),
+                    ).also {
                         it.result = item.content
                         it.ok = item.ok
                         // 恢复落盘的变更摘要：历史轮次的折叠块与 Diff 都靠它重建。
@@ -1543,10 +1603,12 @@ private class ChatModel(val project: Project) {
                     // 气泡只显示原始提问，快照仍可通过「本轮上下文」展开查看。
                     Role.USER -> {
                         val content = item.content.orEmpty()
-                        // 本轮贴过的图原样恢复：重启后气泡上看到的与发送时一致。
+                        // 本轮贴过的图原样恢复：名字跟着图走，重启后气泡上看到的与发送时一致。
+                        val pairs = imagesByRecord[item].orEmpty()
                         session.items += UiItem.User(
-                            ConversationContextBuilder.stripTurnContext(content),
-                            imagesByRecord[item].orEmpty(),
+                            text = ConversationContextBuilder.stripTurnContext(content),
+                            images = pairs.map { it.first },
+                            imageLabels = pairs.map { it.second.orEmpty() },
                         ).also {
                             it.context = ConversationContextBuilder.extractTurnContext(content).ifBlank { null }
                         }
@@ -1571,7 +1633,7 @@ private class ChatModel(val project: Project) {
         // 已选项依然高亮、其余选项依然禁用，而不是又变回一张待回答的卡片。
         restoreAskUserAnswers(session.items)
         // 完整历史（含 assistant/tool 消息）单独维护，供下一轮请求使用。
-        session.messages += rebuildHistory(stored, imagesByRecord)
+        session.messages += rebuildHistory(stored, imageUrls)
     }
 
     fun newSession() {
@@ -1750,6 +1812,12 @@ private class ChatModel(val project: Project) {
      */
     fun stop() {
         val session = activeSession
+        if (!session.busy) return
+        // 先真正断掉在飞的请求：只把 indicator 标成已取消要等下一个事件才被发现，
+        // 而等首个 token（常几十秒）、等工具跑完这段时间里，点了等于没点。
+        session.cancelTurn?.invoke()
+        // 再从点击那一刻就给出反馈：工具已开跑时只能等它返回，没有提示会让人以为没点上。
+        session.canceling = true
         // 取消句柄可能还没就位（发送后立刻点停止）：先记下意图，任务启动时自己取消。
         val indicator = session.indicator
         if (indicator != null) {
@@ -2082,17 +2150,23 @@ private class ChatModel(val project: Project) {
      * 记一次模型调用的用量，一行一次。
      *
      * 只在这里看得出「这一次」命中多少：最终回答上的明细是整轮累加，而轮次被取消时连累加值都不会落盘。
-     * 网关不返回 usage 时也照打一行（值全为 -1），否则日志里「缺行」和「没调这一下」分不开。
      *
-     * @param startedAt 本次调用发出的时刻（[System.currentTimeMillis]）；0 表示没收到开始事件。
+     * 带会话短 id：多个标签页可以同时跑，只靠 `round` 归不到会话。
+     * 网关没给 usage 时追加 `usage=none`：Anthropic 客户端的 usage 总是构造出来（缺字段为 0），
+     * 不标一下的话 `prompt=0` 会被当成「这次请求零 token」。
+     *
+     * @param startedAtNanos 本次调用发出的时刻（[System.nanoTime]）；0 表示没收到开始事件。
      */
-    private fun logCallUsage(usage: LlmUsage?, round: Int, startedAt: Long) {
-        val elapsed = if (startedAt > 0) System.currentTimeMillis() - startedAt else -1L
+    private fun logCallUsage(sessionId: String, usage: LlmUsage?, round: Int, startedAtNanos: Long) {
+        // 量耗时用单调时钟：墙钟会被校时拉一下，算出负数或跳变。
+        val elapsedMs = if (startedAtNanos > 0) (System.nanoTime() - startedAtNanos) / 1_000_000 else -1L
+        val unknown = usage == null || usage.promptTokens <= 0
         REQUEST_LOG.info(
-            "llm call: round=$round prompt=${usage?.promptTokens ?: -1} " +
-                "cached=${usage?.cachedTokens ?: -1} miss=${usage?.resolvedCacheMissTokens ?: -1} " +
-                "write=${usage?.cacheWriteTokens ?: -1} completion=${usage?.completionTokens ?: -1} " +
-                "reasoning=${usage?.reasoningTokens ?: -1} ms=$elapsed",
+            "llm call: session=${sessionId.take(8)} round=$round prompt=${usage?.promptTokens ?: 0} " +
+                "cached=${usage?.cachedTokens ?: 0} miss=${usage?.resolvedCacheMissTokens ?: 0} " +
+                "write=${usage?.cacheWriteTokens ?: 0} completion=${usage?.completionTokens ?: 0} " +
+                "reasoning=${usage?.reasoningTokens ?: 0} ms=$elapsedMs" +
+                (if (unknown) " usage=none" else ""),
         )
     }
 
@@ -2113,6 +2187,8 @@ private class ChatModel(val project: Project) {
         mainMessages: List<Message>,
         userMessage: Message,
     ) {
+        // 临时关掉：开发期排查主请求的缓存命中时，少一条每轮必发的旁路请求。
+        if (!SUGGESTIONS_ENABLED) return
         // 用户已经在写自己的下一句了，再猜一遍既无用也打扰。
         if (inputText.isNotBlank()) return
         // 队列里还有下一条：用户已经决定了下一句是什么，不必猜。
@@ -2428,7 +2504,10 @@ private class ChatModel(val project: Project) {
         // 否则模型会去找一个不存在的文件（也会被当成文件引用）。
         val text = textWithoutImageChips(inputText.trim())
         // 只贴图不写字也是合法提问（「这个界面哪里不对」）。
-        val images = imagesIn(inputText)
+        // 名字与图片成对快照：气泡上不再摊缩略图，只列文件名，靠这份名字才认得哪张是哪张。
+        val attached = imagesIn(inputText)
+        val images = attached.map { it.second }
+        val imageLabels = attached.map { it.first }
         if (text.isEmpty() && images.isEmpty()) return
         // 末尾还挂着一张没回答的提问卡片时，这句话就是它的答案：ask_user 结束的是模型那一轮，
         // 用户接下来说的任何一句都是在答它，从底部输入框打字也一样。这一判定只用来把卡片标成
@@ -2457,6 +2536,7 @@ private class ChatModel(val project: Project) {
         val turn = QueuedTurn(
             text = text,
             images = images,
+            imageLabels = imageLabels,
             mode = mode,
             answersAskUser = answers,
             mentionResolution = HashMap(mentionResolution),
@@ -2498,6 +2578,7 @@ private class ChatModel(val project: Project) {
         val view = addRound(
             session, turn.text, turn.images, turn.mentionNames, turn.mentionResolution,
             answering = turn.answersAskUser,
+            imageLabels = turn.imageLabels,
         )
         scrollToBottomTick++
         // 首次提问后异步生成标签页标题；独立请求，不阻塞本轮回答。
@@ -2527,6 +2608,9 @@ private class ChatModel(val project: Project) {
         session.settledChanges.clear()
         val agent = AgentPoolService.getInstance(project)
             .agent(settings, readOnly = turn.mode.equals("Chat", ignoreCase = true), owner = session.id)
+        // 停止按钮的句柄：从这一轮开始就能断流，而不只是等下一个事件。
+        session.cancelTurn = { agent.cancel() }
+        session.canceling = false
         // 模型请求失败重试的进度：客户端在每次退避开始前回调，这里切回 EDT 写状态行。
         // 通知器挂在被缓存的 agent（以及共享的 client）上，本轮结束时必须摘掉，
         // 否则这份 lambda 会把 session 一直留住。
@@ -2570,9 +2654,11 @@ private class ChatModel(val project: Project) {
                 val roundThinking = StringBuilder()
                 val roundContent = StringBuilder()
                 val pendingTools = mutableMapOf<String, Pair<String, String>>()
+                // 还在飞的派发调用数：>0 时状态行显示「子代理执行中」（见 AgentPhase.RunningSubAgent）。
+                var dispatchesRunning = 0
                 var round = 1
                 // 本次模型调用的起始时刻：日志里的耗时靠它对账（命中缓存与全量 prefill 只差在这一项）。
-                var callStartedAt = 0L
+                var callStartedAtNanos = 0L
                 // 整轮（含工具调用的每一步）的 token 用量累计，最后一并挂到最终回复上。
                 var usagePrompt = 0
                 var usageCompletion = 0
@@ -2589,6 +2675,13 @@ private class ChatModel(val project: Project) {
                 var finalReason: String? = null
                 // 本轮由 ask_user 这类工具主动结束：没有「最终回答」是正常的。
                 var finalAwaitingInput = false
+                // 流式正文的上屏合并：每个 token 都投一次 invokeLater，输出快时 EDT 队列里会压着
+                // 上百个「把整段正文再写一遍」的过期快照，连点击（包括停止）都要排在它们后面。
+                // 这里保证同一时刻最多一个在飞，它写的是执行时刻的最新全文。
+                val latestThinking = java.util.concurrent.atomic.AtomicReference("")
+                val latestText = java.util.concurrent.atomic.AtomicReference("")
+                val thinkingFlushInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+                val textFlushInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
                 // agent 手里那份 answer：流式正文被清空（工具调用轮）时用它兜底。
                 var finalAnswerFallback = ""
                 try {
@@ -2617,7 +2710,12 @@ private class ChatModel(val project: Project) {
                     runCatching {
                         store.appendMessages(
                             session.id,
-                            listOf(assembled.userMessage.toStored(imageNames = imageNames)),
+                            listOf(
+                                assembled.userMessage.toStored(
+                                    imageNames = imageNames,
+                                    imageLabels = turn.imageLabels,
+                                ),
+                            ),
                         )
                     }
                     if (assembled.turnContext.isNotBlank()) {
@@ -2649,7 +2747,7 @@ private class ChatModel(val project: Project) {
                                 is AgentStreamEvent.LlmCallStarted -> {
                                     // 步号就是本次请求内的模型调用序号：每轮从第 1 轮开始数。
                                     round = event.round
-                                    callStartedAt = System.currentTimeMillis()
+                                    callStartedAtNanos = System.nanoTime()
                                     roundThinking.setLength(0)
                                     roundContent.setLength(0)
                                     // 新一轮从空白开始：保证本轮内容追加在上一轮工具调用之后。
@@ -2664,8 +2762,13 @@ private class ChatModel(val project: Project) {
                                         view.thinking = it
                                         uiLater { session.items += it }
                                     }
-                                    val snapshot = roundThinking.toString()
-                                    uiLater { target.text = snapshot }
+                                    latestThinking.set(roundThinking.toString())
+                                    if (thinkingFlushInFlight.compareAndSet(false, true)) {
+                                        uiLater {
+                                            target.text = latestThinking.get()
+                                            thinkingFlushInFlight.set(false)
+                                        }
+                                    }
                                 }
 
                                 is AgentStreamEvent.Token -> {
@@ -2675,12 +2778,17 @@ private class ChatModel(val project: Project) {
                                         view.text = it
                                         uiLater { session.items += it }
                                     }
-                                    val snapshot = roundContent.toString()
-                                    uiLater { target.text = snapshot }
+                                    latestText.set(roundContent.toString())
+                                    if (textFlushInFlight.compareAndSet(false, true)) {
+                                        uiLater {
+                                            target.text = latestText.get()
+                                            textFlushInFlight.set(false)
+                                        }
+                                    }
                                 }
 
                                 is AgentStreamEvent.LlmCallFinished -> {
-                                    logCallUsage(event.usage, round, callStartedAt)
+                                    logCallUsage(session.id, event.usage, round, callStartedAtNanos)
                                     event.usage?.let { used ->
                                         usageSeen = true
                                         usagePrompt += used.promptTokens
@@ -2711,16 +2819,32 @@ private class ChatModel(val project: Project) {
                                     if (roundThinking.isNotBlank()) {
                                         processRecords += StoredMessage.thinking(roundThinking.toString(), round)
                                     }
+                                    // 合并上屏可能还剩最后一小段没投出去：收尾时补一次精确值。
+                                    val finishedThinking = roundThinking.toString()
+                                    if (finishedThinking.isNotEmpty()) {
+                                        view.thinking?.let { item -> uiLater { item.text = finishedThinking } }
+                                    }
+                                    val finishedContent = roundContent.toString()
                                     if (event.hasToolCalls) {
                                         // 有工具调用：本轮文本只是过程说明，不能当成最终返回。
-                                        view.text?.let { item -> uiLater { item.isFinal = false } }
+                                        view.text?.let { item ->
+                                            uiLater {
+                                                item.text = finishedContent
+                                                item.isFinal = false
+                                            }
+                                        }
                                         if (roundContent.isNotBlank()) {
                                             processRecords += StoredMessage.processText(roundContent.toString(), round)
                                         }
                                         roundContent.setLength(0)
                                     } else {
                                         // 没有工具调用：本轮文本就是最终返回。
-                                        view.text?.let { item -> uiLater { item.isFinal = true } }
+                                        view.text?.let { item ->
+                                            uiLater {
+                                                item.text = finishedContent
+                                                item.isFinal = true
+                                            }
+                                        }
                                     }
                                     roundThinking.setLength(0)
                                 }
@@ -2740,10 +2864,24 @@ private class ChatModel(val project: Project) {
                                 }
 
                                 is AgentStreamEvent.ToolCallStarted -> {
-                                    uiLater { session.phase = AgentPhase.RunningTool }
+                                    if (event.name == SUBAGENT_TOOL) dispatchesRunning++
+                                    // 子代理一跑就是十几轮模型调用：这段时间状态行停在「子代理执行中」，
+                                    // 交回结论后才回到普通工具阶段。
+                                    val phase = if (dispatchesRunning > 0) {
+                                        AgentPhase.RunningSubAgent
+                                    } else {
+                                        AgentPhase.RunningTool
+                                    }
+                                    uiLater { session.phase = phase }
+                                    // 派发一开始就把子代理窗口在编辑区开出来：它跑在另一条上下文里，
+                                    // 不开窗就只能看着胶囊转圈猜进度。并行派发各自一个标签页。
+                                    if (event.name == SUBAGENT_TOOL) {
+                                        val type = subAgentTypeOf(event.arguments)
+                                        uiLater { SubAgentTranscriptOpener.open(project, event.callId, type) }
+                                    }
                                     val key = event.callId.ifBlank { "${event.name}#$round" }
                                     pendingTools[key] = event.name to event.arguments
-                                    val tool = UiItem.Tool(event.name, event.arguments, round)
+                                    val tool = UiItem.Tool(event.name, event.arguments, round, event.callId)
                                     // 写文件类工具：执行前先记下旧内容，执行后才能算 +/- 与 diff。
                                     tool.pendingFiles = writableFiles(project, event.name, event.arguments)
                                     uiTools[key] = tool
@@ -2751,8 +2889,17 @@ private class ChatModel(val project: Project) {
                                 }
 
                                 is AgentStreamEvent.ToolExecuted -> {
+                                    // 子代理交回结论时这次派发才算结束，也才该离开「子代理执行中」。
+                                    if (event.name == SUBAGENT_TOOL) {
+                                        dispatchesRunning = (dispatchesRunning - 1).coerceAtLeast(0)
+                                    }
                                     // 工具跑完就回到等待模型：下一轮要么继续调工具，要么给最终回答。
-                                    uiLater { session.phase = AgentPhase.WaitingModel }
+                                    val phase = if (dispatchesRunning > 0) {
+                                        AgentPhase.RunningSubAgent
+                                    } else {
+                                        AgentPhase.WaitingModel
+                                    }
+                                    uiLater { session.phase = phase }
                                     // 键必须与 ToolCallStarted 写入时完全一致：callId 为空时用的是合成键，
                                     // 否则正常完成的工具会残留在 pendingTools 里，catch 分支再补一条「未执行完成」。
                                     pendingTools.remove(event.callId.ifBlank { "${event.name}#$round" })
@@ -3009,6 +3156,8 @@ private class ChatModel(val project: Project) {
                     // 放到下面的 uiLater 里才清就会把新一轮的通知也一并抹掉。
                     agent.setRetryListener(null)
                     uiLater {
+                        session.cancelTurn = null
+                        session.canceling = false
                         session.generating = false
                         session.phase = null
                         session.retryNotice = null
@@ -3039,8 +3188,17 @@ private class ChatModel(val project: Project) {
         paths: Map<String, String> = HashMap(mentionResolution),
         /** true = 这是 ask_user 的回答：只影响气泡样式，轮次上它和其他提问一样是新的一轮。 */
         answering: Boolean = false,
+        /** 图片块的显示名，与 [images] 一一对应；气泡只列名字，点开才看原图。 */
+        imageLabels: List<String> = emptyList(),
     ): RoundView {
-        val user = UiItem.User(text, images, names, paths, answering)
+        val user = UiItem.User(
+            text = text,
+            images = images,
+            imageLabels = imageLabels,
+            mentions = names,
+            mentionPaths = paths,
+            answering = answering,
+        )
         session.items += user
         // 不再预置空的 Assistant 占位：条目按事件真实顺序追加，
         // 否则最终返回会固定出现在思考/工具之前。
@@ -3049,13 +3207,16 @@ private class ChatModel(val project: Project) {
 
     private fun uiLater(block: () -> Unit) = SwingUtilities.invokeLater(block)
 
-    fun notify(message: String) {
-        ApplicationManager.getApplication().invokeLater {
-            NotificationGroupManager.getInstance()
-                .getNotificationGroup("Praxis")
-                .createNotification(message, NotificationType.INFORMATION)
-                .notify(project)
-        }
+    fun notify(message: String) = notifyUser(project, message)
+}
+
+/** 顶部气泡通知：与各处的提示同一套入口，不依赖 ChatModel。 */
+private fun notifyUser(project: Project, message: String) {
+    ApplicationManager.getApplication().invokeLater {
+        NotificationGroupManager.getInstance()
+            .getNotificationGroup("Praxis")
+            .createNotification(message, NotificationType.INFORMATION)
+            .notify(project)
     }
 }
 
@@ -3464,6 +3625,21 @@ private val chatContentPadding: Dp = 20.dp
 private val chatContentMaxWidth: Dp = 820.dp
 
 /**
+ * 子代理窗口顶部任务区的最大高度。
+ *
+ * 编排器下发的任务原文可能很长（任务 + 计划位置 + 已确认结论 + 相关文件 + 验证要求），
+ * 全摊开会把下方过程区挤到看不见；卡片内滚动既能读完整，又不吃掉消息列的高度。
+ */
+private val subAgentBriefMaxHeight: Dp = 220.dp
+
+/**
+ * 超过这个字数才给「展开任务」：短短几句的任务本来就看全了，多一个按钮只会多一行噪音。
+ *
+ * 按字数估算而不是量高度：这里要的是一个稳定的开关，不为一次排版重新测量全文。
+ */
+private const val SUB_AGENT_BRIEF_EXPAND_CHARS = 420
+
+/**
  * 折叠成一行的小卡片（总览、提问、工具、思考）共用的最小行高。
  *
  * 行里既有 12sp 文字，也有 14dp 图标和带 3dp 内边距的复制按钮（18dp）；
@@ -3490,10 +3666,31 @@ private fun ChatScreen(
     styling: MarkdownStyling,
     renderer: MarkdownBlockRenderer,
 ) {
+    // 渲染前按「轮次分块」重排：每轮内部 深度思考 → 过程说明 → 工具调用，
+    // 最终返回统一收在整段回答末尾；多轮事件交叉到达、历史恢复顺序不一致都会被纠正。
+    // 没有任何文字输出的回答块直接不参与渲染：它仍会带出「过程说明」小标题和条目间距，
+    // 视觉上就是一块空白；流式刚开始的空占位同理。
+    val session = model.activeSession
+    val display = onePlanPerRound(
+        orderedItems(session.items)
+            .filterNot { it is UiItem.Assistant && it.text.isBlank() },
+    )
+    // 一轮结束后把过程内容（思考 / 过程说明 / 工具调用）收成一个折叠组，最终回复仍单独展示。
+    // 正在流式的会话保持展开：生成过程中反复折叠既打断阅读，也会让新 token 看不见。
+    // 计划与变更不再另归档块：计划卡已经留在消息流里（见 [onePlanPerRound]），
+    // 变更由输入框上方的卡片负责，再归档一份就是同一份东西在一屏里出现两次。
+    val units = buildRenderUnits(display, session.generating)
+    // 每个会话各自的滚动状态，初始就把首个可见项设成最后一条：打开会话时直接落在底部，
+    // 不会先渲染顶部再跳下来（避免闪烁）。
+    // 翻页按钮搬进输入卡片的工具行后与消息列分处两棵子树，滚动状态只能在这里持有、两边共用。
+    val listState = remember(session.id) {
+        // 参数依次是首个可见项下标与偏移；初始直接指向最后一条，打开即贴底。
+        LazyListState((units.size - 1).coerceAtLeast(0), 0)
+    }
     Box(Modifier.fillMaxSize().background(panelBackground)) {
         Column(Modifier.fillMaxSize()) {
             SessionTabs(model)
-            MessageList(model, Modifier.weight(1f), styling, renderer)
+            MessageList(model, units, listState, Modifier.weight(1f), styling, renderer)
             // 对话进行中的状态提示：贴在消息区底部，随阶段实时切换，对话结束即移除。
             // 阶段与队列都存在会话上：切到别的标签页看到的永远是那一页自己的进度。
             val active = model.activeSession
@@ -3509,6 +3706,9 @@ private fun ChatScreen(
                 }
             }
             val statusLabel = when {
+                // 正在取消：优先于阶段显示。点击到收尾之间可能还有几秒（工具无法中断，只能等它返回），
+                // 不给这句反馈，用户会以为按钮没生效而反复点。
+                active.canceling -> "正在取消..."
                 retry != null && queued > 0 -> "${retry.describe()}（另有 $queued 条排队）"
                 retry != null -> retry.describe()
                 phase != null && queued > 0 -> "${phase.label}（另有 $queued 条排队）"
@@ -3533,7 +3733,7 @@ private fun ChatScreen(
                 // 本轮的任务进度：紧贴输入框常驻，做到哪一步不用往下翻。
                 TodoProgressCard(model)
             }
-            Composer(panel, model)
+            Composer(panel, model, listState)
         }
         // 历史会话浮层盖在整个对话页之上：展开时输入区与消息列表都不再接收点击。
         if (model.historyOpen) {
@@ -3983,6 +4183,8 @@ private fun SessionTabMenu(
 @Composable
 private fun MessageList(
     model: ChatModel,
+    units: List<RenderUnit>,
+    listState: LazyListState,
     modifier: Modifier,
     styling: MarkdownStyling,
     renderer: MarkdownBlockRenderer,
@@ -3996,24 +4198,6 @@ private fun MessageList(
             )
         }
         return
-    }
-    // 渲染前按「轮次分块」重排：每轮内部 深度思考 → 过程说明 → 工具调用，
-    // 最终返回统一收在整段回答末尾；多轮事件交叉到达、历史恢复顺序不一致都会被纠正。
-    // 没有任何文字输出的回答块直接不参与渲染：它仍会带出「过程说明」小标题和条目间距，
-    // 视觉上就是一块空白；流式刚开始的空占位同理。
-    val display = orderedItems(session.items)
-        .filterNot { it is UiItem.Assistant && it.text.isBlank() }
-    // 每个会话各自的滚动状态，初始就把首个可见项设成最后一条：
-    // 打开会话时直接落在底部，不会先渲染顶部再跳下来（避免闪烁）。
-    // 一轮结束后把过程内容（思考 / 过程说明 / 工具调用）收成一个折叠组，最终回复仍单独展示。
-    // 正在流式的会话保持展开：生成过程中反复折叠既打断阅读，也会让新 token 看不见。
-    val streaming = session.generating
-    // 最后一轮的计划与变更统一由输入框上方的卡片常驻展示，这里不再归档：
-    // 这一轮被下一轮顶替后自然变成「非最后一段」，那时才归档成折叠块。
-    val units = buildRenderUnits(display, streaming)
-    val listState = remember(session.id) {
-        // 参数依次是首个可见项下标与偏移；初始直接指向最后一条，打开即贴底。
-        LazyListState((units.size - 1).coerceAtLeast(0), 0)
     }
     // 贴底的目标下标要跟着内容增长：长生命周期的效果不能捕获一轮之前的 units。
     val lastUnitIndex by rememberUpdatedState(units.lastIndex)
@@ -4102,18 +4286,13 @@ private fun MessageList(
         autoFollow = false
         listState.animateScrollToItem(index)
         target.highlighted = true
-        // 回看这一轮时计划要看得见：已完成的轮次默认收起，这里替用户展开。
-        // 只改本轮提问上的状态，其它轮次的折叠结果不受影响。
-        target.todosExpanded = true
         delay(QUESTION_HIGHLIGHT_MILLIS)
         target.highlighted = false
-        // 该轮的归档块（计划 / 变更清单）在回答之后：高亮结束再把还没露出来的那个滚进视野，
+        // 该轮的归档变更清单在回答之后：高亮结束再把还没露出来的那个滚进视野，
         // 已整块可见的不动，避免把刚定位到的提问又顶出屏幕。
+        // （计划不用找：它就在这一轮的计划卡里，已经紧跟在提问后面。）
         val archived = units.withIndex()
-            .filter { (_, unit) ->
-                (unit is RenderUnit.RoundPlan && unit.owner === target) ||
-                    (unit is RenderUnit.RoundChanges && unit.owner === target)
-            }
+            .filter { (_, unit) -> unit is RenderUnit.RoundChanges && unit.owner === target }
             .map { it.index }
         val hidden = archived.firstOrNull { index ->
             listState.layoutInfo.visibleItemsInfo.none {
@@ -4144,89 +4323,60 @@ private fun MessageList(
             }
         }
     }
-    // 向上按钮的目标：本对话最新的一条提问。提问永远是独立的 Single 单元，
-    // 直接复用「历史提问跳转」那套滚动 + 短暂高亮，反馈语言与浮层里点选一致。
-    // 答完 ask_user 的那句不算：它在消息流里没有单元（答案在卡片上），跳过去只会原地不动。
-    val latestQuestion = display.filterIsInstance<UiItem.User>()
-        .lastOrNull { !it.answering || it.images.isNotEmpty() }
-    Box(modifier.fillMaxWidth()) {
-        LazyColumn(
-            state = listState,
-            // 贴底完成前不画内容：写 alpha 而不是跳过组合，列表仍需参与测量才知道真实高度。
-            modifier = Modifier.fillMaxSize().graphicsLayer {
-                alpha = if (pinnedToBottom) 1f else 0f
-            },
-            contentPadding = PaddingValues(horizontal = chatContentPadding, vertical = 8.dp),
-            // 内容不足一屏时整体贴底，消除底部空白；超过一屏时退化为普通顶部对齐。
-            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
-        ) {
-            itemsIndexed(units) { index, unit ->
-                // 折叠组之后的条目要接住组内最后一条的上下文，轮次标题与阶段分隔线才不会错位。
-                val previous = units.getOrNull(index - 1)?.lastItem
-                // 消息列统一收敛到 chatContentMaxWidth 并居中：提问气泡、回答正文、工具/变更卡片
-                // 共用一条列宽，宽屏下不会出现「正文居中、气泡贴面板最右」的错位。
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-                    Column(Modifier.widthIn(max = chatContentMaxWidth).fillMaxWidth()) {
-                        when (unit) {
-                            is RenderUnit.Single -> ItemContent(
-                                unit.item,
-                                previous,
-                                model.project,
-                                styling,
-                                renderer,
-                                askUser,
-                            )
-                            is RenderUnit.Process -> ProcessGroupBlock(
-                                unit,
-                                previous,
-                                model.project,
-                                styling,
-                                renderer,
-                                askUser,
-                            ) {
-                                val expand = !unit.owner.processExpanded
-                                unit.owner.processExpanded = expand
-                                if (expand) revealAfterExpand(index)
-                            }
-                            is RenderUnit.RoundChanges -> RoundChangeBlock(unit, model.project) { expand ->
-                                unit.owner.roundChangesExpanded = expand
-                                if (expand) revealAfterExpand(index)
-                            }
-                            is RenderUnit.RoundPlan -> RoundPlanBlock(unit) { expand ->
-                                unit.owner.todosExpanded = expand
-                                if (expand) revealAfterExpand(index)
-                            }
+    LazyColumn(
+        state = listState,
+        // 贴底完成前不画内容：写 alpha 而不是跳过组合，列表仍需参与测量才知道真实高度。
+        modifier = modifier.fillMaxSize().graphicsLayer {
+            alpha = if (pinnedToBottom) 1f else 0f
+        },
+        contentPadding = PaddingValues(horizontal = chatContentPadding, vertical = 8.dp),
+        // 内容不足一屏时整体贴底，消除底部空白；超过一屏时退化为普通顶部对齐。
+        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
+    ) {
+        itemsIndexed(units) { index, unit ->
+            // 折叠组之后的条目要接住组内最后一条的上下文，轮次标题与阶段分隔线才不会错位。
+            val previous = units.getOrNull(index - 1)?.lastItem
+            // 消息列统一收敛到 chatContentMaxWidth 并居中：提问气泡、回答正文、工具/变更卡片
+            // 共用一条列宽，宽屏下不会出现「正文居中、气泡贴面板最右」的错位。
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                Column(Modifier.widthIn(max = chatContentMaxWidth).fillMaxWidth()) {
+                    when (unit) {
+                        is RenderUnit.Single -> ItemContent(
+                            unit.item,
+                            previous,
+                            model.project,
+                            styling,
+                            renderer,
+                            askUser,
+                        )
+                        is RenderUnit.Process -> ProcessGroupBlock(
+                            unit,
+                            previous,
+                            model.project,
+                            styling,
+                            renderer,
+                            askUser,
+                        ) {
+                            val expand = !unit.owner.processExpanded
+                            unit.owner.processExpanded = expand
+                            if (expand) revealAfterExpand(index)
+                        }
+                        is RenderUnit.RoundChanges -> RoundChangeBlock(unit, model.project) { expand ->
+                            unit.owner.roundChangesExpanded = expand
+                            if (expand) revealAfterExpand(index)
                         }
                     }
                 }
             }
         }
-        // 悬浮滚动按钮：不占文档流，长回答回看时始终停在原地。
-        // 右边缘与输入卡片里的用量环对齐（两者共用 chatContentPadding 的内缩），
-        // 贴住消息区底边、在输入区上方，不会盖到输入框。
-        ScrollNavButtons(
-            canJumpUp = latestQuestion != null,
-            canJumpDown = listState.canScrollForward,
-            onJumpUp = { latestQuestion?.let(model::jumpToHistoryQuestion) },
-            onJumpDown = {
-                // 回到底部即恢复自动跟随，流式回答会继续跟着跑。
-                autoFollow = true
-                scope.launch { scrollToBottom() }
-            },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = chatContentPadding, bottom = 10.dp),
-        )
     }
 }
 
 /**
- * 消息区右下角的悬浮滚动按钮：上下叠放，向上回最近一次提问，向下回最新内容。
+ * 输入卡片工具行右侧的翻页按钮：左右排列，向上回最近一次提问，向下回最新内容。
  *
- * 为何不排进文档流：消息列表要占满可用高度，按钮一旦参与排版，
- * 要么挤掉最后一条消息的高度，要么随内容一起滚走；浮着才能随时可点。
- * 底色用输入卡片同款 fieldBackground + 细描边，压在正文上方依旧能看清；
- * 右边缘与输入区用量环同一条参考线（两者都按 chatContentPadding 内缩）。
+ * 原先浮在消息区右下角，长回答回看时总盖住最后几行；挪到工具行后位置恒定,
+ * 不占正文空间，也不会随内容滚走。底色仍用输入卡片同款 fieldBackground + 细描边。
  */
 @Composable
 private fun ScrollNavButtons(
@@ -4235,15 +4385,29 @@ private fun ScrollNavButtons(
     onJumpUp: () -> Unit,
     onJumpDown: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 悬停提示与无障碍标签：主对话回到「最近一次提问」，只读窗口里回到的是「任务开头」。 */
+    upHint: String = "回到最近一次提问",
+    downHint: String = "回到最新内容",
 ) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        ScrollNavButton(ComposerIcons.CHEVRON_UP, "回到最近一次提问", canJumpUp, onJumpUp)
-        ScrollNavButton(ComposerIcons.CHEVRON_DOWN, "回到最新内容", canJumpDown, onJumpDown)
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        ScrollNavButton(ComposerIcons.CHEVRON_UP, upHint, canJumpUp, onJumpUp)
+        ScrollNavButton(ComposerIcons.CHEVRON_DOWN, downHint, canJumpDown, onJumpDown)
     }
 }
 
 /**
- * 单个悬浮按钮：24dp 小方块，与工具行图标按钮同一套状态语言。
+ * 翻页按钮向上的目标：本对话最新的一条提问。
+ *
+ * 提问永远是独立的 Single 单元，直接复用「历史提问跳转」那套滚动 + 短暂高亮，
+ * 反馈语言与浮层里点选一致；答完 ask_user 的那句不算——它在消息流里没有单元
+ * （答案在卡片上），跳过去只会原地不动。
+ */
+private fun latestQuestionOf(items: List<UiItem>): UiItem.User? =
+    orderedItems(items).filterIsInstance<UiItem.User>()
+        .lastOrNull { !it.answering || it.images.isNotEmpty() }
+
+/**
+ * 单个翻页按钮：24dp 小方块，与工具行图标按钮同一套状态语言。
  *
  * 不可用时只降透明度、照旧占位：两个按钮的位置固定，不会因为「到底了」就少一个，
  * 鼠标不用重新找目标。
@@ -4317,19 +4481,7 @@ private sealed interface RenderUnit {
     }
 
     /**
-     * 一轮结束时归档的计划：输入框上方的任务进度卡片只服务当前轮，
-     * 轮次结束后这一块接替它，回看历史提问时仍然能看到当时定下的那几步。
-     */
-    class RoundPlan(
-        val owner: UiItem.User,
-        val plan: List<TodoWriteTool.Item>,
-        private val anchor: UiItem,
-    ) : RenderUnit {
-        override val lastItem: UiItem get() = anchor
-    }
-
-    /**
-     * 一轮结束后归档的文件变更：默认折叠成一行，展开后逐文件查看 Diff。
+     * 一轮结束时归档的文件变更：默认折叠成一行，展开后逐文件查看 Diff。
      *
      * 只在已结束的轮次上出现：当前轮由输入框上方的汇总卡片负责。
      */
@@ -4350,7 +4502,8 @@ private sealed interface RenderUnit {
  * streaming 为 true 时最后一轮不折叠——生成过程中必须实时可见。
  *
  * 一轮 = 用户发一次请求到模型给出最终回复：ask_user 的回答同样是一轮的开头，
- * 因此它和普通提问一样夺走归属，上一段的计划/变更也随之归档。
+ * 因此它和普通提问一样夺走归属，上一段的变更也随之归档。
+ * 计划不归档：它就以消息流里那张计划卡为准（见 [onePlanPerRound]）。
  */
 private fun buildRenderUnits(
     items: List<UiItem>,
@@ -4360,15 +4513,12 @@ private fun buildRenderUnits(
     val result = ArrayList<RenderUnit>(items.size)
     val buffer = ArrayList<UiItem>()
     var owner: UiItem.User? = null
-    // 本轮提问与本轮最后一条内容在 items 里的下标：归档时要按「这一轮」而不是「整个会话」取计划。
-    var ownerIndex = -1
-    var lastIndexInItems = -1
 
     /**
      * 产出一段内容。
      *
      * @param roundOver true = 这一段确实是一轮的结尾（下一条是新的提问）：除折叠组外
-     *   再把计划与变更归档成常驻块；false = 正在跑的当前轮，或轮中间的 ask_user 停顿。
+     *   再把变更归档成常驻块；false = 正在跑的当前轮，或轮中间的 ask_user 停顿。
      * @param live true = 正在生成的那一段：不折叠，过程要实时可见。
      */
     fun flush(roundOver: Boolean, live: Boolean) {
@@ -4391,29 +4541,26 @@ private fun buildRenderUnits(
         val process = buffer.filterNot {
             it.isFinalAnswer() || (it is UiItem.Tool && it.name == "ask_user")
         }
+        // 提问卡本身也是一次模型调用（问题就写在那次调用的入参里），但它不进过程组。
+        // 不把它的轮次补进摘要，就会出现「5 次模型调用」后面紧跟一行孤立的「第 6 轮」：
+        // 摘要按过程条目数轮次，而这一次调用除提问卡外没有任何条目。
+        val askRounds = visible.filterIsInstance<UiItem.Tool>().map { it.round }
         val user = owner
         if (process.isNotEmpty()) {
             // 没有提问的残缺段落不折叠，避免出现没有归属的摘要行。
             if (user != null) {
                 // 只出正文的那一次调用没有任何过程条目，不把它的轮次补进来就会少算一次。
                 val answerRound = finalAnswers.maxOfOrNull { it.round } ?: 0
-                result += RenderUnit.Process(process, user, processSummary(process, answerRound))
+                result += RenderUnit.Process(
+                    process,
+                    user,
+                    processSummary(process, answerRound, askRounds.maxOrNull() ?: 0),
+                )
             } else {
                 process.forEach { result += RenderUnit.Single(it) }
             }
         }
         visible.forEach { result += RenderUnit.Single(it) }
-        // 计划要等用户确认后才算数：本轮停在确认卡片上时，那份计划只是「待确认稿」，
-        // 不归档在这一轮——确认消息属于下一轮，计划随之转到那一轮里推进（见 [roundPlan]）。
-        // 若归档在写计划这一轮，进度会永远钉在确认前的提问下面，看起来像跟着上一条回答走。
-        val asksForApproval = buffer.any { it is UiItem.Tool && it.name == "ask_user" }
-        // 计划只归档「已经过去的轮次」：当前轮的任务进度由输入框上方的卡片负责，
-        // 两处同时出现会让同一份清单在一屏里重复两次。
-        if (roundOver && user != null && !asksForApproval) {
-            // 与输入框上方的卡片同一数据源：本轮没写计划时也认继承来的那一份。
-            val plan = roundPlan(items, ownerIndex, lastIndexInItems)
-            if (plan.isNotEmpty()) result += RenderUnit.RoundPlan(user, plan, buffer.last())
-        }
         // 已结束的轮次把变更归档成折叠块：只统计主对话自己工具卡记录的变更，
         // 保留/撤销不影响归档结果；最后一段（当前轮）不归档，交给输入框上方的卡片。
         // 子代理的改动不进来：它在自己的卡片里单独回看，混进来会被当成「本轮变更」。
@@ -4429,7 +4576,7 @@ private fun buildRenderUnits(
         buffer.clear()
     }
 
-    items.forEachIndexed { index, item ->
+    items.forEachIndexed { _, item ->
         if (item is UiItem.User) {
             // 每条提问都是一轮的开头（ask_user 的回答也是）：先把上一段归档，再换归属。
             flush(roundOver = true, live = false)
@@ -4437,10 +4584,8 @@ private fun buildRenderUnits(
             // 整条不占位置——留一个空单元只会在两轮之间多出一道缝。
             if (!item.answering || item.images.isNotEmpty()) result += RenderUnit.Single(item)
             owner = item
-            ownerIndex = index
         } else {
             buffer += item
-            lastIndexInItems = index
         }
     }
     flush(roundOver = false, live = true)
@@ -4457,11 +4602,14 @@ private fun UiItem.isFinalAnswer(): Boolean = this is UiItem.Assistant && isFina
  *
  * [answerRound] 是最终回答所在的轮次：最后一次调用常常只产出正文（无思考、无工具），
  * 不补进来就会把 7 次调用报成 6 次（重启恢复后尤其明显）。
+ *
+ * [askRound] 同理：提问卡不属于过程组，但它占用的那次调用照样要算一次。
  */
-private fun processSummary(items: List<UiItem>, answerRound: Int = 0): String {
+private fun processSummary(items: List<UiItem>, answerRound: Int = 0, askRound: Int = 0): String {
     val hasThinking = items.any { it is UiItem.Thinking }
     val rounds = items.asSequence().map { it.round }.filter { it > 0 }.toMutableSet()
     if (answerRound > 0) rounds += answerRound
+    if (askRound > 0) rounds += askRound
     val calls = rounds.size
     val tools = items.count { it is UiItem.Tool }
     val parts = ArrayList<String>(3)
@@ -4491,8 +4639,12 @@ private fun ItemContent(
     val stage = stageOf(item)
     val round = item.round
     val isFinalAnswer = item is UiItem.Assistant && item.isFinal
+    // 提问卡是「停下来等回答」的交互控件，不算过程步骤：它可能独占一次模型调用
+    //（只发问题，不产思考与正文），按轮次标题渲染会在两段摘要之间冒出一行孤立的「第 6 轮」。
+    // 那次调用的轮次已并入上方摘要的「N 次模型调用」，卡片自己不再打标题。
+    val isAskUserCard = item is UiItem.Tool && item.name == "ask_user"
     // 每轮第一项前显示轮次标题；最终返回不参与分块，避免出现多余的轮次标题。
-    val showRoundHeader = !isFinalAnswer && round > 0 && round != previousRound
+    val showRoundHeader = !isFinalAnswer && !isAskUserCard && round > 0 && round != previousRound
     // 每个条目是一个独立的选区容器：正文、思考、工具入参/输出都能直接拖选复制，
     // 跨条目不做选区（LazyColumn 里的离屏条目会被回收，跨条目选区无法保持）。
     SelectionContainer {
@@ -4803,6 +4955,38 @@ private fun orderedItems(items: List<UiItem>): List<UiItem> {
     return result
 }
 
+/**
+ * 每轮只留第一张计划卡。
+ *
+ * `todo_write` 是模型的进度同步工具：每推进一步都会重发整份清单，按原样渲染
+ * 就是同一份计划在对话里叠出好几张，每张还整段重列一遍——那一串卡片就是用户说的「实时更新」。
+ * 计划只该是一份有序列表，就是敲定它的那一次；执行到哪一步由输入框上方的任务进度卡负责，
+ * 那是唯一实时的那一份（见 [TodoProgressCard]）。
+ *
+ * 以用户提问为分轮边界（ask_user 的回答同样开启新一轮，与 [currentRoundStart] 同口径），
+ * 所以下一轮真要重新定计划时，还是会出现一张新的计划卡。
+ */
+private fun onePlanPerRound(items: List<UiItem>): List<UiItem> {
+    val result = ArrayList<UiItem>(items.size)
+    // 本轮是否已经出过一张计划卡；遇到用户提问就重置。
+    var planShown = false
+    items.forEach { item ->
+        when {
+            item is UiItem.User -> {
+                planShown = false
+                result += item
+            }
+            item is UiItem.Tool && item.name == TODO_WRITE_TOOL -> {
+                if (planShown) return@forEach
+                planShown = true
+                result += item
+            }
+            else -> result += item
+        }
+    }
+    return result
+}
+
 /** 阶段之间的细分隔线：比普通间距更明确，又不抢内容。 */
 @Composable
 private fun StageDivider() {
@@ -4824,9 +5008,7 @@ private fun UserBubble(item: UiItem.User, project: Project) {
         // 这条消息只剩「当时附带的图片」需要显示——卡片里没有它们的位置。
         // 图片都没有时整条返回，buildRenderUnits 也不再给它排位置。
         if (item.images.isEmpty()) return
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            item.images.forEach { url -> AttachedImageThumb(url, 96.dp) }
-        }
+        UserImageChips(item, project)
         return
     }
     // 从历史提问列表跳转过来时，气泡短暂加深做定位反馈；
@@ -4848,10 +5030,9 @@ private fun UserBubble(item: UiItem.User, project: Project) {
         horizontalAlignment = Alignment.End,
     ) {
         if (item.images.isNotEmpty()) {
-            // 图片排在气泡上方：气泡宽度上限留给文字，图片统一缩到 96dp 等比显示。
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                item.images.forEach { url -> AttachedImageThumb(url, 96.dp) }
-            }
+            // 图片排在一行文件名里（不摊缩略图）：气泡宽度上限留给文字，
+            // 而 96dp 见方的缩略图几张就能把一条提问撑得比回答还高。
+            UserImageChips(item, project)
             Spacer(Modifier.height(3.dp))
         }
         // 气泡贴右；复制按钮已经挪到下面那一行，气泡行里只放气泡。
@@ -4970,28 +5151,110 @@ private fun UserContextPanel(item: UiItem.User) {
 }
 
 /**
- * 图片缩略图。
+ * 提问附带的图片：每张只占一行文件名 chip，不摊缩略图。
  *
- * data URL 解码只做一次（按 URL remember）：一张 1568px 的图解码是几十毫秒，
- * 放在重组里重复做会直接把输入区拖卡。解码失败（非常规格式）时不占位。
+ * 缩略图要占 96dp 见方，几张就能把一条提问撑得比回答还高；而这里真正需要确认的
+ * 只是「贴了哪张图」。点名字在编辑器里打开原图（见 [openImageInEditor]）。
+ * 多张时竖着排：气泡本就在最右侧，名字长短不齐也不会互相挡到一个看不全。
  */
 @Composable
-private fun AttachedImageThumb(dataUrl: String, edge: Dp) {
-    val bitmap = remember(dataUrl) {
-        runCatching {
-            val base64 = dataUrl.substringAfter("base64,", "")
-            org.jetbrains.skia.Image.makeFromEncoded(java.util.Base64.getDecoder().decode(base64))
-                .toComposeImageBitmap()
-        }.getOrNull()
-    } ?: return
-    Image(
-        bitmap = bitmap,
-        contentDescription = null,
-        contentScale = ContentScale.Crop,
-        modifier = Modifier
-            .size(edge)
-            .clip(RoundedCornerShape(6.dp)),
-    )
+private fun UserImageChips(item: UiItem.User, project: Project) {
+    Column(
+        Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        item.images.forEachIndexed { index, url ->
+            UserImageChip(project, url, imageLabelOf(item, index))
+        }
+    }
+}
+
+/** 单张图片的文件名块：沿用输入框里文件块（`@Foo.kt`）的视觉——强调色文字 + 浅强调色底。 */
+@Composable
+private fun UserImageChip(project: Project, dataUrl: String, name: String) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Row(
+        Modifier
+            .widthIn(max = 260.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(accentColor.copy(alpha = if (hovered) 0.20f else 0.12f))
+            .hoverable(interaction)
+            .clickable { openImageInEditor(project, dataUrl, name) }
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        SvgGlyph(ComposerIcons.IMAGE, 12.dp, accentColor)
+        BasicText(
+            text = name,
+            style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = accentColor),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** 图片块的显示名：发送时的真实文件名；旧会话没存名字时按序号兜底。 */
+private fun imageLabelOf(item: UiItem.User, index: Int): String =
+    item.imageLabels.getOrNull(index)?.takeIf { it.isNotBlank() } ?: "图片 ${index + 1}"
+
+/** 附件缓存的目录名取内容哈希的前几位：同一张图只落一份，不同图的同名文件也不会互相覆盖。 */
+private const val ATTACHMENT_HASH_CHARS = 16
+
+/**
+ * 在编辑器里打开提问附带的图片。
+ *
+ * 气泡上只留文件名，点开看的是当时发给模型的那份图：data URL 解出的字节落到系统目录下的
+ * 附件缓存，再当成普通文件打开——IDE 的图片查看器只认文件，不认内存里的位图。
+ * 文件名就用界面上的那个名字，标签页标题才不会变成一串哈希。
+ */
+private fun openImageInEditor(project: Project, dataUrl: String, name: String) {
+    val bytes = runCatching {
+        Base64.getDecoder().decode(dataUrl.substringAfter("base64,", ""))
+    }.getOrNull()
+    if (bytes == null || bytes.isEmpty()) {
+        notifyUser(project, "无法打开图片：$name（图片数据已损坏）")
+        return
+    }
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it) }
+        .take(ATTACHMENT_HASH_CHARS)
+    val dir = Paths.get(PathManager.getSystemPath(), "code-assistant", "attachments", digest)
+    val file = dir.resolve(imageFileName(name, dataUrl))
+    val opened = runCatching {
+        Files.createDirectories(dir)
+        if (!Files.exists(file)) Files.write(file, bytes)
+        val virtualFile = LocalFileSystem.getInstance()
+            .refreshAndFindFileByPath(file.toAbsolutePath().toString().replace(File.separatorChar, '/'))
+        if (virtualFile == null) return@runCatching false
+        FileEditorManager.getInstance(project).openFile(virtualFile, true)
+        true
+    }.getOrDefault(false)
+    if (!opened) notifyUser(project, "无法打开图片：$name")
+}
+
+/**
+ * 落盘文件名：去掉路径与非法字符，缺扩展名时按 MIME 补一个。
+ *
+ * 扩展名不是装饰：IDE 靠它认出这是图片并交给图片查看器（文件名来自用户，可能带空格或中文）。
+ */
+internal fun imageFileName(label: String, dataUrl: String): String {
+    val base = label.substringAfterLast('/').substringAfterLast('\\').trim()
+    val cleaned = base.replace(Regex("""[\\/:*?"<>|\u0000-\u001f]"""), "_").trim()
+    val ext = when (dataUrl.substringBefore(';').removePrefix("data:").lowercase(Locale.ROOT)) {
+        "image/jpeg", "image/jpg" -> "jpg"
+        "image/gif" -> "gif"
+        "image/webp" -> "webp"
+        else -> "png"
+    }
+    val suffix = cleaned.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    return when {
+        cleaned.isBlank() -> "image.$ext"
+        suffix in setOf("png", "jpg", "jpeg", "gif", "webp") -> cleaned
+        else -> "$cleaned.$ext"
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5018,7 +5281,7 @@ private fun TodoWriteTool.State.glyph(): String = when (this) {
  * 而不是画一张空计划。
  */
 private fun todoItemsOf(item: UiItem.Tool): List<TodoWriteTool.Item> {
-    if (item.name != "todo_write") return emptyList()
+    if (item.name != TODO_WRITE_TOOL) return emptyList()
     val args = runCatching {
         com.google.gson.JsonParser.parseString(item.arguments).asJsonObject
     }.getOrNull() ?: return emptyList()
@@ -5071,12 +5334,12 @@ private fun awaitingApproval(session: UiSession): Boolean {
  * 卡面上的清单才不会在轮次结束时整张消失。
  */
 private fun writtenPlanOf(item: UiItem?): List<TodoWriteTool.Item>? {
-    if (item !is UiItem.Tool || item.name != "todo_write" || item.ok == false) return null
+    if (item !is UiItem.Tool || item.name != TODO_WRITE_TOOL || item.ok == false) return null
     return todoItemsOf(item).takeIf { it.isNotEmpty() }
 }
 
 /**
- * 某一轮（[start]..[end]）里生效的计划。
+ * 从 [start] 这一轮开始往后生效的计划。
  *
  * 计划是「这一轮要做哪几步」的清单。取本轮最后一次成功写入的那一份：
  * 模型每次都会重发整份清单，最后一次就是当时的状态快照，进度卡片读到的勾选
@@ -5085,9 +5348,9 @@ private fun writtenPlanOf(item: UiItem?): List<TodoWriteTool.Item>? {
  * 用户的下一条消息（点选项或直接发）就是确认、属于新的一轮，计划跟着确认转到那一轮，
  * 不能因为模型这一轮先读文件就让卡片空着。
  */
-private fun roundPlan(items: List<UiItem>, start: Int, end: Int = items.lastIndex): List<TodoWriteTool.Item> {
+private fun roundPlan(items: List<UiItem>, start: Int): List<TodoWriteTool.Item> {
     if (start < 0) return emptyList()
-    for (index in end downTo start) {
+    for (index in items.lastIndex downTo start) {
         val plan = writtenPlanOf(items.getOrNull(index))
         if (plan != null) return plan
     }
@@ -5121,7 +5384,8 @@ private fun inheritedPlan(items: List<UiItem>, start: Int): List<TodoWriteTool.I
 /**
  * 当前轮（最后一条提问之后）的计划。
  *
- * 只看本轮与「刚被确认的上一轮」：更早的计划已经归档进消息流，输入框上方不该继续挂着它。
+ * 只看本轮与「刚被确认的上一轮」：更早的计划就留在它们自己的计划卡里，
+ * 输入框上方不该继续挂着它。
  */
 private fun currentRoundPlan(session: UiSession): List<TodoWriteTool.Item> {
     val items = session.items
@@ -5177,10 +5441,7 @@ private fun currentRoundSubAgents(session: UiSession): List<SubAgentUi> {
  * 因此「没有结果」还要结合本轮是否还在进行，否则一律当结束。
  */
 private fun subAgentOf(item: UiItem.Tool, roundActive: Boolean): SubAgentUi {
-    val args = runCatching {
-        com.google.gson.JsonParser.parseString(item.arguments).asJsonObject
-    }.getOrNull()
-    val type = args?.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+    val type = subAgentTypeOf(item.arguments).orEmpty()
     val state = when {
         item.ok == true -> SubAgentState.DONE
         item.ok == false -> SubAgentState.FAILED
@@ -5188,11 +5449,19 @@ private fun subAgentOf(item: UiItem.Tool, roundActive: Boolean): SubAgentUi {
         // 本轮结束了它仍没有结果：派发被中断（取消、报错前就掉线），没有结论可看。
         else -> SubAgentState.INTERRUPTED
     }
-    return SubAgentUi(subAgentLabel(type), state)
+    return SubAgentUi(item.callId, subAgentLabel(type), state)
 }
 
 /**
- * 胶囊显示名：`explorer` → `code-explorer`。
+ * 派发参数里的子代理类型（`explorer` / `executor`）；参数不合法时 null。
+ *
+ * 胶囊、标签页命名、窗口的角色名都从这一处取：三处各解析一次，迟早会有一个跟不上格式。
+ */
+private fun subAgentTypeOf(arguments: String): String? =
+    runCatching { com.google.gson.JsonParser.parseString(arguments).asJsonObject }
+        .getOrNull()?.get("type")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+
+/** 胶囊显示名：`explorer` → `code-explorer`。
  *
  * 卡片标题已经叫「子代理」，胶囊里只写 `explorer` 会读成同一个词的不同写法；
  * 加前缀让它看起来是一个具体角色（与派发参数里的 id 同源，大小写不敏感）。
@@ -5211,18 +5480,16 @@ private fun subAgentBreakdown(agents: List<SubAgentUi>): String {
 /** 子代理在本轮的状态：还在跑、已交回结论、失败、没跑完就中断了。 */
 private enum class SubAgentState { RUNNING, DONE, FAILED, INTERRUPTED }
 
-/** 子代理卡片里的一个胶囊：显示名与它现在的状态。 */
-private class SubAgentUi(val label: String, val state: SubAgentState)
+/** 子代理卡片里的一个胶囊：显示名、状态，以及它的会话 id（点击打开窗口用）。 */
+private class SubAgentUi(val id: String, val label: String, val state: SubAgentState)
 
 /**
  * 输入框上方的任务进度卡片（只服务当前轮）。
  *
  * 报的是「这一轮推到哪了」：完成总数 + 当前这一项 + 每项状态符，展开看逐条进度。
- * 与消息流里的 [RoundPlanBlock] 是两件事：那里归档的是这一轮定下的那几步（有序列表），
- * 这里跟的是执行到哪一步。
- * 计划要等用户确认后才算数：确认那条消息开启新的一轮，
- * 计划跟着它转过来（见 [roundPlan]），这一轮结束后才归档成消息流里的 [RoundPlanBlock]；
- * 写计划那一轮不归档，进度不会停在确认前。
+ * 这是计划唯一实时更新的那一份；消息流里的计划卡（见 [onePlanPerRound]）是静态的
+ * ——只列「当时定下的那几步」（有序列表），不标状态。
+ * 计划要等用户确认后才算数：确认那条消息开启新的一轮，计划跟着它转过来（见 [roundPlan]）。
  */
 @Composable
 private fun TodoProgressCard(model: ChatModel) {
@@ -5235,7 +5502,7 @@ private fun TodoProgressCard(model: ChatModel) {
     // 折叠行尾部的「现在做到哪」：第一个还没落定的条目（先看进行中的那个）。
     // 不展开就看得出还在干哪一件，全部完成时这一格变成「全部完成」。
     val current = plan.firstOrNull { !it.state.settled() }?.text
-    // 展开态挂在提问上，与归档块共用同一字段：切会话或消息流重建后仍是用户刚才的选择；
+    // 展开态挂在提问上：切会话或消息流重建后仍是用户刚才的选择；
     // 没动过就按默认收起——进度卡片先占一行，要看逐条再点开。
     val owner = roundOwner(session.items)
     val expanded = owner?.todosExpanded ?: false
@@ -5266,7 +5533,7 @@ private fun TodoProgressCard(model: ChatModel) {
                     .padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // 与消息流里的归档块、工具卡用同一枚清单图标：一眼看出这是一份任务清单。
+                // 与消息流里的计划卡用同一枚清单图标：一眼看出这是一份任务清单。
                 ToolIcon("todo_write")
                 Spacer(Modifier.width(6.dp))
                 BasicText(
@@ -5307,54 +5574,11 @@ private fun TodoProgressCard(model: ChatModel) {
 }
 
 /**
- * 归档进消息流的计划：只出现在已结束的轮次上。
+ * 计划卡里的一行：序号 + 文本。
  *
- * 它与输入框上方的任务进度卡片不是一件事：那里跟的是「这一轮推到哪了」，
- * 这里留下的是当时定下的那几步，按顺序列出来（1./2./3.），不再标状态——
- * 进度是会变的那一份，计划是当时定下的那一份，回看时看的是后者。
- * 默认收起（历史轮次是回看用的），用户手动切换的结果会记在提问上，
- * 离屏回收或切回历史都不丢。
- *
- * 与变更清单同理：折叠行的点击交给调用方，展开后要把新增的计划行带进视野。
+ * 计划只回答「要做哪几步」，不逐项标状态——进度是会变的那一份（见 [TodoProgressCard]），
+ * 这张卡是当时定下的那一份，带上勾选只会很快过时。
  */
-@Composable
-private fun RoundPlanBlock(unit: RenderUnit.RoundPlan, onToggle: (Boolean) -> Unit) {
-    val expanded = unit.owner.todosExpanded ?: false
-    val shape = RoundedCornerShape(6.dp)
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .background(if (hovered) rowHoverColor else Color.Transparent)
-                .border(1.dp, borderColor, shape)
-                .hoverable(interaction)
-                .clickable { onToggle(!expanded) }
-                .padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            BasicText(
-                text = "计划 · ${unit.plan.size} 步",
-                style = TextStyle(fontSize = 12.sp, color = textMuted),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(6.dp))
-            FoldChevron(expanded)
-        }
-        if (expanded) {
-            Spacer(Modifier.height(4.dp))
-            Column(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
-                unit.plan.forEachIndexed { index, step -> TodoRow(index, step) }
-            }
-        }
-    }
-}
-
-/** 计划块里的一行：序号 + 文本。计划只回答「要做哪几步」，不逐项标状态。 */
 @Composable
 private fun TodoRow(index: Int, step: TodoWriteTool.Item) {
     Row(
@@ -5500,21 +5724,24 @@ private fun SubAgentSummaryCard(model: ChatModel) {
                     .fillMaxWidth()
                     .padding(start = 4.dp, end = 4.dp, bottom = 6.dp),
             ) {
-                agents.forEach { SubAgentPill(it) }
+                agents.forEach { SubAgentPill(it, model.project) }
             }
         }
     }
 }
 
-/** 胶囊：子代理类型 + 状态图标。运行中转圈，结束后换成对勾 / 叉。 */
+/** 胶囊：子代理类型 + 状态图标。运行中转圈，结束后换成对勾 / 叉。点一下打开它的会话窗口。 */
 @Composable
-private fun SubAgentPill(agent: SubAgentUi) {
+private fun SubAgentPill(agent: SubAgentUi, project: Project) {
     val shape = RoundedCornerShape(percent = 50)
+    // 没有会话 id（旧会话或中断的派发）就不挂点击：否则点下去毫无反应，比不可点更让人困惑。
+    val openable = agent.id.isNotBlank()
     Row(
         Modifier
             .clip(shape)
             .background(chipBackground)
             .border(1.dp, borderColor, shape)
+            .clickable(enabled = openable) { SubAgentTranscriptOpener.open(project, agent.id) }
             .padding(start = 9.dp, end = 7.dp, top = 3.dp, bottom = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -6590,6 +6817,14 @@ private fun ToolIcon(name: String, modifier: Modifier = Modifier) {
  */
 private const val SUBAGENT_TOOL = "dispatch_subagent"
 
+/**
+ * 写计划的工具名。
+ *
+ * 它每推进一步都会重发整份清单，所以消息流里只留一轮的第一张（见 [onePlanPerRound]），
+ * 后续调用只用来刷输入框上方那张实时进度卡。
+ */
+private const val TODO_WRITE_TOOL = "todo_write"
+
 @Composable
 private fun ToolBlock(item: UiItem.Tool, project: Project, askUser: AskUserActions) {
     // ask_user 不是在「执行了什么」，而是在等用户做选择：渲染成带选项的提问卡片。
@@ -6632,7 +6867,15 @@ private fun ToolBlock(item: UiItem.Tool, project: Project, askUser: AskUserActio
                 .background(if (hovered) rowHoverColor else Color.Transparent)
                 .border(1.dp, borderColor, RoundedCornerShape(6.dp))
                 .hoverable(interaction)
-                .clickable { item.expanded = !item.expanded }
+                .clickable {
+                    // 子代理卡片直接打开它的会话窗口：过程、工具调用、结论与继续追问都在那里，
+                    // 在这张卡片里展开只能看到一段被截断的报告。
+                    if (item.name == SUBAGENT_TOOL && item.callId.isNotBlank()) {
+                        SubAgentTranscriptOpener.open(project, item.callId)
+                    } else {
+                        item.expanded = !item.expanded
+                    }
+                }
                 .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -6654,14 +6897,21 @@ private fun ToolBlock(item: UiItem.Tool, project: Project, askUser: AskUserActio
             // 复制整条工具调用（入参 + 输出）；展开后的面板里也能直接拖选片段。
             CopyIconButton(toolCopyText(item), size = 12.dp, visible = hovered)
             Spacer(Modifier.width(4.dp))
-            FoldChevron(item.expanded)
+            if (item.name == SUBAGENT_TOOL && item.callId.isNotBlank()) {
+                // 这一行的点击不是展开，而是开窗口：箭头必须指向「另一个地方」，不能用折叠箭头。
+                BasicText(text = "打开会话", style = TextStyle(fontSize = 11.sp, color = textMuted))
+                Spacer(Modifier.width(4.dp))
+                SvgGlyph(ComposerIcons.CHEVRON_RIGHT, 12.dp, textMuted)
+            } else {
+                FoldChevron(item.expanded)
+            }
         }
         if (item.expanded) {
             Spacer(Modifier.height(4.dp))
             // 计划：工具结果是写给模型看的纯文本（`[ ]` 标记、「计划（完成 …」表头、「下一步：」尾部），
-            // 原样铺开会与输入框上方进度卡片的逐条进度长成两个样子。这里按条目拆开，
-            // 用同一套 [TodoProgressRow] 渲染；解析不出条目（历史里没存参数）时才退回原文。
-            val plan = if (item.name == "todo_write" && item.ok != false) todoItemsOf(item) else emptyList()
+            // 原样铺开只会多一层噪声。这里按条目拆成有序列表（1./2./3.），不带状态符：
+            // 这张卡留下的是「当时定下的那几步」，执行到哪一步看输入框上方那张（同源、唯一实时）。
+            val plan = if (item.name == TODO_WRITE_TOOL && item.ok != false) todoItemsOf(item) else emptyList()
             if (plan.isNotEmpty()) {
                 Column(
                     Modifier
@@ -6672,7 +6922,7 @@ private fun ToolBlock(item: UiItem.Tool, project: Project, askUser: AskUserActio
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 4.dp, vertical = 4.dp),
                 ) {
-                    plan.forEach { TodoProgressRow(it) }
+                    plan.forEachIndexed { index, step -> TodoRow(index, step) }
                 }
             } else {
                 Column(
@@ -7418,7 +7668,7 @@ private fun deleteSelectedMentionBlocks(value: TextFieldValue, names: List<Strin
 }
 
 @Composable
-private fun Composer(panel: ChatComposePanel, model: ChatModel) {
+private fun Composer(panel: ChatComposePanel, model: ChatModel, listState: LazyListState) {
     var modeMenuOpen by remember { mutableStateOf(false) }
     // 历史提问浮层是否展开；与引用选择器、收藏浮层互斥，同一时刻只留一个。
     var historyOpen by remember { mutableStateOf(false) }
@@ -7528,6 +7778,21 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel) {
             // 粘贴模式开关：纯文本 / 行号引用，悬停显示当前模式。
             PasteModeButton(model)
             Spacer(Modifier.weight(1f))
+            // 翻页按钮：紧挨上下文用量环左右排列。
+            // 放在这里而不是压在消息区右下角：不盖住长回答的最后几行，工具行位置恒定，
+            // 每轮都在同一处，不用满屏幕找。
+            val jumpTarget = latestQuestionOf(model.activeSession.items)
+            if (model.activeSession.items.isNotEmpty()) {
+                ScrollNavButtons(
+                    canJumpUp = jumpTarget != null,
+                    canJumpDown = listState.canScrollForward,
+                    onJumpUp = { jumpTarget?.let(model::jumpToHistoryQuestion) },
+                    // 回到底部并恢复自动跟随：与发送后强制贴底共用同一条通道，
+                    // 流式回答会继续跟着跑。
+                    onJumpDown = { model.scrollToBottomTick++ },
+                )
+                Spacer(Modifier.width(4.dp))
+            }
             // 上下文进度环：常驻在输入卡片右上方，悬停展开明细。
             // 放在工具行右侧而不是底部按钮行：那里空间恒定，不会把发送按钮挤出去。
             ContextProgressRing(model.contextUsage)
@@ -8154,6 +8419,14 @@ private fun cleanPolishedText(raw: String): String {
     }
     return text.trim()
 }
+
+/**
+ * 轮末预测的开头（临时关掉时改这里：false = 不发旁路请求，也不出候选）。
+ *
+ * 关掉的理由不限于效果：它是每轮结束后的第二次请求，会在 `Praxis.Request` 旁边多出一串
+ * `Praxis.PredictInput` 日志，排查主请求缓存命中时算干扰项。改回 true 即恢复，其余代码不用动。
+ */
+private const val SUGGESTIONS_ENABLED = false
 
 /** 轮末预测的候选条数：显示只用第一条，其余留给后续的前缀补全。 */
 private const val SUGGEST_COUNT = 3
@@ -9431,7 +9704,7 @@ private fun mergeChanges(target: MutableList<FileChangeUi>, incoming: List<FileC
     }
 }
 
-private fun displayRelativePath(project: Project, path: String): String {
+internal fun displayRelativePath(project: Project, path: String): String {
     val base = project.basePath ?: return path
     return runCatching {
         File(base).toPath().relativize(File(path).toPath()).toString().replace(File.separatorChar, '/')
@@ -9574,21 +9847,692 @@ private object ToolPresentation {
             "read_image" -> path.substringAfterLast('/').substringAfterLast('\\')
             "send_input" -> str("id") + " ← " + str("text").replace('\n', ' ').ifBlank { "回车" }
             "ask_user" -> str("question")
-            // 计划：先报进度，再报「现在做到哪」，与输入框上方卡片收起态同一口径；
-            // 单行已经超长时由外面那层 BasicText 的 Ellipsis 截断。
+            // 计划：只报份量（「10 步」）。进度（0/10 · 现在做到哪）是输入框上方那张卡的职责，
+            // 这张卡是静态的那一份，把实时数字写在它头上会过时。
             "todo_write" -> {
                 val items = TodoWriteTool.itemsOf(str("items"))
-                when {
-                    items.isEmpty() -> "已清空"
-                    else -> {
-                        val done = items.count { it.state == TodoWriteTool.State.DONE }
-                        val next = items.firstOrNull { it.state == TodoWriteTool.State.ACTIVE }
-                            ?: items.firstOrNull { it.state == TodoWriteTool.State.PENDING }
-                        if (next == null) "$done/${items.size} · 全部完成" else "$done/${items.size} · ${next.text}"
-                    }
-                }
+                if (items.isEmpty()) "已清空" else "${items.size} 步"
             }
             else -> path.ifBlank { arguments.replace(Regex("\\s+"), " ").take(80) }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 子代理会话窗口（编辑器页）
+// ---------------------------------------------------------------------------
+
+/**
+ * 子代理会话页：头部、消息列与输入区。
+ *
+ * 布局与主对话同一套组件（[ItemContent] / [ProcessGroupBlock] / [RoundChangeBlock]），
+ * 所以思考块、工具卡、折叠组、最终回复的长相与主对话完全一致，没有第二套样式要维护。
+ *
+ * 输入区是真的可以用的：一条消息交给 [SubAgentSessionService.send]，
+ * 它会重接同一个子代理（内存里有活会话就用它，重启后用落盘历史重建）继续执行。
+ * 现阶段子代理大多是一次性任务，追问主要用来看「这一步到底查了什么」；
+ * 等 executor 变成可交互角色，这个输入框不需要再改。
+ */
+internal class SubAgentChatPanel(
+    private val project: Project,
+    transcriptId: String,
+    /** 派发参数里的类型：自动打开时 header 还没落盘，先靠它把角色名与空态说对。 */
+    typeHint: String? = null,
+) {
+
+    private val model = SubAgentChatModel(project, transcriptId, typeHint)
+
+    val component: JComponent = JewelComposePanel {
+        // 样式工厂在主面板的伴生对象里：两处必须共用同一份定义。
+        val styling = remember { ChatComposePanel.buildMarkdownStyling() }
+        // 与主对话同一个行内渲染器：文件引用仍是可点的 chip，代码名词仍是橙色等宽。
+        val renderer = remember(styling) {
+            MarkdownBlockRenderer.create(styling, emptyList(), InlineCodeChipRenderer())
+        }
+        ProvideMarkdownStyling(project, styling, markdownBlockRenderer = renderer) {
+            // 字号跟随「设置 → 通用」：同一个对话正文在两处不能是两个字号。
+            val baseDensity = LocalDensity.current
+            val fontScale = GeneralSettings.getInstance().chatFontScale
+            CompositionLocalProvider(
+                LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * fontScale),
+            ) {
+                SubAgentScreen(model, styling, renderer)
+            }
+        }
+    }.apply {
+        background = JBColor.PanelBackground
+        isOpaque = true
+        // 焦点要能真进到 Compose 场景里：ComposePanel 的 setFocusable 会同步给它内部的内容组件，
+        // 只把组件交给 IDE、不标可聚焦的话，requestFocusInWindow 会被直接拒掉。
+        firstComposePanel(this)?.isFocusable = true
+        // 编辑器页关闭即释放组合：否则每开一次子代理窗口都会留一份渲染（同设置页的做法）。
+        (this as? java.awt.Container)?.components?.forEach { child ->
+            (child as? androidx.compose.ui.awt.ComposePanel)?.isDisposeOnRemove = true
+        }
+    }
+
+    /**
+     * 编辑器页的焦点入口：里面那层 Compose 面板。
+     *
+     * 外层 JPanel 不可聚焦，交给 IDE 也接不住键盘；而返回 null 就是日志里那条
+     * 「Cannot focus editor (preferredFocusedComponent is null)」的来源——打开子代理页后
+     * Tab、方向键、Esc 全都没有去处。Compose 面板由 Jewel 在构造时挂上，
+     * 但为了不在时序上赌一把，每次都重新往下找。
+     */
+    val focusTarget: JComponent
+        get() = firstComposePanel(component) ?: component
+
+    fun dispose() = model.dispose()
+}
+
+/** 找面板里的 Compose 面板：Jewel 的外层是普通 JPanel，真正接键盘的是它挂上去的那一层。 */
+private fun firstComposePanel(root: JComponent): JComponent? {
+    val queue = ArrayDeque<java.awt.Component>()
+    queue.add(root)
+    while (queue.isNotEmpty()) {
+        val current = queue.removeFirst()
+        if (current is androidx.compose.ui.awt.ComposePanel) return current
+        (current as? java.awt.Container)?.components?.forEach(queue::add)
+    }
+    return null
+}
+
+/**
+ * 子代理窗口的状态：从落盘记录恢复历史，再从服务的事件流继续往下写。
+ *
+ * 与主对话的 `ChatModel` 分开：这里没有会话标签、模式、引用、图片与排队，
+ * 只有「一个子代理的一段对话」，用一个会拖入整套主对话状态的模型反而更容易出错。
+ */
+private class SubAgentChatModel(
+    val project: Project,
+    val id: String,
+    /** 派发参数里的类型：meta 还没落盘时，头部与空态字靠它。 */
+    val typeHint: String? = null,
+) : SubAgentSessionService.Listener {
+
+    private val service = SubAgentSessionService.getInstance(project)
+
+    val items = mutableStateListOf<UiItem>()
+
+    /** 是否有一轮在跑：决定头部是否转圈、底部是否显示「执行中」。 */
+    var running by mutableStateOf(service.isRunning(id))
+
+    /** 最近一轮的失败原因；成功完成后清空。 */
+    var error by mutableStateOf<String?>(null)
+
+    /** 会话身份（类型 / 任务 / 是否只读）；打开时先读一次，首份事件到达时再补一次。 */
+    var meta by mutableStateOf(service.meta(id))
+
+    /**
+     * 编排器下发给这个子代理的任务全文（首条 user 记录的内容）。
+     *
+     * 顶部区域展示的就是这一份原文：窗口只读，用户看到的就是「它当初被告知了什么」。
+     * 不用重新拼提示词：落盘的那条就是真正发出去的那份，提示词结构以后改了也对得上。
+     */
+    var briefing by mutableStateOf(loadBriefing())
+        private set
+
+    /**
+     * 顶部任务卡是否铺成全文。
+     *
+     * 默认收起：相关文件一多，任务原文就是几十行，铺开会把下方过程区挤没。
+     * 但收起必须留出路，否则又是一次「呈现得不完整」——头部那个「展开任务」把它换成全文。
+     */
+    var briefExpanded by mutableStateOf(false)
+
+    /**
+     * 上下文用量：打开时按历史估算一次（后台算），之后每轮从服务读取估算 + 实测的最新快照。
+     *
+     * 与主对话共用 [ContextProgressRing]：预算取当前设置的窗口大小、分词器取当前模型的编码，
+     * 子代理与主对话本来就是同一份模型配置。数字由服务端在与主对话同一处记账并落盘
+     * （见 `SubAgentSessionService`），这里只负责把它们搬上界面。
+     */
+    var usage by mutableStateOf<ContextUsage?>(null)
+
+    /** 翻页按钮「向下」的请求：+1 表示回到底部并恢复跟随。 */
+    var scrollToBottomTick by mutableStateOf(0)
+
+    /** 翻页按钮「向上」的请求：+1 表示回到任务开头（消息列看到它变化就去滚）。 */
+    var scrollToTopTick by mutableStateOf(0)
+        private set
+
+    // 一轮的流式记账：事件回调已在 EDT（服务负责切线程），状态直接在回调里改。
+    private var round = 0
+    private var thinkingItem: UiItem.Thinking? = null
+    private var textItem: UiItem.Assistant? = null
+    private val thinkingBuffer = StringBuilder()
+    private val textBuffer = StringBuilder()
+    private val toolItems = HashMap<String, UiItem.Tool>()
+
+    init {
+        items += subAgentUiItems(service.records(id))
+        ensureBriefing()
+        // 先按落盘快照恢复：重启、重开窗口看到的都是上次那个数字。
+        usage = service.usage(id)?.toContextUsage()
+        service.attach(id, this)
+        // 没有快照，或快照里缺估算（旧版本只写过实测两项）时补算一次：
+        // 悬停卡片与环的估算侧都靠它，缺了就只能显示 0。
+        if ((usage?.estimatedTokens ?: 0) <= 0) {
+            refreshEstimate()
+        }
+    }
+
+    /** 读历史、跑分词都在后台：窗口先出来，估算到了再填进去。 */
+    private fun refreshEstimate() {
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val estimated = runCatching { service.estimateTokens(id) }.getOrDefault(0)
+            ApplicationManager.getApplication().invokeLater {
+                if (estimated <= 0) return@invokeLater
+                // 只补估算：实测两项是服务端的真数字，不能被本地估算盖掉。
+                val current = usage
+                usage = if (current == null) {
+                    contextUsage(estimated)
+                } else if (current.estimatedTokens <= 0) {
+                    current.copy(estimatedTokens = estimated)
+                } else {
+                    current
+                }
+            }
+        }
+    }
+
+    fun dispose() = service.detach(id, this)
+
+    /** 翻页按钮「向上」：回到任务开头（消息列负责滚动）。 */
+    fun scrollToTop() {
+        scrollToTopTick++
+    }
+
+    /** 预算与分词器现取：与主对话同口径，换了模型后环的分母不会对不上。 */
+    private fun contextUsage(estimatedTokens: Int): ContextUsage =
+        SessionUsage(estimatedTokens = estimatedTokens).toContextUsage()
+
+    /** 落盘快照 → 展示用量：估算/实测用落盘值，预算与分词器按当前设置重算。 */
+    private fun SessionUsage.toContextUsage(): ContextUsage {
+        val settings = LlmSettings.getInstance().settings
+        return ContextUsage(
+            estimatedTokens = estimatedTokens,
+            measuredTokens = measuredTokens,
+            measuredCompletionTokens = measuredCompletionTokens,
+            measuredAgainstEstimate = measuredAgainstEstimate,
+            budgetTokens = settings.contextLength.coerceAtLeast(1),
+            encoding = TokenCounter.encodingLabelFor(settings.getActiveModel().name),
+        )
+    }
+
+    override fun onEvent(event: AgentStreamEvent) {
+        ensureBriefing()
+        when (event) {
+            is AgentStreamEvent.LlmCallStarted -> {
+                running = true
+                round = event.round
+                // 新一轮开头：服务已经把「这一轮要发出去多少」估算好了，换掉上一轮的实测值，
+                // 否则等待模型响应的那段时间里，环上还是上一轮的数字。
+                if (event.round <= 1) refreshUsage()
+                thinkingBuffer.setLength(0)
+                textBuffer.setLength(0)
+                thinkingItem = null
+                textItem = null
+            }
+            is AgentStreamEvent.ThinkingToken -> {
+                thinkingBuffer.append(event.text)
+                val target = thinkingItem ?: UiItem.Thinking("", round).also {
+                    thinkingItem = it
+                    items += it
+                }
+                target.text = thinkingBuffer.toString()
+            }
+            is AgentStreamEvent.Token -> {
+                textBuffer.append(event.text)
+                val target = textItem ?: UiItem.Assistant("", round).also {
+                    it.isFinal = false
+                    textItem = it
+                    items += it
+                }
+                target.text = textBuffer.toString()
+            }
+            is AgentStreamEvent.LlmCallFinished -> {
+                // 有工具调用：这段文字只是过程说明；没有：它就是最终返回。
+                textItem?.isFinal = !event.hasToolCalls
+                if (event.hasToolCalls) textBuffer.setLength(0)
+                // 实测值到达：服务已把「估算 + 这次实测」写进快照（估算与偏差都只有在
+                // 那次请求发出前算出来的值才可比，见 SubAgentSessionService.persistMeasuredUsage），
+                // 这里直接读回，这一屏才不会只剩一个孤零零的实测数字。
+                if ((event.usage?.promptTokens ?: 0) > 0) refreshUsage()
+            }
+            is AgentStreamEvent.ToolCallStarted -> {
+                val tool = UiItem.Tool(event.name, event.arguments, round, event.callId)
+                toolItems[keyOf(event.callId, event.name)] = tool
+                items += tool
+            }
+            is AgentStreamEvent.ToolExecuted -> {
+                val target = toolItems.remove(keyOf(event.callId, event.name))
+                target?.result = event.content
+                target?.ok = event.ok
+                if (event.changes.isNotEmpty()) {
+                    target?.changes = subAgentChanges(project, event.name, event.changes)
+                }
+            }
+            is AgentStreamEvent.Complete -> {
+                running = false
+                // 回复底部的 token / 耗时 chip：与主对话一致，报的是整轮消耗。
+                // 数字由服务在同一轮里累加并随回答落盘，这里只负责挂到刚流式写完的那条回答上。
+                val answer = textItem
+                if (answer != null && answer.isFinal && answer.text.isNotBlank()) {
+                    service.answerUsage(id)?.let { saved ->
+                        answer.tokens = saved.completionTokens
+                        answer.promptTokens = saved.promptTokens
+                        answer.seconds = saved.seconds
+                        answer.usage = saved.toLlmUsageOrNull()
+                    }
+                }
+                // 轮末的快照已经是「落定历史」的估算 + 本轮实测：这才是下一轮开始前的真实水位。
+                refreshUsage()
+            }
+            else -> Unit
+        }
+    }
+
+    override fun onFinished(error: String?) {
+        running = false
+        // 失败/取消时本轮可能一次实测都没有：快照里至少还留着发送前的估算，换上去别让环停在旧值。
+        refreshUsage()
+        if (error != null) {
+            this.error = error
+            // 失败不落盘（没有 assistant 记录可恢复），但当前这一屏必须说清楚为什么停了。
+            items += UiItem.Assistant("子代理执行失败：$error")
+        }
+    }
+
+    /** 把服务端那份用量快照搬上界面；还没有快照时保持原样（绝不把已有的数字抹掉）。 */
+    private fun refreshUsage() {
+        service.usage(id)?.toContextUsage()?.let { usage = it }
+    }
+
+    private fun keyOf(callId: String, name: String): String = callId.ifBlank { "$name#$round" }
+
+    /**
+     * 补齐会话身份与任务全文。
+     *
+     * 自动打开发生在 header 落盘之前：那一刻只有派发参数里的类型可用，顶部区域只能先空着。
+     * 首份事件到达时 header 与首条 user 记录已经落盘（见 SubAgentSessionService.ensureSession），
+     * 在这里读一次就能把「它究竟被告知了什么」补全；已经拿到就不再读盘。
+     */
+    private fun ensureBriefing() {
+        if (meta != null && briefing.isNotBlank()) return
+        meta = service.meta(id) ?: meta
+        if (briefing.isBlank()) briefing = loadBriefing()
+    }
+
+    /** 首条 user 记录 = 下发给它的任务原文；旧记录里没有这一条时按 header 重拼一份兜底。 */
+    private fun loadBriefing(): String {
+        val records = runCatching { service.records(id) }.getOrNull().orEmpty()
+        records.firstOrNull { it.kind == StoredMessage.KIND_MESSAGE && it.role == Role.USER }
+            ?.content
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+        return service.meta(id)?.let { subAgentPrompt(it) }.orEmpty()
+    }
+}
+
+/**
+ * 子代理首条 user 消息的正文：直接用派发时拼提示词的那份代码（见 SubAgentRequest.prompt）。
+ *
+ * 不在这里重拼一遍：重构了提示词结构而忘了同步，屏幕上给的就是一份假的「发给了什么」。
+ */
+private fun subAgentPrompt(meta: SubAgentTranscriptMeta): String =
+    SubAgentRequest(
+        type = SubAgentType.fromId(meta.type) ?: SubAgentType.EXPLORER,
+        task = meta.task,
+        context = meta.context,
+        files = meta.files,
+        verify = meta.verify,
+        step = meta.step,
+    ).prompt()
+
+/**
+ * 落盘记录 → 消息条目（与主对话 `restore` 同一口径）。
+ *
+ * 子代理没有图片，跳过这一项不会丢信息；用量照主对话同一套字段恢复：
+ * 回复底部的 token / 耗时 chip 重开窗口后必须还是派发时那两个数，而不是又变回「只有复制」。
+ */
+private fun subAgentUiItems(records: List<StoredMessage>): List<UiItem> {
+    val items = ArrayList<UiItem>(records.size)
+    records.forEach { record ->
+        when (record.kind) {
+            StoredMessage.KIND_THINKING ->
+                items += UiItem.Thinking(record.content.orEmpty(), record.round)
+            StoredMessage.KIND_TOOL ->
+                items += UiItem.Tool(
+                    record.toolName.orEmpty(),
+                    record.toolArgs.orEmpty(),
+                    record.round,
+                    record.toolCallId.orEmpty(),
+                ).also {
+                    it.result = record.content
+                    it.ok = record.ok
+                    it.changes = record.changes.mapNotNull { change -> change.toUi() }
+                }
+            StoredMessage.KIND_PROCESS_TEXT ->
+                items += UiItem.Assistant(record.content.orEmpty(), record.round).also { it.isFinal = false }
+            else -> when (record.role) {
+                Role.USER -> items += UiItem.User(record.content.orEmpty())
+                Role.ASSISTANT -> if (record.toolCalls.isEmpty() && !record.content.isNullOrBlank()) {
+                    items += UiItem.Assistant(record.content.orEmpty(), record.round).also { answer ->
+                        // 落过用量的回答：把 chip 的数字原样恢复（与主对话 restore 同一条路）。
+                        record.usage?.let { saved ->
+                            answer.tokens = saved.completionTokens
+                            answer.promptTokens = saved.promptTokens
+                            answer.seconds = saved.seconds
+                            answer.usage = saved.toLlmUsageOrNull()
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+    return items
+}
+
+@Composable
+private fun SubAgentScreen(
+    model: SubAgentChatModel,
+    styling: MarkdownStyling,
+    renderer: MarkdownBlockRenderer,
+) {
+    // 按轮次与阶段排好序，再据此定位初始可见项（打开即贴底）。
+    // 用户侧的消息不上屏：编排器下发的任务已经在顶部灰色区域完整展示（见 [SubAgentHeader]），
+    // 再列一遍提问气泡就是同一句话在一屏里出现两次。窗口也因此是只读的。
+    val display = orderedItems(model.items)
+        .filterNot { it is UiItem.User }
+        .filterNot { it is UiItem.Assistant && it.text.isBlank() }
+    // 子代理窗口不把过程折成摘要行：它是「看它到底做了什么」的窗口，点胶囊打开就是为了读那段
+    // 过程说明与工具卡，而 buildRenderUnits 在轮次结束时会把它们（包括过程说明正文）收进一行
+    // 「深度思考 + N 次模型调用」，正文得再点一下才看得到。主对话需要折叠是因为结论之后
+    // 还有下一轮；这里没有下一轮要挤，折叠只会把用户刚打开就想看的东西藏起来。
+    val units = display.map { RenderUnit.Single(it) }
+    // 翻页按钮在底部工具条、消息列在上方：滚动状态只能在这里持有，两边共用。
+    val listState = remember(model.id) { LazyListState((units.size - 1).coerceAtLeast(0), 0) }
+    Column(Modifier.fillMaxSize().background(panelBackground)) {
+        SubAgentHeader(model)
+        SubAgentMessageList(model, units, listState, Modifier.weight(1f), styling, renderer)
+        val error = model.error
+        if (error != null) {
+            AgentStatusRow("执行失败：$error")
+        } else if (model.running) {
+            AgentStatusRow("子代理执行中...")
+        }
+        SubAgentFooter(model, listState)
+    }
+}
+
+/**
+ * 头部：角色名 + 读写权限 + 编排器下发的**完整任务**。
+ *
+ * 子代理窗口是只读的：用户看不到也改不了对话，所以顶部这块灰卡就是窗口里唯一的
+ * 「它被要求做什么、带着什么前提」。以前只截三行 `meta.task`（那只是任务标题的那一行），
+ * 计划位置、已确认结论、相关文件与验证要求全部看不到——这就是用户说的「呈现得不完整」。
+ * 这里直接读下发时那条 user 记录的原文，长则先收起（卡片内可滚），超过 [SUB_AGENT_BRIEF_EXPAND_CHARS]
+ * 字数时头部还多一个「展开任务」，一键铺成全文——不能又变成另一种「看不全」。
+ */
+@Composable
+private fun SubAgentHeader(model: SubAgentChatModel) {
+    val meta = model.meta
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = chatContentPadding, end = chatContentPadding, top = 10.dp, bottom = 4.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            BasicText(
+                text = subAgentLabel(meta?.type ?: model.typeHint.orEmpty()),
+                style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = textPrimary),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            // 读写权限要等 header 落盘才知道：宁可先不写，也不能把只读窗口标成「可写」。
+            if (meta != null) {
+                Spacer(Modifier.width(6.dp))
+                BasicText(
+                    text = if (meta.parentReadOnly) "只读" else "可写",
+                    style = TextStyle(fontSize = 11.sp, color = textMuted),
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            // 长任务给一个「展开任务」：默认收起不是藏起来，而是把全文的入口摆在同一行。
+            if (model.briefing.length > SUB_AGENT_BRIEF_EXPAND_CHARS) {
+                BasicText(
+                    text = if (model.briefExpanded) "收起任务" else "展开任务",
+                    style = TextStyle(fontSize = 11.sp, color = accentColor),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { model.briefExpanded = !model.briefExpanded }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            if (model.running) PolishingSpinner(accentColor, 10.dp)
+        }
+        Spacer(Modifier.height(6.dp))
+        val briefing = model.briefing
+        if (briefing.isBlank()) {
+            // 自动打开发生在 header 落盘之前：先说清在等什么，不要留一块空白。
+            BasicText(
+                text = if (model.typeHint != null) "等待任务说明..." else "没有找到下发的任务说明",
+                style = TextStyle(fontSize = 11.sp, color = textMuted),
+            )
+            return@Column
+        }
+        // 卡片自己滚：任务再长也只占 220dp，下方过程区始终有位置；展开后换回全文高度。
+        val briefScroll = rememberScrollState()
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .then(
+                    if (model.briefExpanded) {
+                        Modifier
+                    } else {
+                        Modifier
+                            .heightIn(max = subAgentBriefMaxHeight)
+                            .verticalScroll(briefScroll)
+                    },
+                )
+                .clip(RoundedCornerShape(8.dp))
+                .background(composerShell)
+                .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+            BasicText(
+                text = briefing,
+                // 等宽：下发的是 `## 任务` / `## 相关文件` 这类纯文本结构，等宽下层级看得清。
+                style = TextStyle(
+                    fontSize = 11.sp,
+                    lineHeight = 17.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = textPrimary.copy(alpha = 0.86f),
+                ),
+            )
+        }
+    }
+}
+
+/**
+ * 消息列：每条各自成块（不折叠过程，见 [SubAgentScreen]），因此过程说明、思考与工具卡的正文
+ * 打开就在。
+ *
+ * 滚动策略与主对话一致，因为下面那条工具条的两个翻页按钮就挂在它身上：
+ * 首帧贴底（布局就绪后才滚）、停在底部时跟随新内容、手动上翻后不再抢位置、
+ * 「向上」回到任务开头、「向下」回到底部。少任何一条，两个按钮就会看起来「按了没反应」：
+ * 位置已经到底但 canScrollForward 仍为真，或者上翻一次之后整轮流式输出再也不跟随。
+ */
+@Composable
+private fun SubAgentMessageList(
+    model: SubAgentChatModel,
+    units: List<RenderUnit>,
+    listState: LazyListState,
+    modifier: Modifier,
+    styling: MarkdownStyling,
+    renderer: MarkdownBlockRenderer,
+) {
+    if (units.isEmpty()) {
+        // 三种空态要分开：刚出发（header 还没落盘）、已有会话但还没输出、真的没这份记录——
+        // 用户要做的事不一样（等、等、别等了）。
+        val text = when {
+            model.meta != null -> "这个子代理还没有输出"
+            model.typeHint != null -> "子代理启动中..."
+            else -> "没有找到这个子代理的会话记录"
+        }
+        Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            BasicText(
+                text = text,
+                style = TextStyle(fontSize = 12.sp, color = textMuted),
+            )
+        }
+        return
+    }
+    var autoFollow by remember(listState) { mutableStateOf(true) }
+    // 只认「滚动过又停下」：首帧的“未滚动”不能当成用户上翻，否则永远不会贴底。
+    LaunchedEffect(listState) {
+        var wasScrolling = false
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (scrolling) {
+                wasScrolling = true
+            } else if (wasScrolling) {
+                wasScrolling = false
+                autoFollow = !listState.canScrollForward
+            }
+        }
+    }
+    // 贴底的目标下标要跟着内容增长：长生命周期的效果不能捕获上一次的 units。
+    val lastUnitIndex by rememberUpdatedState(units.lastIndex)
+    /**
+     * 是否已经完成首次贴底（先隐藏消息列、贴好再放出来）。
+     *
+     * 首帧布局完成前不知道视口高度，先画再滚会看到「停在半空 → 跳到底」，
+     * 而且那时的 scrollBy 会被 0 高度夹掉——停在最后一条的**顶部**，
+     * 向下翻页按钮因此永远“差一点到底”（canScrollForward 一直为真）。
+     */
+    var pinnedToBottom by remember(listState) { mutableStateOf(false) }
+    // 尾条是流式回复时，文本长度变化也要跟随滚动，否则新 token 会跑到视口外。
+    // 取原始条目里的最后一段回答：orderedItems 的重排不会改变「谁是最后一段」。
+    val tailLength = (model.items.lastOrNull { it is UiItem.Assistant } as? UiItem.Assistant)?.text
+        ?.length ?: 0
+    // 贴底：先对齐最后一项再向下滚一屏。最后一项可能高于视口，
+    // 只做 scrollToItem 会停在它的顶部而不是对话真正的底部（越界距离会被列表夹住）。
+    val scrollToBottom: suspend () -> Unit = {
+        if (lastUnitIndex >= 0) {
+            listState.scrollToItem(lastUnitIndex)
+            listState.scrollBy(SCROLL_TO_BOTTOM_OVERSCROLL)
+        }
+    }
+    // 视口高度是第一帧布局之后才有的值：把它变成非零当作「布局就绪」，
+    // 每次变化（含首次）重新贴底，拖大拖小窗口时也能继续跟着底部。
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.layoutInfo.viewportSize.height }.collect { height ->
+            if (height <= 0) return@collect
+            // 布局就绪的第一次无条件贴底：打开这一页不存在「用户上翻过」这回事。
+            if (!pinnedToBottom) autoFollow = true
+            if (autoFollow) scrollToBottom()
+            pinnedToBottom = true
+        }
+    }
+    // 兜底：窗口在后台标签页时可能长时间量不到高度，宁可显示在当前位置，也不能让消息区一直空白。
+    LaunchedEffect(listState) {
+        delay(PIN_TIMEOUT_MILLIS)
+        pinnedToBottom = true
+    }
+    // 流式输出增长会改变内容高度，跟随贴底。
+    LaunchedEffect(units.size, tailLength) {
+        if (autoFollow) scrollToBottom()
+    }
+    // 翻页按钮「向下」：回到底部并恢复跟随（与发送后贴底同一条通道）。
+    LaunchedEffect(listState, model.scrollToBottomTick) {
+        autoFollow = true
+        // 列表可能还没测量：先等首帧布局落定再贴底，否则越界距离会被当时的 0 高度夹掉。
+        withFrameNanos { }
+        withFrameNanos { }
+        scrollToBottom()
+    }
+    // 翻页按钮「向上」：回到任务开头（顶部那片下发的任务说明）。
+    LaunchedEffect(model.scrollToTopTick) {
+        // 跳转是「往回看」：先关掉自动跟随，避免之后的内容增长把人拽回底部。
+        autoFollow = false
+        listState.animateScrollToItem(0)
+    }
+    // 子代理没有 ask_user（见 SubAgentType 的工具名单）：两个入口都给“发不出去”，卡片保持只读。
+    val askUser = remember { AskUserActions({ false }, { false }) }
+    LazyColumn(
+        state = listState,
+        // 贴底完成前不画内容：写 alpha 而不是跳过组合，列表仍需参与测量才知道真实高度。
+        modifier = modifier.fillMaxWidth().graphicsLayer {
+            alpha = if (pinnedToBottom) 1f else 0f
+        },
+        contentPadding = PaddingValues(horizontal = chatContentPadding, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
+    ) {
+        itemsIndexed(units) { index, unit ->
+            val previous = units.getOrNull(index - 1)?.lastItem
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                Column(Modifier.widthIn(max = chatContentMaxWidth).fillMaxWidth()) {
+                    when (unit) {
+                        is RenderUnit.Single -> ItemContent(
+                            unit.item,
+                            previous,
+                            model.project,
+                            styling,
+                            renderer,
+                            askUser,
+                        )
+                        is RenderUnit.Process -> ProcessGroupBlock(
+                            unit,
+                            previous,
+                            model.project,
+                            styling,
+                            renderer,
+                            askUser,
+                        ) {
+                            unit.owner.processExpanded = !unit.owner.processExpanded
+                        }
+                        is RenderUnit.RoundChanges -> RoundChangeBlock(unit, model.project) { expand ->
+                            unit.owner.roundChangesExpanded = expand
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 底部工具条：翻页按钮 + 上下文用量环。
+ *
+ * 子代理窗口没有输入框：一次派发是一次性任务，用户不在这里和它对话（编排器负责给任务、
+ * 收结论）。但回看这段过程仍然需要「回到任务开头 / 回到最新」与剩余预算，所以剥掉输入框，
+ * 只留下右侧这一行控制件。
+ */
+@Composable
+private fun SubAgentFooter(model: SubAgentChatModel, listState: LazyListState) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // 没有过程可看时两个按钮都不可用，干脆不画，空窗口不摆两个灰块。
+        if (model.items.isNotEmpty()) {
+            ScrollNavButtons(
+                // 「向上」不叫「回到最近一次提问」：窗口里没有提问，回到的是顶部那片任务说明。
+                canJumpUp = listState.canScrollBackward,
+                canJumpDown = listState.canScrollForward,
+                onJumpUp = { model.scrollToTop() },
+                onJumpDown = { model.scrollToBottomTick++ },
+                upHint = "回到任务开头",
+            )
+            Spacer(Modifier.width(4.dp))
+        }
+        ContextProgressRing(model.usage)
     }
 }

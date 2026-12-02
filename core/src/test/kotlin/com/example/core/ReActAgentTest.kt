@@ -16,6 +16,7 @@ import com.example.core.tool.ToolRegistry
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -551,12 +552,63 @@ class ReActAgentTest {
     }
 
     /**
-     * 同一目标反复查（同一文件的不同行范围）计入停滞。
+     * 同一文件的同一行段反复读，计入停滞。
      *
-     * 逐字节判重兜不住这种形态：参数确实不同，但拿到的还是同一件事。
+     * 逐字节判重兜不住这种形态：参数确实不同（换了 pattern），但拿到的还是同一行段的同一件事。
+     * 注意 range 必须固定——range 一变就是另一份证据了（见下一条用例）。
      */
     @Test
-    fun `counts repeated reads of the same target as stagnation`() {
+    fun `counts repeated reads of the same range as stagnation`() {
+        val registry = ToolRegistry()
+        var reads = 0
+        registry.register(
+            ToolSpec(
+                "read_file",
+                "Read file",
+                mapOf(
+                    "path" to ToolSpec.ParameterSpec(),
+                    "range" to ToolSpec.ParameterSpec(),
+                    "pattern" to ToolSpec.ParameterSpec(),
+                ),
+            ),
+        ) { args ->
+            reads++
+            // 每次输出都不同（连数字抹掉后也不同）：让结果指纹不参与判定，单独验证「同一目标」这一道。
+            val marker = 'a' + reads
+            "$marker pattern=${args["pattern"]} " + "内容".repeat(100)
+        }
+
+        val patterns = listOf("csrf", "permitAll", "formLogin", "cors", "headers", "session")
+        val client = FakeClient(
+            List(6) { i ->
+                LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall(
+                            "$i", "read_file",
+                            """{"path":"app.iml","range":"120-180","pattern":"${patterns[i]}"}""",
+                        ),
+                    ),
+                )
+            },
+        )
+
+        val result = ReActAgent(client, registry, maxSteps = 25, softSteps = 15).run("question")
+
+        // 第 3 次开始提示换目标，第 5 次判定停滞：第 5 次仍然执行，第 6 轮收尾不再执行。
+        assertEquals(5, reads)
+        assertEquals(6, result.steps)
+        assertTrue(client.receivedMessages[3].any { it.content?.contains("同一个目标") == true })
+    }
+
+    /**
+     * 同一文件的不同行段是不同目标：分段精读大文件不该被判成绕圈。
+     *
+     * 实测读一份 1969 行的文件，1-400 / 401-800 … 第 5 段就撞上停滞判定，
+     * 整轮被强制收尾、工具表被清空，模型只剩一段「工具已关闭」的收尾提示。
+     */
+    @Test
+    fun `does not count different ranges of one file as stagnation`() {
         val registry = ToolRegistry()
         var reads = 0
         registry.register(
@@ -567,23 +619,22 @@ class ReActAgentTest {
             ),
         ) { args ->
             reads++
-            // 每次输出都不同（连数字抹掉后也不同）：让结果指纹不参与判定，单独验证「同一目标」这一道。
             val marker = 'a' + reads
             "$marker range=${args["range"]} " + "内容".repeat(100)
         }
 
         val client = FakeClient(
             List(6) { i ->
-                LlmResponse("", listOf(ToolCall("$i", "read_file", """{"path":"app.iml","range":"$i-"}""")))
+                val from = i * 400 + 1
+                LlmResponse("", listOf(ToolCall("$i", "read_file", """{"path":"big.kt","range":"$from-${from + 399}"}""")))
             },
         )
 
         val result = ReActAgent(client, registry, maxSteps = 25, softSteps = 15).run("question")
 
-        // 第 3 次开始提示换目标，第 5 次判定停滞：第 5 次仍然执行，第 6 轮收尾不再执行。
-        assertEquals(5, reads)
-        assertEquals(6, result.steps)
-        assertTrue(client.receivedMessages[3].any { it.content?.contains("同一个目标") == true })
+        // 六段全部执行，且没有任何一轮被注入「同一个目标」的提示。
+        assertEquals(6, reads)
+        assertTrue(client.receivedMessages.none { it.any { m -> m.content?.contains("同一个目标") == true } })
     }
 
     /**
@@ -1177,5 +1228,62 @@ class ReActAgentTest {
         assertEquals(1, writes)
         assertEquals(PlanApproval.APPROVED, snapshots.first().approval)
         assertEquals("[x] a\n[~] b", snapshots.first().items)
+    }
+
+    /**
+     * 等用户确认期间，闸门回执不能被算成「没有收获」。
+     *
+     * 实测形态：模型写完计划后连着几轮尝试改文件，每轮都被审批闸门拦下，
+     * 回执逐字相同。旧实现把它当「同一份输出重复出现」+「整轮无收获」，
+     * 几轮之内就判定绕圈、关掉工具，用户看到的是一句「本轮工具已关闭」。
+     */
+    @Test
+    fun `gate receipts do not count as stagnation`() {
+        val registry = ToolRegistry()
+        var writes = 0
+        registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
+        // 必须是写类工具名：审批闸门只拦「会改工作区」的调用，只读工具根本不进闸门。
+        registry.register(ToolSpec("apply_edit", "edit", mapOf("path" to ToolSpec.ParameterSpec()))) {
+            writes++
+            "edited"
+        }
+
+        // 第 1 轮写出计划（待确认），之后 6 轮都想改文件：全部被审批闸门拦下。
+        val responses = listOf(
+            LlmResponse("", listOf(ToolCall("0", "todo_write", """{"items":"[ ] a\n[ ] b"}"""))),
+        ) + List(6) { i ->
+            LlmResponse("", listOf(ToolCall("w$i", "apply_edit", """{"path":"f$i.kt"}""")))
+        }
+        val client = FakeClient(responses)
+
+        val result = ReActAgent(client, registry, maxSteps = 25, softSteps = 15).run("do it")
+
+        // 一次都没改成，但也没有被强制收尾：6 轮拦截之后仍等到模型自己交正文。
+        assertEquals(0, writes)
+        assertEquals(8, result.steps)
+        assertNull(result.stopReason)
+        // 收尾轮没有被要求「只总结」。
+        assertTrue(client.receivedMessages.none { it.any { m -> m.content?.contains("本轮必须结束") == true } })
+    }
+
+    /**
+     * 判定停滞时把原因报给宿主：界面要据此说明「工具为什么被关」。
+     *
+     * 只报一句「无效循环」对四种触发点没有区分度，用户没法判断该换思路还是该改配置。
+     */
+    @Test
+    fun `reports why the framework closed the tools`() {
+        val registry = ToolRegistry()
+        var executed = 0
+        registry.register(ToolSpec("poll", "Poll endpoint", mapOf("q" to ToolSpec.ParameterSpec()))) { _ ->
+            executed++
+            "http=404 time=${executed}.123456 0000000 { \"timestamp\": 17960089$executed }"
+        }
+        val client = FakeClient(List(4) { i -> LlmResponse("", listOf(ToolCall("$i", "poll", """{"q":"$i"}"""))) })
+
+        val result = ReActAgent(client, registry, maxSteps = 25, softSteps = 15).run("question")
+
+        // 连续三轮无收获触发收尾，原因要说明是「没有新信息」而不是笼统的无效循环。
+        assertTrue(result.stopReason?.contains("没有带来任何新信息") == true)
     }
 }

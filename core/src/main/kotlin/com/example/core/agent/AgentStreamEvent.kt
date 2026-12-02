@@ -34,6 +34,16 @@ sealed interface AgentStreamEvent {
          */
         val changes: List<ToolFileChange> = emptyList(),
     ) : AgentStreamEvent
+    /**
+     * 计划的审批状态变了（见 [PlanApproval]）。
+     *
+     * 为什么必须单独报：界面要把输入框上方的计划卡切成「计划待确认」，
+     * 而真正决定这件事的是 agent 的闸门状态，不是「ask_user 卡片到了没有」——
+     * 模型先写计划、再读几份文件、最后才提问，中间那几步里卡片会一直误报「任务进度 0/N」。
+     * 由写计划的那一刻直接报出来，界面不必再猜。
+     */
+    data class PlanStateChanged(val approval: PlanApproval) : AgentStreamEvent
+
     data class Complete(val result: AgentResult) : AgentStreamEvent
 
     /**

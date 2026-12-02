@@ -256,6 +256,49 @@ class ReActAgentStreamTest {
         assertTrue(complete.result.messages.none { it.content?.contains("开始执行") == true })
     }
 
+    /**
+     * 计划一落地就把审批状态报给界面，不等模型下一步真去调 ask_user。
+     *
+     * 界面靠这条事件把输入框上方的卡片切成「计划待确认」。没有它就只能看 ask_user 卡片到了没有，
+     * 而模型常常先写计划、再读几份文件、最后才提问——那几步里卡片会误报「任务进度 0/N」。
+     */
+    @Test
+    fun `reports plan approval as soon as the plan lands`() = runBlocking {
+        val registry = ToolRegistry()
+        registry.register(
+            ToolSpec("todo_write", "Plan", mapOf("items" to ToolSpec.ParameterSpec())),
+        ) { "计划已保存" }
+        registry.register(
+            ToolSpec("read_file", "Read", mapOf("path" to ToolSpec.ParameterSpec())),
+        ) { "content" }
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("1", "todo_write", """{"items":"[ ] a\n[ ] b"}""")),
+                ),
+                // 写完计划先读一份文件：提问还没到，界面这段时间必须已经知道「待确认」。
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("2", "read_file", """{"path":"A.kt"}""")),
+                ),
+                listOf("按这个计划执行吗？") to LlmResponse("有一件事必须你定"),
+            ),
+        )
+        val agent = ReActAgent(client, registry)
+
+        val events = agent.runStream("重构").toList()
+
+        val states = events.filterIsInstance<AgentStreamEvent.PlanStateChanged>()
+        assertEquals(listOf(PlanApproval.PENDING), states.map { it.approval })
+        // 状态必须早于提问卡片：界面在提问到达之前就要把标题切成「计划待确认」。
+        val stateIndex = events.indexOfFirst { it is AgentStreamEvent.PlanStateChanged }
+        val askIndex = events.indexOfFirst {
+            it is AgentStreamEvent.ToolCallStarted && it.name == "ask_user"
+        }
+        assertTrue(stateIndex in 0 until askIndex, "状态事件应排在提问卡片之前")
+    }
+
     /** 模型自己调了 ask_user：它那张就是入口，不能再补一张。 */
     @Test
     fun `does not add a second prompt when the model asked itself`() = runBlocking {

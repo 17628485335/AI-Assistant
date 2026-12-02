@@ -212,6 +212,8 @@ class ReActAgent(
             planApproval = PlanApproval.APPROVED
             // 解锁同样要落盘：否则下一轮重启又退回「待确认」，用户已经回应过的事实丢了。
             publishPlan()
+            // 界面同样要知道：上一轮那张「计划待确认」的卡片从这一轮起就是「任务进度」。
+            emit(AgentStreamEvent.PlanStateChanged(planApproval))
         }
         val conversation = messages.toMutableList()
         var steps = 0
@@ -232,6 +234,9 @@ class ReActAgent(
         val staleResults = HashMap<String, Int>()
         // 需要补一轮「只总结、不执行工具」：到达硬上限或判定死循环时置位。
         var forceSummary = false
+        // 本轮被框架强制收尾的原因（null = 正常结束）。随 [AgentResult] 交给宿主，
+        // 界面据此告诉用户「为什么这一轮工具被关掉了」——否则用户只看到一句模型自称的「工具已关闭」。
+        var stopReason: String? = null
         // 上一轮发现「没有新信息」，下一轮请求里注入收敛提示。
         var stagnated = false
         // 连续「整轮无收获」的次数：本轮每条工具结果要么是空输出、要么与之前一字不差。
@@ -385,7 +390,9 @@ class ReActAgent(
             // 第 REPEAT_STOP_AT 次判定为无效循环，本轮结束后补一节总结。
             val results = arrayOfNulls<ToolResult>(toolCalls.size)
             val pending = ArrayList<Int>(toolCalls.size)
-            var stalled = false
+            // 判定停滞的原因（null = 没停滞）。存原因而不是布尔：界面要告诉用户「为什么被收尾」，
+            // 只说「无效循环」对四种触发点没有区分度——用户没法据此判断该换思路还是该改配置。
+            var stalled: String? = null
             toolCalls.forEachIndexed { index, call ->
                 val key = call.name + '\u0000' + call.arguments
                 val times = (identicalCalls[key] ?: 0) + 1
@@ -401,18 +408,21 @@ class ReActAgent(
                 }
                 when {
                     times >= REPEAT_STOP_AT -> {
-                        stalled = true
+                        stalled = STALL_IDENTICAL_CALL
                         results[index] = ToolResult(
                             false,
                             "${call.name} 已用相同参数执行 ${times - 1} 次且结果无变化，" +
                                 "判定为无效循环并停止。请换一种方式或基于已有结果回答。",
                         )
                     }
+                    // 跳过与结论短路的回执同样不是观察：它们每步一字不差，不声明就会被当成
+                    // 「同一份输出重复出现」，把本来只是「模型在重试」的一轮直接判成死循环。
                     times >= REPEAT_SKIP_AT -> results[index] = ToolResult(
                         false,
                         "与之前完全相同的调用，结果见上一条 tool 消息，本次未执行。请勿原样重试。",
+                        noNewInfo = true,
                     )
-                    concluded != null -> results[index] = ToolResult(false, concluded)
+                    concluded != null -> results[index] = ToolResult(false, concluded, noNewInfo = true)
                     else -> pending += index
                 }
             }
@@ -443,7 +453,7 @@ class ReActAgent(
                 val times = (targetHits[target] ?: 0) + 1
                 targetHits[target] = times
                 when {
-                    times >= TARGET_REPEAT_STOP_AT -> stalled = true
+                    times >= TARGET_REPEAT_STOP_AT -> stalled = STALL_SAME_TARGET
                     times >= TARGET_REPEAT_HINT_AT -> repeatedTarget = true
                 }
             }
@@ -486,7 +496,13 @@ class ReActAgent(
             }
 
             // 计划、探索的状态在这里统一推进：结果回来了才知道它们是否真的落地。
+            // 审批状态一变就报给界面：计划卡要立刻从「任务进度」切成「计划待确认」，
+            // 不能等模型下一步真去调 ask_user（它可能先读几份文件，那几步里卡片会误报 0/N）。
+            val approvalBefore = planApproval
             advanceOrchestration(toolCalls, results)
+            if (planApproval != approvalBefore) {
+                emit(AgentStreamEvent.PlanStateChanged(planApproval))
+            }
 
             // 解禁信号：派发只要真的执行过就解禁，失败也算——explorer 步数耗尽时已经把读到的线索
             // 带回来了，主对话必须能接着自己读；只认成功会把整轮锁死（实测派发失败后连验证调用都被拦，
@@ -531,8 +547,17 @@ class ReActAgent(
             // 结果指纹：参数微调后输出仍然一模一样（换端口重启、反复 404、同一份编译日志），
             // 说明这一步没带来任何新信息。只看结构（抹掉数字与空白），空白输出（如 sleep）不计入。
             var anyNewInfo = false
+            // 本轮有没有「真正执行过」的调用。整轮全是闸门回执时它保持 false：
+            // 那种轮次什么都没发生，既不算收获也不算无收获——把它算成无收获，等于
+            // 「用户还没点确认」这件事本身被记成模型在绕圈，几轮就把工具关掉。
+            // 判据用 executed 而不是结果内容：零命中的搜索确实执行过，它是一条真实观察，
+            // 只是没有新信息，该照常计入 noInfoStreak（见 `counts zero-hit searches as no information`）。
+            var anyObserved = false
             toolCalls.forEachIndexed { index, call ->
                 val result = results[index] ?: return@forEachIndexed
+                // 闸门回执不是观察：它压根没执行，这一轮什么都没发生。
+                if (index !in executed) return@forEachIndexed
+                anyObserved = true
                 // 成功的写操作本身就是进展：文件/进程状态已经变了，但回执文案可能一模一样
                 //（同一文件连改三处，行号被指纹抹掉后完全相同）。把写算进「无收获」
                 // 会在正常修改的中段把会话掐掉，所以这些工具一律视为有新信息。
@@ -552,7 +577,7 @@ class ReActAgent(
                 staleResults[signature] = times
                 if (times == 1) anyNewInfo = true
                 when {
-                    times >= RESULT_REPEAT_STOP_AT -> stalled = true
+                    times >= RESULT_REPEAT_STOP_AT -> stalled = STALL_SAME_RESULT
                     times >= RESULT_REPEAT_HINT_AT -> stagnated = true
                 }
             }
@@ -562,12 +587,13 @@ class ReActAgent(
             // 三次 `mvn -q` 参数各不相同、输出都是同一句无输出，单条结果短、指纹也短，
             // 重复计数兜不住，于是每轮都白付一次完整请求。这里按轮判定，连撞两轮就提示、
             // 三轮直接收尾——它比「同一份长日志出现三次」更早该被叫停。
+            // 整轮全是闸门回执（anyObserved 为 false）时保持原值：那一轮没有观察，谈不上「没收获」。
             if (anyNewInfo) {
                 noInfoStreak = 0
-            } else {
+            } else if (anyObserved) {
                 noInfoStreak++
                 when {
-                    noInfoStreak >= NO_INFO_STOP_AT -> stalled = true
+                    noInfoStreak >= NO_INFO_STOP_AT -> stalled = STALL_NO_INFO
                     noInfoStreak >= NO_INFO_HINT_AT -> stagnated = true
                 }
             }
@@ -626,7 +652,10 @@ class ReActAgent(
                 break
             }
             // 判定死循环后不立刻掐断：再给模型一轮，用已有结果写结论（对用户比「已取消」有用）。
-            if (stalled) forceSummary = true
+            if (stalled != null) {
+                forceSummary = true
+                stopReason = stalled
+            }
         }
 
         // 计划写出来了、用户还没点头，但这一轮收尾没有把选择交出去（模型把「A 还是 B」写进了正文）：
@@ -679,6 +708,14 @@ class ReActAgent(
                     finishReason,
                     // ask_user 这类工具结束本轮时，问题就是本轮的全部输出，没有「最终回答」是正常的。
                     awaitingUserInput = stopWith != null || autoAsked || resumeAsked,
+                    // 框架强制收尾时把原因报上去：界面据此说明「工具为什么被关」。
+                    // 两种成因分开写：停滞是「模型在绕圈」，步数上限是「配置就这么长」，
+                    // 用户该做的事完全不同（换思路 vs 调大上限）。
+                    stopReason = stopReason ?: when {
+                        forceSummary -> STALLED_REASON
+                        stepLimit != null && steps >= stepLimit -> "达到步数上限（$steps 步）"
+                        else -> null
+                    },
                     dispatches = dispatchCount,
                     dispatchRereads = dispatchRereads,
                 ),
@@ -878,6 +915,9 @@ class ReActAgent(
             results[index] = ToolResult(
                 false,
                 "计划刚更新，本轮不执行 $name：先用 ask_user 把这份计划交给用户确认，确认后再动手。",
+                // 回执不是观察：同一份计划下每一步的回执一字不差，不声明就会被当成
+                // 「同一份输出重复出现」，把「等用户确认」的几轮直接判成死循环、关掉工具。
+                noNewInfo = true,
             )
         }
     }
@@ -951,7 +991,9 @@ class ReActAgent(
             val call = toolCalls[index]
             if (!writesWorkspace(call)) continue
             iterator.remove()
-            results[index] = ToolResult(false, "本轮不执行 ${call.name}：$reason")
+            // noNewInfo：回执不是观察。用户点「开始执行」之前，每一步的拦截回执逐字相同，
+            // 不声明就会被当成「同一份输出重复」，几轮之内把工具关掉——实测正是这个形态。
+            results[index] = ToolResult(false, "本轮不执行 ${call.name}：$reason", noNewInfo = true)
         }
     }
 
@@ -1401,13 +1443,23 @@ class ReActAgent(
      * - `read_file` 分两次读同一个文件（同一份 `.iml` 两次共 20k 字符），行范围不同；
      * - `run_command` 把 `mvn -o -q compile` 换成 `mvn -q compile` 重跑，参数不同、结论相同。
      *
-     * `read_file` 的目标只取路径、**不把 pattern 算进去**：整份读与「关键字在不在」
-     * 是同一文件的同一份证据，只是取的切面不同。实测把它们当成两个目标后，
+     * `read_file` 的目标 = 路径 + 行段，**不把 pattern 算进去**：整份读与「关键字在不在」
+     * 是同一行段的同一份证据，只是取的切面不同。实测把它们当成两个目标后，
      * 同一份 89 行的配置类被读了三次仍判为「没重复」，第三次还把零命中当成了新发现。
+     * 行段必须算进去：大文件分段精读（1-400 / 401-800 …）是正常动作，只按路径判重时
+     * 第 5 段就撞上停滞判定、整轮被强制收尾（实测一次 1969 行的文件读 5 段即如此）。
+     * 同一行段重复读仍会命中；内容一字不差时还有输出指纹兜底。
      * `search_code`、`glob_files` 的查询词本身就是不同的问题，不计入同一目标。
      */
     private fun targetKeyOf(call: ToolCall): String? = when (call.name) {
-        "read_file", "read_image", "read_diagnostics", "file_outline" -> {
+        // 行段归一化：`120-180` 与 `120-180` 同键，`120-` 与 `120-180` 不同键——
+        // 后者确实问的是不同范围，不算同一份证据。
+        "read_file" -> {
+            val path = argString(call.arguments, "path")?.trim()?.replace('\\', '/')?.takeIf { it.isNotEmpty() }
+            val range = argString(call.arguments, "range")?.trim().orEmpty()
+            path?.let { call.name + '\u0001' + it + '\u0001' + range }
+        }
+        "read_image", "read_diagnostics", "file_outline" -> {
             val path = argString(call.arguments, "path")?.trim()?.replace('\\', '/')?.takeIf { it.isNotEmpty() }
             path?.let { call.name + '\u0001' + it }
         }
@@ -1677,6 +1729,18 @@ class ReActAgent(
         /** 收尾兜底结论里的结束原因：与步数上限区分开，模型才知道这是被判定绕圈。 */
         private const val STALLED_REASON = "判定为无效循环，停止继续调用工具"
 
+        /**
+         * 四种停滞触发点各自的原因文案。
+         *
+         * 分开写而不是统一成「无效循环」：四种成因的处置完全不同——同参数重试要换方式，
+         * 同目标重查要换范围，同输出重复是环境没变，整轮无收获多半是命令本身没信息。
+         * 这段文案会原样显示给用户，含糊的一句话等于让用户自己猜。
+         */
+        private const val STALL_IDENTICAL_CALL = "同一条工具调用被原样重复了多次，结果始终没有变化"
+        private const val STALL_SAME_TARGET = "同一个目标被反复取证（同一文件、同一命令换了参数重查）"
+        private const val STALL_SAME_RESULT = "连续多步拿到的工具输出完全相同，说明环境没有变化"
+        private const val STALL_NO_INFO = "连续多轮工具调用都没有带来任何新信息"
+
         /** 收尾兜底结论里保留的调用条数：再多就只是一份清单，不叫结论文。 */
         private const val MAX_EXECUTED_LABELS = 40
 
@@ -1863,9 +1927,9 @@ class ReActAgent(
          */
         private const val APPROVAL_CALL_ID = "plan-approval"
 
-        /** 兜底确认卡片的参数：与 `AskUserTool` 收到的 JSON 同形（question + options）。 */
+        /** 兜底确认卡片的参数：与 `AskUserTool` 收到的 JSON 同形（question + options + recommended）。 */
         private fun approvalArguments(): String =
-            """{"question":"$APPROVAL_QUESTION","options":"$APPROVAL_OPTIONS"}"""
+            """{"question":"$APPROVAL_QUESTION","options":"$APPROVAL_OPTIONS","recommended":"1"}"""
 
 /**
          * 兜底确认卡片的工具结果正文。
@@ -1887,9 +1951,9 @@ class ReActAgent(
         private const val RESUME_QUESTION = "这份计划的步骤还没走完，继续吗？"
         private const val RESUME_OPTIONS = "继续执行|先停一下"
 
-        /** 「计划还没走完」卡片的参数：与 `AskUserTool` 收到的 JSON 同形。 */
+        /** 「计划还没走完」卡片的参数：与 `AskUserTool` 收到的 JSON 同形（带推荐项）。 */
         private fun resumeArguments(): String =
-            """{"question":"$RESUME_QUESTION","options":"$RESUME_OPTIONS"}"""
+            """{"question":"$RESUME_QUESTION","options":"$RESUME_OPTIONS","recommended":"1"}"""
 
         /** 「计划还没走完」卡片的工具结果正文：与 [approvalPrompt] 同一形状。 */
         private fun resumePrompt(): String =

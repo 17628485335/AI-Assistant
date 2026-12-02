@@ -5,6 +5,9 @@
     <description>Praxis — an AI coding assistant that reads, edits, and verifies code inside JetBrains IDEs.</description>
 
     <depends>com.intellij.modules.platform</depends>
+    <!-- 提交面板的工具栏分组 Vcs.MessageActionGroup 与 VcsDataKeys.COMMIT_MESSAGE_CONTROL 由 VCS 模块提供；
+         只依赖模块 id，不依赖 Git4Idea：取改动走外部 git 进程。 -->
+    <depends>com.intellij.modules.vcs</depends>
     <!-- Compose + Jewel 由 IDEA 平台的 content module 提供。这里必须用 <dependencies><module>
          声明模块依赖（<depends> 只认插件/模块 id，写模块名会被判定为“缺少插件”），
          否则插件的 classloader 看不到 androidx.compose.runtime。 -->
@@ -125,6 +128,15 @@
             description="为选中的代码生成注释">
             <add-to-group group-id="Praxis.EditorSelectionMenu" anchor="last"/>
             <keyboard-shortcut keymap="$default" first-keystroke="alt shift V"/>
+        </action>
+
+        <action
+            id="com.example.ide.GenerateCommitMessage"
+            class="com.example.ide.action.GenerateCommitMessageAction"
+            text="生成提交信息"
+            description="读取当前改动，让模型生成 Git 提交信息并填入提交框">
+            <!-- 提交面板里提交信息框上方的工具栏；anchor=last 排在平台自带按钮之后。 -->
+            <add-to-group group-id="Vcs.MessageActionGroup" anchor="last"/>
         </action>
 
         <action

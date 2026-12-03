@@ -5,6 +5,9 @@ import com.example.core.agent.AgentPool
 import com.example.core.agent.PlanApproval
 import com.example.core.agent.PlanSnapshot
 import com.example.core.agent.ReActAgent
+import com.example.core.agent.orchestrator.PlanAndExecuteAgent
+import com.example.core.agent.orchestrator.PlanAndExecuteState
+import com.example.core.agent.subagent.SubAgentContext
 import com.example.core.agent.subagent.SubAgentDispatcher
 import com.example.core.context.ContextPolicy
 import com.example.core.llm.LlmClient
@@ -49,8 +52,12 @@ class AgentPoolService(private val project: Project) : Disposable {
      *   会话文件：计划状态每次变化都落盘（见 [ChatSessionStore.writePlan]），
      *   重建 agent 时再按它恢复。
      */
-    fun agent(settings: LlmSettings.State, readOnly: Boolean = false, owner: String? = null): Agent =
-        bundle(settings, readOnly, owner).agent
+    fun agent(
+        settings: LlmSettings.State,
+        readOnly: Boolean = false,
+        owner: String? = null,
+        plan: Boolean = false,
+    ): Agent = bundle(settings, readOnly, owner, plan).agent
 
     /**
      * 取与 [agent] 配套的子代理派发器。
@@ -59,9 +66,9 @@ class AgentPoolService(private val project: Project) : Disposable {
      * 工具表与命令守卫都与本次派发时完全一致。
      */
     fun subAgents(settings: LlmSettings.State, readOnly: Boolean = false, owner: String? = null): SubAgentDispatcher =
-        bundle(settings, readOnly, owner).subAgents
+        bundle(settings, readOnly, owner, plan = false).subAgents
 
-    private fun bundle(settings: LlmSettings.State, readOnly: Boolean, owner: String?): Bundle {
+    private fun bundle(settings: LlmSettings.State, readOnly: Boolean, owner: String?, plan: Boolean): Bundle {
         val profile = settings.getActiveModel()
         val key = listOfNotNull(
             owner,
@@ -70,6 +77,9 @@ class AgentPoolService(private val project: Project) : Disposable {
             settings.temperature.toString(), settings.contextLengthOf(profile).toString(),
             settings.charsPerToken.toString(),
             settings.tavilyApiKey, readOnly.toString(),
+            // 模式进 key：同一个会话在 Craft 与 Plan 之间切换时要拿到不同的 agent，
+            // 否则切回来还是上一模式那个实例，状态与工具表都不对。
+            plan.toString(),
         ).joinToString("|")
 
         return pool.getOrCreate(key) {
@@ -104,6 +114,9 @@ class AgentPoolService(private val project: Project) : Disposable {
                 // explorer 也拿 run_command（大范围扫描离不了 find / grep），
                 // 命令能不能执行由 IDE 的同一套规则判定，与主对话共用一份白名单。
                 readOnlyCommandGuard = CommandGuards::readOnlyViolation,
+                // 只读管道（`find ... | wc -l`）要能跑：否则 explorer 连各目录有多少文件都量不出来，
+                // 规划只能按目录名猜（见 CommandGuards.readOnlyShellWrap）。
+                readOnlyShellWrap = CommandGuards::readOnlyShellWrap,
                 // 子代理的每一轮事件都要落盘并刷到它自己的窗口：派发结束后上下文不再丢弃，
                 // 而是留在会话里供继续追问（见 SubAgentSessionService）。
                 onSessionEvent = { session, event ->
@@ -123,6 +136,35 @@ class AgentPoolService(private val project: Project) : Disposable {
             // 没有这一步，“待确认”就只活在内存里，重建后的第一件事就是直改文件。
             val sessionId = owner?.takeIf { it.isNotBlank() }
             val store = ChatSessionStoreService.getInstance(project)
+            if (plan) {
+                // Plan 模式：整张图跑在编排器里，主 agent 只负责把事件转出去。
+                // 子代理资源与上面那份完全同源（同一个 client / budget / registry / 守卫），
+                // 差别只在 `allowWrites` 恒为 true：Plan 的执行节点必须能改文件，
+                // 而「改之前先让用户确认计划」由编排器的 plan → execute 顺序保证。
+                val planContext = SubAgentContext(
+                    client = client,
+                    budget = budget,
+                    available = registry.all(),
+                    rootPath = project.basePath,
+                    decorate = { tool -> watchFileChanges(project, tool) },
+                    readOnlyCommandGuard = CommandGuards::readOnlyViolation,
+                    readOnlyShellWrap = CommandGuards::readOnlyShellWrap,
+                    sharedRules = { SystemPromptBuilder.buildSharedRules(project) },
+                )
+                // 计划状态同样随会话落盘：改设置或重启 IDE 后 agent 会重建，
+                // 不恢复的话「计划待确认」只活在内存里，重建后用户得重新走一遍规划。
+                val planState = PlanAndExecuteState(initial = sessionId?.let { loadPlan(store, it) })
+                return@getOrCreate Bundle(
+                    PlanAndExecuteAgent(
+                        context = planContext,
+                        state = planState,
+                        onPlanChanged = { snapshot ->
+                            if (sessionId != null) store.writePlan(sessionId, snapshot.toSessionPlan())
+                        },
+                    ),
+                    subAgents,
+                )
+            }
             val agent = ReActAgent(
                 client, registry,
                 budget,

@@ -68,6 +68,22 @@ class ZeroHitToolsTest {
     }
 
     @Test
+    fun `glob limited by explicit max_depth says deeper files were not searched`(@TempDir dir: Path) {
+        Files.createDirectories(dir.resolve("a/b/c"))
+        Files.writeString(dir.resolve("a/b/c/Deep.kt"), "class Deep")
+
+        val output = ListDirectoryTool(projectAt(dir)).handle(
+            mapOf("path" to ".", "glob" to "**/*.kt", "max_depth" to 2),
+        )
+
+        val limited = output as? ToolOutput ?: error("零命中必须带控制位")
+        // 深度受限时「换个更深的范围再试」是正确动作，不能被标成没有新信息而去重掉。
+        assertFalse(limited.noNewInfo)
+        assertTrue(limited.text.contains("只遍历到 max_depth=2"))
+        assertTrue(limited.text.contains("glob_files"))
+    }
+
+    @Test
     fun `non-empty listing stays an ordinary result`(@TempDir dir: Path) {
         Files.writeString(dir.resolve("Demo.kt"), "class Demo")
 

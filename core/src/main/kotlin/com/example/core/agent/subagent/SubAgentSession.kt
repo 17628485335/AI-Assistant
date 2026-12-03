@@ -77,4 +77,13 @@ class SubAgentSession internal constructor(
         if (text.isNotBlank()) messages += Message.user(text)
         return stream(sink)
     }
+
+    /**
+     * 让正在跑的这一轮尽快停下。
+     *
+     * 必须转给底层的 [ReActAgent]：它持有模型客户端，只有关掉响应流才能把阻塞在
+     * socket 读上的请求叫醒。光置一个标记是不够的——[stream] 用 `runBlocking` 包着，
+     * 外层协程的取消打断不了这个阻塞调用。
+     */
+    fun cancel() = agent.cancel()
 }

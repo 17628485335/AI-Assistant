@@ -183,7 +183,10 @@ object ConversationContextBuilder {
         return if (close > open) content.substring(open, close + "</turn_context>".length) else ""
     }
 
-    /** 界面的 Craft / Chat 映射为静态提示词 mode_policy 里的 craft / ask。 */
-    fun normalizeMode(mode: String): String =
-        if (mode.equals("Chat", ignoreCase = true)) "ask" else "craft"
+    /** 界面的 Craft / Chat / Plan 映射为静态提示词 mode_policy 里的 craft / ask / plan。 */
+    fun normalizeMode(mode: String): String = when {
+        mode.equals("Chat", ignoreCase = true) -> "ask"
+        mode.equals("Plan", ignoreCase = true) -> "plan"
+        else -> "craft"
+    }
 }

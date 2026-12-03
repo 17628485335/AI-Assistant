@@ -15,6 +15,7 @@ import java.nio.file.Path
     name = "run_command",
     description = "在执行目录中运行单个本地命令（直接以 argv 执行，不经过 shell）。" +
         "不支持 &&、||、管道、重定向与通配符展开：需要多条命令时请拆成多次调用。" +
+        "explorer 子代理里纯只读管道（如 `find ... | wc -l`）会被包装执行，其他模式仍不支持。" +
         "退出码非 0 视为失败（grep/test 这类「无匹配即 1」的命令请传 allow_nonzero=true）。" +
         "不支持也不应读取二进制（class/jar/图片）；看 jar 里的类与方法请用 library_api。" +
         "用于构建、测试、lint 等；mvn / gradle / npm 不在 PATH 时{为自动定位 wrapper 或 tools/**/bin}；" +

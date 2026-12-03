@@ -1286,4 +1286,36 @@ class ReActAgentTest {
         // 连续三轮无收获触发收尾，原因要说明是「没有新信息」而不是笼统的无效循环。
         assertTrue(result.stopReason?.contains("没有带来任何新信息") == true)
     }
+
+    /**
+     * 收敛提示可被调用方替换：规划节点交的是计划清单，不是探索报告。
+     *
+     * 通用文案要求「按交付格式输出报告」；规划节点一旦照做，`PlanFormat` 就解析不到
+     * `[ ]` 条目，整份计划被丢掉。这条测试锁住「调用方可以换掉那句话」。
+     */
+    @Test
+    fun `converge hint can be replaced by the caller`() {
+        val registry = ToolRegistry()
+        registry.register(ToolSpec("search_code", "Search", mapOf("query" to ToolSpec.ParameterSpec()))) { _ ->
+            "命中若干结果"
+        }
+        val client = FakeClient(
+            List(10) { i -> LlmResponse("", listOf(ToolCall("$i", "search_code", """{"query":"q$i"}"""))) },
+        )
+        val agent: Agent = ReActAgent(
+            client,
+            registry,
+            maxSteps = 10,
+            softSteps = 3,
+            convergeAfterSoftSteps = true,
+            convergeHint = "你是规划节点：只写 [ ] 步骤行，不要写报告。",
+        )
+
+        agent.run("question")
+
+        // 第 3 步起进入收窄：尾部提示必须换成调用方给的那句。
+        val hint = client.receivedMessages[2].last().content.orEmpty()
+        assertTrue(hint.contains("只写 [ ] 步骤行"))
+        assertFalse(hint.contains("按交付格式输出报告"))
+    }
 }

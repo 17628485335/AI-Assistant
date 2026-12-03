@@ -78,15 +78,18 @@ class TodoWriteTool {
          *
          * 输入框上方的进度卡片与工具结果必须拿到同一份解析结果，所以只留这一处：
          * 允许 `-` / `*` / `•` 列表符号，缺少状态标记的裸文本按待办处理。
+         *
+         * [maxItemChars] 是「进上下文」的长度上限（工具结果要逐轮重发），界面展示应传
+         * `Int.MAX_VALUE`：plan 模式的计划不在工具结果里，截到 120 字会让用户看到半句话。
          */
-        fun itemsOf(raw: String): List<Item> = raw.lineSequence()
+        fun itemsOf(raw: String, maxItemChars: Int = MAX_ITEM_CHARS): List<Item> = raw.lineSequence()
             .map { it.trim().trimStart('-', '*', '•', ' ').trim() }
             .filter { it.isNotEmpty() }
             .take(MAX_ITEMS)
-            .map { parse(it) }
+            .map { parse(it, maxItemChars) }
             .toList()
 
-        private fun parse(line: String): Item {
+        private fun parse(line: String, maxItemChars: Int): Item {
             val text = line.removePrefix("-").trim()
             val state = when {
                 text.startsWith("[x]", true) || text.startsWith("[✓]") -> State.DONE
@@ -96,7 +99,7 @@ class TodoWriteTool {
                 else -> State.PENDING
             }
             val body = if (text.startsWith("[")) text.substringAfter(']', text).trim() else text
-            return Item(state, body.take(MAX_ITEM_CHARS).ifBlank { "(空)" })
+            return Item(state, body.take(maxItemChars).ifBlank { "(空)" })
         }
     }
 }

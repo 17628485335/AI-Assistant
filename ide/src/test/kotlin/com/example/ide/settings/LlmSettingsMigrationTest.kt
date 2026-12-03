@@ -100,6 +100,37 @@ class LlmSettingsMigrationTest {
         assertEquals(1, Regex("Count Them").findAll(state.promptCodingAndToolRules).count())
     }
 
+    /**
+     * Dirty Files 已暂停注入：旧配置里对该字段的描述与示例要一起删掉。
+     *
+     * 不删的话模型会按提示词去找一个永远不会出现的字段；只删固定片段，
+     * 相邻的 Project SDK / Build 等兄弟字段必须原样留着。
+     */
+    @Test
+    fun `removes the retired dirty files field from saved prompts`() {
+        val state = LlmSettings.State().apply {
+            // 构造旧版文案：字段清单 + 示例各补回一份 Dirty Files。
+            promptContextAndTokenDiscipline = promptContextAndTokenDiscipline
+                .replace(
+                    "`Project SDK / Build`",
+                    "`Dirty Files` (indented list of modified paths, max 8), `Project SDK / Build`",
+                )
+                .replace(
+                    "- Project SDK / Build: Java 21 (Gradle)",
+                    "- Dirty Files:\n  - src/A.kt\n  - src/B.kt\n- Project SDK / Build: Java 21 (Gradle)",
+                )
+        }
+        assertTrue(state.promptContextAndTokenDiscipline.contains("Dirty Files"))
+
+        state.migrateLegacy()
+
+        assertFalse(state.promptContextAndTokenDiscipline.contains("Dirty Files"))
+        // 兄弟字段不能被连带删掉（示例里的子项只吃到 Dirty Files 这一节为止）。
+        assertTrue(state.promptContextAndTokenDiscipline.contains("`Project SDK / Build`"))
+        assertTrue(state.promptContextAndTokenDiscipline.contains("- Project SDK / Build: Java 21 (Gradle)"))
+    }
+
+
     // -----------------------------------------------------------------------
     // 扫描预算与单点豁免：提示词口径必须与框架闸门一致
     // -----------------------------------------------------------------------

@@ -52,6 +52,13 @@ class ReActAgent(
      * 关闭扩范围是它读得懂的信号：想再扩范围只会拿到回执，只能把已读到的东西写成结论。
      */
     private val convergeAfterSoftSteps: Boolean = false,
+    /**
+     * 软上限后给模型的收敛提示（null = 通用的 explorer 文案，见 `CONVERGE_HINT`）。
+     *
+     * 规划/重规划节点也借 explorer 的工具表，但它们交的是计划清单，不是探索报告：
+     * 通用文案里的「按交付格式输出报告」会让它放弃 `[ ]` 格式（实测在两者之间纠结）。
+     */
+    private val convergeHint: String? = null,
     /** true = Chat 模式：只读工具可用，写入/执行类工具直接拒绝，而不是靠提示词自觉。 */
     private val readOnlyTools: Boolean = false,
     /**
@@ -306,7 +313,7 @@ class ReActAgent(
                 // 计划还没走完就交了正文：这一步先把「不许收尾」说清楚，还没走完就继续（见收尾分支）。
                 resumeHint -> UNFINISHED_PLAN_HINT
                 // 子代理到软上限后：不再「劝」，直接拿掉扩范围的手段（见 [convergeAfterSoftSteps]）。
-                narrowed -> CONVERGE_HINT
+                narrowed -> convergeHint ?: CONVERGE_HINT
                 hintStep != null && steps >= hintStep -> softStepHint(stepLimit?.minus(steps), canDelegate)
                 repeatedTarget -> TARGET_REPEAT_HINT
                 stagnated -> NO_PROGRESS_HINT
@@ -982,7 +989,7 @@ class ReActAgent(
             if (toolCalls[index].name !in EXPAND_TOOLS) continue
             iterator.remove()
             // noNewInfo：回执不是观察，文案每步都一样，不声明会被当成「同一份输出重复」判成死循环。
-            results[index] = ToolResult(false, convergeNote(toolCalls[index].name), noNewInfo = true)
+            results[index] = ToolResult(false, convergeNote(toolCalls[index].name, convergeHint), noNewInfo = true)
         }
     }
 
@@ -1758,10 +1765,14 @@ class ReActAgent(
                 "不要再试着扩大范围，剩下的步数只能用来精读已经定位到的文件。" +
                 "请在本轮按交付格式输出报告：已确认的写进正文，读不到的写「未能确认」。"
 
-        /** 收敛闸门执行后的回执：说明这条调用被拒的原因，以及剩下的步数该花在哪。 */
-        private fun convergeNote(name: String): String =
-            "本轮不执行 $name：已达到软上限，扩范围的工具已关闭。" +
-                "剩下的步数只能用来精读已经定位到的文件，按交付格式输出报告即可。"
+        /**
+         * 收敛闸门执行后的回执：说明这条调用被拒的原因，以及剩下的步数该花在哪。
+         *
+         * 后半句直接用收敛提示本身：规划节点与 explorer 对「该交什么」的要求不同，
+         * 回执里再写死「输出报告」会在同一轮给出两套相反的指令。
+         */
+        private fun convergeNote(name: String, hint: String?): String =
+            "本轮不执行 $name：已达到软上限，扩范围的工具已关闭。\n" + (hint ?: CONVERGE_HINT)
 
         /** 派发之后主对话又亲自重读了子代理报过的文件：这一次派发的性价比很低。 */
         private const val DISPATCH_REREAD_HINT =

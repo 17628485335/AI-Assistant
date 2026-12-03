@@ -30,8 +30,34 @@ class CommandGuardsTest {
             "go version",
             "mvn -v",
             "gradle --version",
+            // shell 包装：统计项目规模的常见写法，内部命令逐条判定后可以放行。
+            "bash -lc \"find . -name '*.java' | wc -l\"",
+            "sh -c \"git status -s\"",
+            "zsh -lc \"grep -rn foo src | head -20\"",
         ).forEach { command ->
             assertNull(CommandGuards.readOnlyViolation(command), "应放行：$command")
+        }
+    }
+
+    /** shell 包装不能成为后门：里面每一条命令都要过同一套白名单。 */
+    @Test
+    fun `shell wrappers with unsafe scripts are refused`() {
+        listOf(
+            "bash -c \"rm -rf .\"",
+            "bash -lc \"find . -delete\"",
+            "bash -lc \"git checkout .\"",
+            "bash -lc \"ls; rm -rf build\"",
+            // 重定向、命令替换、后台执行无法逐条判定。
+            "bash -c \"cat a > b\"",
+            "bash -c \"echo " + '$' + "(whoami)\"",
+            "bash -c \"ls &\"",
+            // 只允许 -c / -lc；交互与读 stdin 不可静态判定。
+            "bash -ic \"ls\"",
+            "bash",
+            // 套娃没有正当用途。
+            "bash -lc \"bash -lc 'rm -rf .'\"",
+        ).forEach { command ->
+            assertNotNull(CommandGuards.readOnlyViolation(command), "应拒绝：$command")
         }
     }
 
@@ -66,6 +92,41 @@ class CommandGuardsTest {
             "git diff --output x.txt",
         ).forEach { command ->
             assertNotNull(CommandGuards.readOnlyViolation(command), "应拒绝：$command")
+        }
+    }
+
+    /**
+     * 只读管道要能真正执行：`find ... | wc -l` 是 explorer 量项目规模的唯一手段。
+     *
+     * 不包装时 `run_command` 会因「不支持 `|`」整条拒掉，模型连各目录有多少文件都拿不到。
+     */
+    @Test
+    fun `read only pipelines wrap into a shell script`() {
+        val wrapped = CommandGuards.readOnlyShellWrap(
+            "find thgplatform-upms-biz/src -name \"*.java\" | wc -l",
+        )
+        assertNotNull(wrapped)
+        assertTrue(wrapped!!.startsWith("sh -c "))
+        // 包装后的命令必须仍能通过 run_command 的两道静态检查，否则等于没放行。
+        assertNull(CommandGuards.shellSyntaxError(wrapped))
+        assertNull(CommandGuards.readOnlyViolation(wrapped))
+        // 没有管道就不包装：保持原来的 argv 执行路径。
+        assertNull(CommandGuards.readOnlyShellWrap("ls -la"))
+    }
+
+    /** 包装只是换执行方式，不能成为绕过白名单的后门。 */
+    @Test
+    fun `unsafe pipelines are not wrapped`() {
+        listOf(
+            "find . -delete | wc -l",
+            "cat a > b | wc -l",
+            "ls | rm -rf build",
+            "ls | sh",
+            "git checkout . | wc -l",
+            "echo " + '$' + "HOME | wc -l",
+            "ls; rm -rf build",
+        ).forEach { command ->
+            assertNull(CommandGuards.readOnlyShellWrap(command), "不应包装：$command")
         }
     }
 

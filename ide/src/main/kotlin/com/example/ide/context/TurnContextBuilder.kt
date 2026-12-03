@@ -11,6 +11,7 @@ import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.psi.PsiDocumentManager
 import java.io.File
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -107,6 +108,38 @@ object TurnContextBuilder {
     /** 扫描子模块构建文件时跳过的构建产物/缓存目录。 */
     private val BUILD_SCAN_SKIP = setOf("build", "out", "target", "node_modules", "gradle")
 
+    /** 项目结构扫描的缓存：结构变化很少，按 cwd 缓存一段时间。 */
+    private class LayoutCache(val label: String?, val at: Long)
+
+    private val layoutCache = ConcurrentHashMap<String, LayoutCache>()
+    private const val LAYOUT_TTL_MS = 5 * 60 * 1000L
+
+    /**
+     * 遍历条目上限：大仓库也不能让一次快照扫描拖住发送。
+     *
+     * 只设总量不设深度：多模块项目的源码在 `模块/src/main/java/com/...`，
+     * 第 9 层以上才是第一个 `.java`，按深度截断会把整份源码漏成个位数。
+     * 体积控制交给目录剪枝（[LAYOUT_SKIP]）与这个上限。
+     */
+    private const val LAYOUT_MAX_ENTRIES = 50_000
+    private const val LAYOUT_MAX_MODULES = 6
+
+    /** 结构扫描时跳过的目录：构建产物、缓存与日志都不是源码。 */
+    private val LAYOUT_SKIP =
+        BUILD_SCAN_SKIP + setOf(".git", ".idea", ".gradle", ".mvn", "node_modules", "logs", "dist")
+
+    /** 判定「一级目录是一个模块」的构建文件。 */
+    private val BUILD_FILES = listOf(
+        "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+        "package.json", "pyproject.toml", "Cargo.toml", "go.mod",
+    )
+
+    /** 计入「源文件规模」的扩展名；不需要精确，只要能说明项目量级。 */
+    private val SOURCE_EXTENSIONS = setOf(
+        "java", "kt", "kts", "scala", "groovy", "go", "py", "ts", "tsx", "js", "jsx",
+        "cs", "rs", "rb", "php", "c", "cc", "cpp", "h", "hpp", "swift", "m",
+    )
+
     fun build(
         project: Project?,
         options: Options = Options(),
@@ -129,7 +162,12 @@ object TurnContextBuilder {
         appendField(sb, "OS / Shell", EnvironmentInfo.osAndShell())
         appendField(sb, "Date", LocalDate.now().toString())
         appendField(sb, "Git Branch", gitLine(git, project?.basePath))
-        appendList(sb, "Dirty Files", git?.changedPaths.orEmpty().map { displayPath(project, it) })
+        // Dirty Files 暂时不注入：改动清单经常一长串，把现场快照挤占掉；
+        // 模型需要时可以用 git_info 按需查看。恢复时把下面一行取消注释即可。
+        // appendList(sb, "Dirty Files", git?.changedPaths.orEmpty().map { displayPath(project, it) })
+        // 项目规模：只有改动数时，模型会把「审查整个项目」理解成「审查改动的几个文件」，
+        // 给出模块与源文件总量，它才有依据判断全量审查是否可行、范围该覆盖到哪。
+        appendField(sb, "Project Layout", projectLayout(project?.basePath))
         appendField(sb, "Project SDK / Build", sdkAndBuild(project, editor?.activeAbsolutePath))
 
         if (editor != null) {
@@ -277,6 +315,78 @@ object TurnContextBuilder {
         val changed = git.changedFiles ?: return branch
         if (changed <= 0) return branch
         return "$branch ($changed modified file${if (changed == 1) "" else "s"})"
+    }
+
+    /**
+     * 项目结构概况：模块数 + 源文件规模。
+     *
+     * 为什么需要它：turn_context 若只给出「12 modified files」，模型会把「审查这个项目的 bug」
+     * 收窄成「审查这 12 个文件」——它没有别的范围依据。给出模块与文件总量后，
+     * 「全量审查不可行」能变成一个可解释的取舍，而不是默认只看 diff。
+     *
+     * 扫描有代价，所以按 cwd 缓存 [LAYOUT_TTL_MS]：结构变化很少，没必要每轮都遍历磁盘。
+     */
+    private fun projectLayout(basePath: String?): String? {
+        val base = basePath?.takeIf { it.isNotBlank() } ?: return null
+        val dir = File(base)
+        if (!dir.isDirectory) return null
+        val now = System.currentTimeMillis()
+        layoutCache[base]?.takeIf { now - it.at < LAYOUT_TTL_MS }?.let { return it.label }
+        val label = runCatching { computeLayout(dir) }.getOrNull()
+        layoutCache[base] = LayoutCache(label, now)
+        return label
+    }
+
+    /** 供单测直接校验结构摘要的计算口径（不含缓存与路径判断）。 */
+    internal fun computeLayout(base: File): String? {
+        val modules = (base.listFiles() ?: return null)
+            .filter { it.isDirectory && !it.name.startsWith(".") && it.name !in LAYOUT_SKIP }
+            .filter { child -> BUILD_FILES.any { File(child, it).isFile } }
+            .map { it.name }
+            .sorted()
+        val (sources, truncated) = countSources(base)
+        return buildString {
+            if (modules.isNotEmpty()) {
+                append(modules.size).append(" modules (")
+                append(modules.take(LAYOUT_MAX_MODULES).joinToString(", "))
+                if (modules.size > LAYOUT_MAX_MODULES) append(", …")
+                append(')')
+            }
+            if (sources > 0) {
+                if (isNotEmpty()) append(" · ")
+                append('~').append(sources)
+                if (truncated) append('+')
+                append(" source files")
+            }
+        }.ifBlank { null }
+    }
+
+    /** 统计源码文件数；遍历条目有上限，命中上限时标记为「至少这么多」。 */
+    private fun countSources(base: File): Pair<Int, Boolean> {
+        val visited = base.walkTopDown()
+            // 构建产物与缓存目录既不是源码，遍历它们还会把上限瞬间用光。
+            .onEnter { it == base || (it.name !in LAYOUT_SKIP && !it.name.startsWith(".")) }
+            .take(LAYOUT_MAX_ENTRIES)
+            .toList()
+        val count = visited.count { file ->
+            file.isFile && file.extension.lowercase() in SOURCE_EXTENSIONS &&
+                // `.kts` 既是 Kotlin 脚本也是构建文件：build.gradle.kts 不能算源码。
+                file.name !in BUILD_FILES &&
+                // onEnter 只影响 FileTreeWalk 的遍历边界，这里再按父目录链兜一层：
+                // 构建产物不能算进项目规模，否则「~5000 source files」会虚高。
+                !inSkippedDir(file, base)
+        }
+        return count to (visited.size >= LAYOUT_MAX_ENTRIES)
+    }
+
+    /** 文件的任一祖先目录（到 [base] 为止）是否属于构建产物/缓存。 */
+    private fun inSkippedDir(file: File, base: File): Boolean {
+        var dir = file.parentFile
+        while (dir != null && dir != base) {
+            if (dir.name in LAYOUT_SKIP || dir.name.startsWith(".")) return true
+            dir = dir.parentFile
+        }
+        return false
     }
 
     /** 从 cwd 向上找 .git/HEAD，解析分支名；找不到（或游离 HEAD）时返回 null。 */

@@ -36,6 +36,14 @@ class SubAgentContext(
      */
     private val readOnlyCommandGuard: ((String) -> String?)? = null,
     /**
+     * 只读命令的 shell 包装：给定原文，返回可直接执行的等价形式；null 表示不包装。
+     *
+     * `run_command` 以 argv 执行、不经过 shell，`find ... | wc -l` 这类只读管道会被
+     * 它的 shell 语法检查整条拒掉。命令集与管道是否安全由宿主判定（IDE 侧是
+     * `CommandGuards.readOnlyShellWrap`），core 只负责在 [readOnlyCommandGuard] 放行后替换命令。
+     */
+    private val readOnlyShellWrap: ((String) -> String?)? = null,
+    /**
      * 宿主的共享规则：语气、安全边界、引用格式、项目规范这类「与角色无关」的规矩。
      *
      * 子代理看不到主对话的 system 提示词，用户和项目级的约定只能由这里补进去。
@@ -74,10 +82,12 @@ class SubAgentContext(
         return tool.copy(handler = { args ->
             val command = args[COMMAND_ARG] as? String
             guard(command.orEmpty())?.let { throw ToolFailure(it) }
-            tool.handler(args)
+            // 只读管道（`find ... | wc -l`）按 argv 执行会整条失败：宿主给出等价的可执行形式
+            // 时换成它。校验仍在上方——包装里的每一段都已过白名单。
+            val wrapped = command?.let { readOnlyShellWrap?.invoke(it) }
+            tool.handler(if (wrapped == null) args else args + (COMMAND_ARG to wrapped))
         })
     }
-
     /** 提示词里统一的路径基准：子代理拿不到 `<turn_context>`，根目录只能从这句话来。 */
     val rootNote: String
         get() = rootPath?.takeIf { it.isNotBlank() }
@@ -111,6 +121,15 @@ class SubAgentContext(
         sessionId: String,
         systemPrompt: String,
         history: List<Message> = emptyList(),
+        /**
+         * 覆盖类型的软上限；null = 用 [SubAgentType.softSteps]。
+         *
+         * 规划节点要读到入口文件才写得准：默认 8 步实测只够列目录（见 PlanNode）。
+         * 只覆盖这一次会话，普通 explorer 派发仍按 8 步收敛。
+         */
+        softSteps: Int? = null,
+        /** 软上限后给模型的话；null = 用该类型的通用文案（见 `ReActAgent`）。 */
+        convergeHint: String? = null,
     ): SubAgentSession {
         val registry = ToolRegistry().also { target -> toolsFor(type).forEach(target::register) }
         val agent = ReActAgent(
@@ -118,7 +137,7 @@ class SubAgentContext(
             registry,
             budget,
             maxSteps = type.maxSteps,
-            softSteps = type.softSteps,
+            softSteps = softSteps ?: type.softSteps,
             // 只读型子代理在工具层兜底：工具表万一被配置改宽，写操作仍然执行不了。
             readOnlyTools = type.readOnly,
             // 只读子代理放行 run_command，但每条命令都要过宿主给的只读守卫；
@@ -127,6 +146,8 @@ class SubAgentContext(
             // 只读探索到软上限后收窄工具表：它是「扫完再写报告」的活，
             // 继续放行 search / find 只会把剩余步数花在扩范围上，到硬上限被截断（详见 ReActAgent）。
             convergeAfterSoftSteps = type.readOnly,
+            // 规划类调用方可以换掉「按交付格式输出报告」：它交的不是报告，是计划清单。
+            convergeHint = convergeHint,
             // 同一批里多条命令能否并发，取决于它们是不是只读。
             readOnlyCommandGuard = readOnlyCommandGuard,
         )

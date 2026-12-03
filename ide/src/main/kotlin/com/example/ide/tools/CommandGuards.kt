@@ -54,13 +54,27 @@ internal object CommandGuards {
     private val VERSION_FLAGS = setOf("-v", "-V", "--version", "-version")
 
     /**
+     * 允许包一层 shell 的程序：包装内的脚本会按 shell 语法拆开后逐条判定。
+     *
+     * 为什么不能直接拒：模型统计项目规模时习惯写 `bash -lc "find ... | wc -l"`，
+     * 拒掉整条会让它拿不到「项目有多大」这个客观事实，进而把「审查整个项目」
+     * 收窄成「只看当前改动的文件」。放行的前提是内部命令仍要逐条过白名单。
+     */
+    private val SHELL_WRAPPERS = setOf("bash", "sh", "zsh")
+
+    /** 递归层数上限：`bash -lc "bash -lc ..."` 这种套娃没有正当用途。 */
+    private const val MAX_WRAPPER_DEPTH = 3
+
+    /**
      * 只读命令判定：只读子代理里 `run_command` 的唯一闸门。
      *
      * 返回 null = 可以执行；返回文本 = 拒绝原因（原样作为工具失败回给子代理）。
      * 判定看「程序 + 参数」两层：白名单内的程序才放行，`find` / `git` / `sort` / `tree`
      * 再按会落盘的子命令与参数细化——只按程序名判定会给出一条 `find . -delete` 的后门。
      */
-    fun readOnlyViolation(command: String): String? {
+    fun readOnlyViolation(command: String): String? = readOnlyViolation(command, depth = 0)
+
+    private fun readOnlyViolation(command: String, depth: Int): String? {
         val tokens = tokenize(command)
         val program = tokens.firstOrNull()?.substringAfterLast('/') ?: return null
         val args = tokens.drop(1)
@@ -68,6 +82,7 @@ internal object CommandGuards {
         if (program in VERSION_PROBES && args.size == 1 && args.first() in VERSION_FLAGS) return null
         if (program == "go" && args == listOf("version")) return null
         if (program == "git") return gitViolation(args)
+        if (program in SHELL_WRAPPERS) return shellViolation(tokens, args, depth)
         if (program !in READ_ONLY_COMMANDS) return readOnlyRefusal(tokens)
         if (program == "find") {
             args.firstOrNull { it in FIND_WRITE_ARGS }?.let { return readOnlyRefusal(tokens) }
@@ -76,6 +91,146 @@ internal object CommandGuards {
             if (args.any { it in OUTPUT_ARGS || it.startsWith("--output=") }) return readOnlyRefusal(tokens)
         }
         return null
+    }
+
+    /**
+     * 只读管道的 shell 执行形式：`find ... | wc -l` → `sh -c "find ... | wc -l"`。
+     *
+     * 为什么需要：`run_command` 直接以 argv 执行、不经过 shell，未包装的管道会被
+     * [shellSyntaxError] 整条拒掉。而 explorer 统计项目规模正需要它——拒掉之后模型
+     * 拿不到「每个目录有多少文件」，规划就只能按目录名猜。
+     *
+     * 返回 null 表示「不要包装」：没有管道，或脚本里有无法逐条判定的写法
+     * （重定向、命令替换、`&&`、`;`、循环、变量展开），仍走原来的拒绝路径。
+     *
+     * 安全边界与 [readOnlyViolation] 完全一致：包装前把脚本拆段、逐段过白名单，
+     * shell 只在静态校验通过之后参与执行。
+     */
+    fun readOnlyShellWrap(command: String): String? {
+        if ('|' !in command) return null
+        // 变量与反引号会让「校验时的命令」和「执行时的命令」不是同一条，宁可拒绝。
+        if (command.any { it == '$' || it == '`' }) return null
+        val parts = splitShellScript(command) ?: return null
+        if (parts.size < 2) return null
+        parts.forEach { part -> if (readOnlyViolation(part) != null) return null }
+        return "sh -c \"" + escapeForDoubleQuotes(command) + "\""
+    }
+
+    /**
+     * 让 [tokenize] 能把包装后的命令原样还原成脚本。
+     *
+     * tokenize 在双引号内会吃掉 `\`，所以这里只转义它处理的那两个字符；
+     * 转义一层、还原一层，`sh -c` 收到的脚本与原文逐字节一致。
+     */
+    private fun escapeForDoubleQuotes(script: String): String = buildString {
+        script.forEach { ch ->
+            when (ch) {
+                '\\', '"' -> {
+                    append('\\')
+                    append(ch)
+                }
+                else -> append(ch)
+            }
+        }
+    }
+
+    /**
+     * shell 包装的判定：只认 `-c` / `-lc`，脚本拆开后逐条递归。
+     *
+     * 为什么按段判定而不是信任 shell：`bash -c` 有能力执行任意命令，
+     * 只看程序名等于把只读闸门整个拆掉（`bash -c "rm -rf ."`）。
+     * 重定向、命令替换、后台执行这类无法逐条判定的语法一律拒绝。
+     */
+    private fun shellViolation(tokens: List<String>, args: List<String>, depth: Int): String? {
+        if (depth >= MAX_WRAPPER_DEPTH) return wrapperRefusal(tokens, "包装层数过深")
+        val flags = args.firstOrNull()?.takeIf { it.startsWith("-") }
+            ?: return wrapperRefusal(tokens, "缺少 `-c`")
+        // `-l`（login）无副作用，可以带；`-i`（交互）、`-s`（读 stdin）无法静态判定。
+        if ('c' !in flags.drop(1) || flags.drop(1).any { it != 'c' && it != 'l' }) {
+            return wrapperRefusal(tokens, "只允许 `-c` / `-lc`")
+        }
+        val script = args.drop(1).joinToString(" ").trim()
+        if (script.isEmpty()) return wrapperRefusal(tokens, "脚本为空")
+        val parts = splitShellScript(script)
+            ?: return wrapperRefusal(tokens, "脚本里有重定向 / 命令替换 / 后台执行")
+        if (parts.isEmpty()) return wrapperRefusal(tokens, "脚本为空")
+        // 每一段都要过白名单：任何一段不安全，整条命令都不执行。
+        parts.forEach { part ->
+            readOnlyViolation(part, depth + 1)?.let { inner ->
+                return "shell 包装内的命令不安全：$inner\n完整命令：${tokens.joinToString(" ")}"
+            }
+        }
+        return null
+    }
+
+    /**
+     * 把 `bash -c` 的脚本按 shell 操作符拆成独立命令；遇到无法逐条判定的语法返回 null。
+     *
+     * 引号内的操作符是普通字符（`grep 'a|b'`），不拆；换行与 `;` 都算命令分隔。
+     */
+    private fun splitShellScript(script: String): List<String>? {
+        val parts = mutableListOf<String>()
+        val current = StringBuilder()
+        var quote: Char? = null
+        var escaped = false
+        var index = 0
+
+        fun flush() {
+            val text = current.toString().trim()
+            if (text.isNotEmpty()) parts += text
+            current.setLength(0)
+        }
+
+        while (index < script.length) {
+            val ch = script[index]
+            when {
+                escaped -> {
+                    current.append(ch)
+                    escaped = false
+                }
+                ch == '\\' -> {
+                    current.append(ch)
+                    escaped = true
+                }
+                quote != null -> {
+                    current.append(ch)
+                    if (ch == quote) quote = null
+                }
+                ch == '"' || ch == '\'' -> {
+                    quote = ch
+                    current.append(ch)
+                }
+                ch == '>' || ch == '<' || ch == '`' -> return null
+                ch == '$' && script.getOrNull(index + 1) == '(' -> return null
+                ch == '&' -> {
+                    if (script.getOrNull(index + 1) != '&') return null
+                    flush()
+                    index += 2
+                    continue
+                }
+                ch == '|' -> {
+                    index += if (script.getOrNull(index + 1) == '|') 2 else 1
+                    flush()
+                    continue
+                }
+                ch == ';' || ch == '\n' -> {
+                    flush()
+                    index++
+                    continue
+                }
+                else -> current.append(ch)
+            }
+            index++
+        }
+        flush()
+        return parts
+    }
+
+    /** shell 包装本身不合规时的说明：告诉模型哪些写法可以过，而不是让它反复换包装重试。 */
+    private fun wrapperRefusal(tokens: List<String>, reason: String): String = buildString {
+        append("只读子代理不接受这种 shell 包装：").append(reason).append("。\n")
+        append("放行形式：`bash -lc \"<只读命令>\"` / `sh -c \"...\"`，包装内的命令会逐条按只读白名单校验。\n")
+        append("本次未执行：").append(tokens.joinToString(" "))
     }
 
     /** `git` 子命令白名单：`-C` / `-c` 这类会改变归属目录或配置的全局选项一并拒掉。 */

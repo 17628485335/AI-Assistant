@@ -78,7 +78,18 @@ class ListDirectoryTool(private val project: Project) {
             // 每次都给一个空结果、每轮都算一步进展。区分「真的空」与「glob 把东西滤掉了」——
             // 两者该做的事不一样，回同一句「空目录」会让模型按错误的前提继续。
             val head = if (glob == null) "(空目录)" else "(没有符合 glob 的条目)"
-            return ToolOutput(head + binaryNote(hiddenBinaries) + buildNote + EMPTY_LISTING_NOTE, noNewInfo = true)
+            // 递归有深度上限：超出 maxDepth 的层根本没被遍历，「零命中」不等于「不存在」。
+            // 只对**显式传入**的 max_depth 提示：默认深度是工具的常规覆盖范围，
+            // 那时零命中就是「这个范围内没有」，再提示「可能更深」只会让模型无谓地重试。
+            val depthLimited = glob != null && requestedDepth != null && maxDepth < MAX_DEPTH
+            val note = if (depthLimited) {
+                "\n（只遍历到 max_depth=$maxDepth：更深的文件没有被搜索，这不是「文件不存在」。" +
+                    "找具体文件用 glob_files（不限深度，如 pattern=**/*.java），或调大 max_depth 再列一次。）"
+            } else {
+                EMPTY_LISTING_NOTE
+            }
+            // 深度受限时重试是合理动作，不能标成「没有新信息」——那会被判成原地打转。
+            return ToolOutput(head + binaryNote(hiddenBinaries) + buildNote + note, noNewInfo = !depthLimited)
         }
         val shown = lines.take(MAX_ENTRIES)
         val more = if (lines.size > MAX_ENTRIES) "\n... [只显示前 $MAX_ENTRIES 项，用 glob / max_depth 缩小范围]" else ""

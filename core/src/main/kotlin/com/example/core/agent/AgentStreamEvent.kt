@@ -44,6 +44,17 @@ sealed interface AgentStreamEvent {
      */
     data class PlanStateChanged(val approval: PlanApproval) : AgentStreamEvent
 
+    /**
+     * plan 模式的计划正文变了（`[ ] / [~] / [x] / [-]`，每行一项）。
+     *
+     * 为什么不并进 [PlanStateChanged]：审批是闸门状态，正文是用户在计划卡上要看的清单；
+     * 合成一条会让 Craft 模式（只有闸门、没有编排器计划）每次审批都把计划卡覆盖成空。
+     *
+     * 与 `todo_write` 工具卡的区别：plan 模式的计划写在编排器状态里，子代理拿不到那个工具，
+     * 消息流里根本没有这张卡——界面只能靠这条事件拿到清单。
+     */
+    data class PlanUpdated(val items: String) : AgentStreamEvent
+
     data class Complete(val result: AgentResult) : AgentStreamEvent
 
     /**

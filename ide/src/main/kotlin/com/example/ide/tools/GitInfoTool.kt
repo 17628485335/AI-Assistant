@@ -40,14 +40,17 @@ class GitInfoTool(private val project: Project) {
         val result = ProcessRunner.run(dir, command, 20_000, 200_000)
         val lines = result.output.lines()
         val shown = lines.take(maxLines)
-        return ToolText.truncate(
-            buildString {
-                // 成功（exit=0）时退出码没有信息量：action 已在参数里，不重复写这两项。
-                if (result.exitCode != 0) appendLine("exit=${result.exitCode}")
-                append(shown.joinToString("\n").trimEnd().ifEmpty { "(无输出)" })
-                if (lines.size > maxLines) append("\n... [已截断，共 ${lines.size} 行]")
-            }.trimEnd(),
-            ToolText.SEARCH_MAX_CHARS,
-        )
+        // 不在这里按字符截断：diff 常有一两万字符，砍到 8000 之后上层再 spill 出去的
+        // 就是残缺文本——回执写着「完整输出已写入 …，可用 read_file 查看」，实际读回来
+        // 仍然是截断版，模型只会放弃这段证据（实测审查大 diff 时如此）。
+        // 单条限额统一交给 ReActAgent 的 capToolContent：它保留头尾、把**完整**内容落盘。
+        return buildString {
+            // 成功（exit=0）时退出码没有信息量：action 已在参数里，不重复写这两项。
+            if (result.exitCode != 0) appendLine("exit=${result.exitCode}")
+            append(shown.joinToString("\n").trimEnd().ifEmpty { "(无输出)" })
+            if (lines.size > maxLines) {
+                append("\n... [已截断，共 ${lines.size} 行：调大 max_lines 或用 path 缩小范围]")
+            }
+        }.trimEnd()
     }
 }

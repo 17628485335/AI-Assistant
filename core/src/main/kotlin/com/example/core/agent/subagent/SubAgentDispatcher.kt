@@ -36,6 +36,13 @@ class SubAgentDispatcher(
      */
     private val readOnlyCommandGuard: ((String) -> String?)? = null,
     /**
+     * 只读命令的 shell 包装：让 `find ... | wc -l` 这类只读管道能真正执行。
+     *
+     * 由宿主注入（IDE 侧是 `CommandGuards.readOnlyShellWrap`）；不传时行为与原来一致，
+     * 未包装的管道仍会被 `run_command` 的 shell 语法检查拒掉。
+     */
+    private val readOnlyShellWrap: ((String) -> String?)? = null,
+    /**
      * 子代理每一轮事件（含首轮）的转发口。
      *
      * 宿主（IDE）用它把子代理的过程写进会话文件、刷到独立窗口；不传就是原来的「用完即弃」。
@@ -113,6 +120,13 @@ class SubAgentDispatcher(
         start(request, sessionId, history)
 
     private fun context(): SubAgentContext = SubAgentContext(
-        client, budget, availableTools(), rootPath, decorateTools, readOnlyCommandGuard, sharedRules,
+        client = client,
+        budget = budget,
+        available = availableTools(),
+        rootPath = rootPath,
+        decorate = decorateTools,
+        readOnlyCommandGuard = readOnlyCommandGuard,
+        readOnlyShellWrap = readOnlyShellWrap,
+        sharedRules = sharedRules,
     )
 }

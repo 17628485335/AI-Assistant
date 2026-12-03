@@ -123,6 +123,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.TransformedText
@@ -661,6 +662,15 @@ private class UiSession(val id: String) {
      * 非 null 时以它为准：它直接来自闸门，比「提问卡片到了没有」更早、更准。
      */
     var planApproval by mutableStateOf<PlanApproval?>(null)
+
+    /**
+     * plan 模式编排器当前那份计划（每行一项，带 `[ ] / [~] / [x] / [-]` 标记）。
+     *
+     * 为什么单独存：plan 模式的计划写在 `PlanAndExecuteState` 里，子代理拿不到
+     * `todo_write`，消息流里没有那张工具卡；计划卡只能靠 [AgentStreamEvent.PlanUpdated] 喂。
+     * 空串 = 本会话还没收到过编排器计划，此时计划卡退回 `todo_write` 口径（Craft 模式）。
+     */
+    var planItems by mutableStateOf("")
 
     /**
      * 请求失败、正在等待重试时的提示（null = 正常）。
@@ -2704,7 +2714,10 @@ private class ChatModel(val project: Project) {
             return
         }
         pendingSelections += snippet
-        if (editMode) mode = "Craft"
+        // 「改代码」只把只读模式拉回可写：Chat 是纯对话，带着一段代码进来却改不了，
+        // 用户还得自己再切一次。Plan 保留原样——它本来就会改文件，只是先出计划，
+        // 强行顶回 Craft 等于把用户选的编排流程丢掉。
+        if (editMode && mode.equals("Chat", ignoreCase = true)) mode = "Craft"
         if (!prompt.isNullOrBlank()) {
             input = TextFieldValue(prompt, TextRange(prompt.length))
             send()
@@ -2956,8 +2969,16 @@ private class ChatModel(val project: Project) {
         // 就会顶着「计划待确认」。清空后先走旧判据（扫本轮 ask_user 卡片），
         // 本轮第一条 PlanStateChanged 到达即接管。
         session.planApproval = null
+        // 计划正文同样只属于当前轮：plan 模式会在本轮重新下发（见 PlanUpdated），
+        // 切到 Craft 时不会，留着会显示上一轮的计划。
+        session.planItems = ""
         val agent = AgentPoolService.getInstance(project)
-            .agent(settings, readOnly = turn.mode.equals("Chat", ignoreCase = true), owner = session.id)
+            .agent(
+                settings,
+                readOnly = turn.mode.equals("Chat", ignoreCase = true),
+                owner = session.id,
+                plan = turn.mode.equals("Plan", ignoreCase = true),
+            )
         // 停止按钮的句柄：从这一轮开始就能断流，而不只是等下一个事件。
         session.cancelTurn = { agent.cancel() }
         session.canceling = false
@@ -3241,6 +3262,12 @@ private class ChatModel(val project: Project) {
                                     // 闸门的真实状态：计划一写出就是 PENDING，界面据此立刻把卡片
                                     // 切成「计划待确认」，不必等模型下一步真去调 ask_user。
                                     uiLater { session.planApproval = event.approval }
+                                }
+
+                                is AgentStreamEvent.PlanUpdated -> {
+                                    // plan 模式的计划正文：消息流里没有 todo_write 卡，
+                                    // 计划卡（输入框上方）只认这一份。
+                                    uiLater { session.planItems = event.items }
                                 }
 
                                 is AgentStreamEvent.ToolCallStarted -> {
@@ -6213,6 +6240,11 @@ private fun inheritedPlan(items: List<UiItem>, start: Int): List<TodoWriteTool.I
  * 输入框上方不该继续挂着它。
  */
 private fun currentRoundPlan(session: UiSession): List<TodoWriteTool.Item> {
+    // plan 模式的计划由编排器维护（见 [UiSession.planItems]）：消息流里没有 todo_write 卡，
+    // 只能优先用这份；Craft 模式没有这条事件，仍然走下面的消息条目口径。
+    // 展示不截断：120 字是工具结果进上下文的上限，不是界面读取的上限。
+    val orchestrated = TodoWriteTool.itemsOf(session.planItems, maxItemChars = Int.MAX_VALUE)
+    if (orchestrated.isNotEmpty()) return orchestrated
     val items = session.items
     val start = currentRoundStart(items)
     if (start < 0) return emptyList()
@@ -6326,11 +6358,14 @@ private fun TodoProgressCard(model: ChatModel) {
     // 所以这时改画只读预览：默认展开、标题标明待确认，点一下仍可收起。
     val pending = awaitingApproval(session)
     // 标题只认「真有未回答的提问」：闸门待确认但模型还没开口时，叫「任务进度」即可。
-    val asking = roundHasOpenQuestion(session)
+    // plan 模式例外：它不靠 ask_user 收尾，审批状态就是唯一的确认信号，
+    // 没有这条判断，「计划待确认」永远不会出现在编排器的计划卡上。
+    val asking = roundHasOpenQuestion(session) || (session.planItems.isNotBlank() && pending)
     val done = plan.count { it.state.settled() }
     // 折叠行尾部的「现在做到哪」：第一个还没落定的条目（先看进行中的那个）。
     // 不展开就看得出还在干哪一件，全部完成时这一格变成「全部完成」。
-    val current = plan.firstOrNull { !it.state.settled() }?.text
+    // 条目正文里的 `**标题**` 只在这一行去标记：它是单行预览，不做富文本，星号留着只是噪声。
+    val current = plan.firstOrNull { !it.state.settled() }?.text?.replace("**", "")
     // 展开态挂在提问上：切会话或消息流重建后仍是用户刚才的选择；
     // 没动过就按默认收起——进度卡片先占一行，要看逐条再点开。
     // 真有提问时反过来：默认展开，不然这张卡就等于没出现。
@@ -6443,10 +6478,34 @@ private fun TodoRow(index: Int, step: TodoWriteTool.Item) {
         )
         Spacer(Modifier.width(4.dp))
         BasicText(
-            text = step.text,
+            text = planItemText(step.text),
             style = TextStyle(fontSize = 12.sp, color = textPrimary, lineHeight = 17.sp),
             modifier = Modifier.weight(1f),
         )
+    }
+}
+
+/**
+ * 计划条目正文 → 带样式的文本：`**标题**` 渲染成加粗，其余原样。
+ *
+ * plan 模式的条目形如 `**标题**：具体描述`，而计划卡用 BasicText 铺纯文本，
+ * 原样丢进去会让用户看到一对星号。只认成对的 `**`，落单的星号照常显示：
+ * 描述里的通配符（形如星号加斜杠）不该被当成标记吃掉。
+ */
+private fun planItemText(raw: String): AnnotatedString = buildAnnotatedString {
+    var from = 0
+    while (from < raw.length) {
+        val open = raw.indexOf("**", from)
+        val close = if (open < 0) -1 else raw.indexOf("**", open + 2)
+        if (open < 0 || close < 0) {
+            append(raw.substring(from))
+            return@buildAnnotatedString
+        }
+        append(raw.substring(from, open))
+        pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
+        append(raw.substring(open + 2, close))
+        pop()
+        from = close + 2
     }
 }
 
@@ -6489,7 +6548,7 @@ private fun TodoProgressRow(step: TodoWriteTool.Item) {
         )
         Spacer(Modifier.width(4.dp))
         BasicText(
-            text = step.text,
+            text = planItemText(step.text),
             style = TextStyle(
                 fontSize = 12.sp,
                 color = if (settled) textMuted else textPrimary,
@@ -9075,7 +9134,7 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel, listState: LazyL
                             anchorWidth = modeAnchorWidth,
                             onDismissRequest = { modeMenuOpen = false },
                         ) {
-                            listOf("Craft", "Chat").forEach { option ->
+                            listOf("Craft", "Chat", "Plan").forEach { option ->
                                 PopupItem(option, selected = option == model.mode) {
                                     model.mode = option
                                     modeMenuOpen = false
@@ -9808,10 +9867,12 @@ private fun ModelChip(onOpenModelSettings: () -> Unit) {
     var anchorWidth by remember { mutableStateOf(0) }
 // 下拉里鼠标停在哪个模型上：右侧二级浮层展示该模型的上下文大小。
     // 只在进入某一行时更新，离开不清空——清空会与浮层抢焦点形成闪烁循环。
-    var hoveredModel by remember { mutableStateOf<String?>(null) }
+var hoveredModel by remember { mutableStateOf<String?>(null) }
     // 每一行在窗口里的矩形，供二级浮层贴靠。
     val rowBounds = remember { mutableStateMapOf<String, IntRect>() }
     var hoveredRect by remember { mutableStateOf<IntRect?>(null) }
+    // 一级弹层在窗口里的矩形：二级浮层的顶边与它齐平。
+    var popupRect by remember { mutableStateOf<IntRect?>(null) }
 
     Box(Modifier.onGloballyPositioned { anchorWidth = it.size.width }) {
         ComposerChip(onClick = {
@@ -9834,7 +9895,12 @@ private fun ModelChip(onOpenModelSettings: () -> Unit) {
             SvgGlyph(ComposerIcons.CHEVRON_DOWN, 12.dp, textMuted)
         }
 if (expanded) {
-            ComposerPopup(anchorWidth = anchorWidth, minWidth = 208.dp, onDismissRequest = { expanded = false }) {
+            ComposerPopup(
+                anchorWidth = anchorWidth,
+                minWidth = 208.dp,
+                onDismissRequest = { expanded = false },
+                onBoundsChange = { popupRect = it },
+            ) {
                 settings.models.ifEmpty { listOf(current) }.forEach { profile ->
                     val label = profile.displayName.ifBlank { profile.name }
                     PopupItem(
@@ -9888,10 +9954,12 @@ onHoverChange = { hovering ->
     val detailProfile = settings.models.firstOrNull {
         (it.displayName.ifBlank { it.name }) == detailLabel
     } ?: current
-    val detailRect = rowBounds[detailLabel] ?: hoveredRect ?: return
+val detailRect = rowBounds[detailLabel] ?: hoveredRect ?: return
+    // 顶边对齐一级弹层，而不是对齐某一行：两者是同一层级的两个面板。
+    val panelRect = popupRect ?: detailRect
     Popup(
-        popupPositionProvider = remember(detailRect) { BesideRowPositionProvider(detailRect) },
-        // 可获焦才能编辑输入框；关闭只由切换行 / 收起下拉驱动，不依赖 hover。
+        popupPositionProvider = remember(panelRect) { BesidePanelPositionProvider(panelRect) },
+        // 可获焦才能点选档位；关闭只由切换行 / 收起下拉驱动，不依赖 hover。
         focusable = true,
         onDismissRequest = { hoveredModel = null },
     ) {
@@ -9907,12 +9975,13 @@ onHoverChange = { hovering ->
 }
 
 /**
- * 二级浮层定位：贴在某一行的右侧，并与窗口右缘保持安全距离。
+ * 二级浮层定位：贴在一级弹层的右侧，顶边与一级弹层对齐。
  *
- * 用行的窗口矩形而不是偏移量：浮层高度取决于内容，按行底或行中估算都会歪。
- * 右侧放不下时（窗口很窄）退回到行的左上方，避免被窗口裁掉一半。
+ * 不用「行顶边」：一级弹层有 6dp 内边距，行与弹层顶边本来就错开一截，
+ * 再按行对齐会让二级浮层看起来比一级高一块。两者顶边齐平才像同一个层级的两个面板。
+ * 右侧放不下时（窗口很窄）退回到一级弹层左侧，避免被窗口裁掉一半。
  */
-private class BesideRowPositionProvider(private val row: IntRect) : PopupPositionProvider {
+private class BesidePanelPositionProvider(private val panel: IntRect) : PopupPositionProvider {
     override fun calculatePosition(
         anchorBounds: IntRect,
         windowSize: IntSize,
@@ -9920,15 +9989,15 @@ private class BesideRowPositionProvider(private val row: IntRect) : PopupPositio
         popupContentSize: IntSize,
     ): IntOffset {
         val gapPx = 4
-        val rightX = row.right + gapPx
+        val rightX = panel.right + gapPx
         val x = if (rightX + popupContentSize.width <= windowSize.width) {
             rightX
         } else {
-            (row.left - gapPx - popupContentSize.width)
+            (panel.left - gapPx - popupContentSize.width)
                 .coerceIn(0, maxOf(0, windowSize.width - popupContentSize.width))
         }
-        // 顶边对齐行顶边，超出窗口下缘时上移。
-        val y = row.top.coerceIn(0, maxOf(0, windowSize.height - popupContentSize.height))
+        // 顶边与一级弹层齐平；底部超出窗口时上移。
+        val y = panel.top.coerceIn(0, maxOf(0, windowSize.height - popupContentSize.height))
         return IntOffset(x, y)
     }
 }
@@ -10096,6 +10165,7 @@ private fun ComposerPopup(
     above: Boolean = true,
     onDismissRequest: () -> Unit,
     positionProvider: PopupPositionProvider? = null,
+    onBoundsChange: ((IntRect) -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val density = LocalDensity.current
@@ -10128,6 +10198,24 @@ private fun ComposerPopup(
                 }
                 .shadow(elevation = 8.dp, shape = shape, clip = false)
                 .then(widthModifier)
+                .then(
+                    if (onBoundsChange != null) {
+                        Modifier.onGloballyPositioned { node ->
+                            val origin = node.localToWindow(Offset.Zero)
+                            val far = node.localToWindow(Offset(node.size.width.toFloat(), node.size.height.toFloat()))
+                            onBoundsChange(
+                                IntRect(
+                                    left = origin.x.roundToInt(),
+                                    top = origin.y.roundToInt(),
+                                    right = far.x.roundToInt(),
+                                    bottom = far.y.roundToInt(),
+                                ),
+                            )
+                        }
+                    } else {
+                        Modifier
+                    },
+                )
                 .clip(shape)
                 .background(fieldBackground)
                 .border(1.dp, borderColor, shape)

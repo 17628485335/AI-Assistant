@@ -1,0 +1,206 @@
+package com.example.core.agent.orchestrator
+
+import com.example.core.agent.Agent
+import com.example.core.agent.AgentResult
+import com.example.core.agent.AgentStreamEvent
+import com.example.core.agent.DispatchPolicy
+import com.example.core.agent.PlanApproval
+import com.example.core.agent.PlanSnapshot
+import com.example.core.agent.subagent.SubAgentContext
+import com.example.core.agent.subagent.SubAgentSession
+import com.example.core.agent.subagent.SubAgentType
+import com.example.core.message.Message
+import com.example.core.message.Role
+import com.example.core.tool.ToolSpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+
+/**
+ * Plan 模式的 [Agent]：把 [PlanAndExecuteOrchestrator] 包成与主对话同一套接口。
+ *
+ * 为什么要这一层：UI 只认 [Agent]（`runStream` 出 [AgentStreamEvent]），而编排器是
+ * 「跑一张图、返回一个结果」的一次性调用。两者之间需要有人把节点内部的事件转出去、
+ * 把图的结果收成 [AgentResult]，否则 UI 就得为 Plan 模式写第二套渲染。
+ *
+ * 事件透传而不是重新发明：Plan 模式下用户看到的仍是「思考 / 正文 / 工具卡片」，
+ * 与 Craft 模式完全一致。唯一的例外是计划：它由 [PlanAndExecuteState] 维护，
+ * 子代理拿不到 `todo_write`，消息流里没有那张工具卡，所以计划正文与审批状态
+ * 单独用 [AgentStreamEvent.PlanUpdated] / [AgentStreamEvent.PlanStateChanged] 报给界面。
+ *
+ * @param context 子代理资源，三个节点共用。
+ * @param state 本次运行的状态；由调用方按会话创建，便于恢复进度。
+ * @param onPlanChanged 计划状态变化后的回调，由调用方负责落盘；与 `ReActAgent` 同一口径。
+ */
+class PlanAndExecuteAgent(
+    private val context: SubAgentContext,
+    private val state: PlanAndExecuteState = PlanAndExecuteState(),
+    private val maxSteps: Int = DEFAULT_MAX_STEPS,
+    private val onPlanChanged: (PlanSnapshot) -> Unit = {},
+) : Agent {
+
+    /** 用户点停止时置位；sink 与节点循环都会检查它，命中即中断。 */
+    @Volatile
+    private var canceled: Boolean = false
+
+    /** 当前这一轮 worker 的 Job；只有它被取消，正在跑的节点才会真的停下。 */
+    @Volatile
+    private var worker: Job? = null
+
+    /**
+     * 当前正在跑的子代理会话；取消时转给它。
+     *
+     * 节点里一次 `session.stream()` 可能卡在等首个 token 上几十秒，
+     * 外层协程的取消打断不了那个 `runBlocking`，只能让会话自己去关流。
+     */
+    @Volatile
+    private var activeSession: SubAgentSession? = null
+
+    override fun cancel() {
+        canceled = true
+        // 两条路都要走：Job.cancel 让协程在下一个挂起点退出，
+        // 会话取消把阻塞在 socket 读上的那一轮叫醒。
+        activeSession?.cancel()
+        worker?.cancel()
+    }
+
+    /**
+     * Plan 模式的工具声明由各节点自己的子代理下发，主 flow 不重复声明。
+     *
+     * 但返回空表会让界面低估上下文用量：执行节点的工具表是整份发出去的，
+     * 少算这几千 token 会让进度环显示得比实际宽松。这里按执行子代理的类型报一份。
+     */
+    override fun toolSpecs(): List<ToolSpec> = context.toolsFor(SubAgentType.EXECUTOR).map { it.spec }
+
+    override fun setDispatchPolicy(policy: DispatchPolicy) {
+        // 派发由编排器按节点决定（plan / execute / replan 各用各的子代理类型），
+        // 外部策略在这里没有意义。
+    }
+
+    override fun run(userInput: String, initialContext: List<Message>, onToken: (String) -> Unit): AgentResult =
+        run(initialContext + Message.user(userInput), onToken)
+
+    override fun run(messages: List<Message>, onToken: (String) -> Unit): AgentResult {
+        var result: AgentResult? = null
+        runBlocking {
+            runStream(messages).collect { event ->
+                when (event) {
+                    is AgentStreamEvent.Token -> onToken(event.text)
+                    is AgentStreamEvent.Complete -> result = event.result
+                    else -> Unit
+                }
+            }
+        }
+        return result ?: AgentResult(messages.toList(), "", 0)
+    }
+
+    override fun runStream(userInput: String, initialContext: List<Message>): Flow<AgentStreamEvent> =
+        runStream(initialContext + Message.user(userInput))
+
+    /**
+     * 跑完整张图，把过程事件与最终结果转成 [AgentStreamEvent]。
+     *
+     * 最后一条 user 消息就是用户这一轮的请求：它被当作 `userGoal` 写进状态，
+     * 规划节点据此拆步骤。历史消息不传给子代理——子代理是独立上下文，
+     * 传进去只会让每个节点都为同一段历史付一遍 token。
+     *
+     * 图在独立协程里跑、事件经 [Channel] 边跑边发：一次 Plan 任务可能跨几十个工具调用，
+     * 攒到最后才吐意味着用户几分钟里看不到任何进展。
+     */
+    override fun runStream(messages: List<Message>): Flow<AgentStreamEvent> = flow {
+        canceled = false
+        val goal = messages.lastOrNull { it.role == Role.USER }?.content.orEmpty()
+        // 上一轮以「计划待确认」收尾时，用户这条消息就是对计划的回应：先解锁。
+        // 这一轮**不能** start()：那会把刚确认的计划清空，用户确认的清单就丢了。
+        // 仍从 plan 节点开跑：规划节点拿着现有计划与用户反馈决定原样执行还是改写
+        // （改写后的正文与已确认的不一致，会重新回到待确认，见 PlanAndExecuteState.applyPlan）。
+        val approving = state.approvePending()
+        if (approving) {
+            state.acceptFeedback(goal)
+            emit(AgentStreamEvent.PlanStateChanged(PlanApproval.APPROVED))
+            // 新的一轮开始时界面会清空上一轮的计划展示；这里立刻把它补回来。
+            emit(AgentStreamEvent.PlanUpdated(state.planItems))
+        } else {
+            state.start(goal)
+        }
+
+        val events = Channel<AgentStreamEvent>(Channel.UNLIMITED)
+        coroutineScope {
+            val job = launch(Dispatchers.IO) {
+                try {
+                    val orchestrator = PlanAndExecuteOrchestrator(
+                        state = state,
+                        context = context,
+                        sink = { event ->
+                            // 取消后不再转发：下游已不需要进展，继续塞只会积压。
+                            if (!canceled) events.trySend(event)
+                        },
+                        onSession = { session -> activeSession = session },
+                    )
+                    val result = orchestrator.run(maxSteps)
+                    // 计划状态落盘：重建 agent（改设置、重启 IDE）后要能恢复「待确认」与进度。
+                    runCatching { onPlanChanged(state.snapshot()) }
+                    events.send(
+                        AgentStreamEvent.Complete(
+                            AgentResult(
+                                messages = messages.toList(),
+                                answer = result.answer,
+                                steps = result.trace.size,
+                                stopReason = if (result.truncated) TRUNCATED_REASON else null,
+                            ),
+                        ),
+                    )
+                } catch (cancel: CancellationException) {
+                    // 取消也要收尾：否则 UI 会一直停在「生成中」，用户只能再点一次停止。
+                    // 这里用 trySend 而不是 send：通道可能已随协程取消而关闭。
+                    events.trySend(
+                        AgentStreamEvent.Complete(
+                            AgentResult(
+                                messages = messages.toList(),
+                                answer = "",
+                                steps = 0,
+                                stopReason = CANCELED_REASON,
+                            ),
+                        ),
+                    )
+                    throw cancel
+                } catch (failure: Exception) {
+                    // 节点异常同样要收尾，理由同上。
+                    events.trySend(
+                        AgentStreamEvent.Complete(
+                            AgentResult(
+                                messages = messages.toList(),
+                                answer = "Plan 执行失败：${failure.message}",
+                                steps = 0,
+                                stopReason = FAILED_REASON,
+                            ),
+                        ),
+                    )
+                } finally {
+                    events.close()
+                }
+            }
+            worker = job
+            try {
+                for (event in events) emit(event)
+            } finally {
+                worker = null
+                job.cancel()
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private companion object {
+        const val DEFAULT_MAX_STEPS = 50
+        const val TRUNCATED_REASON = "达到图步数上限"
+        const val CANCELED_REASON = "本轮已取消"
+        const val FAILED_REASON = "Plan 执行失败"
+    }
+}

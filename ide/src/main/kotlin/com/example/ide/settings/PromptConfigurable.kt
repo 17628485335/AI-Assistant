@@ -288,7 +288,7 @@ private fun PromptPage(page: PromptPageState) {
         HintText(
             "turn_context 不落盘、不可编辑：每轮对话开始时由程序根据当前时间、工程与" +
                 "上下文预算动态生成，下面的预览即当前环境下的实际内容。" +
-                "其中 Git Branch / Dirty Files 需要工程位于 git 仓库内，" +
+                "其中 Git Branch 需要工程位于 git 仓库内，" +
                 "Mentioned Files 只在提问里用 @ 引用文件时才出现（预览无输入，因此不含该项）。",
         )
         Spacer(Modifier.height(6.dp))
@@ -372,7 +372,7 @@ private fun describeRulesFile(path: String): String {
 }
 
 /**
- * 完整示例：包含当前环境里可能缺失的 Git Branch / Dirty Files、Mentioned Files 与 Long-term Memory，
+ * 完整示例：包含当前环境里可能缺失的 Git Branch、Mentioned Files 与 Long-term Memory，
  * 用于说明字段顺序与取值格式，与实际生成结果无关。
  *
  * Diagnostics Caveat / First Step Strategy 只在「无法解析符号」类诊断存在时出现，
@@ -385,9 +385,6 @@ private val TurnContextExample = """
     - OS / Shell: macOS 15.6 / zsh
     - Date: 2026-11-29
     - Git Branch: main (2 modified files)
-    - Dirty Files:
-      - ide/src/main/kotlin/com/example/ide/chat/ChatComposePanel.kt
-      - ide/src/main/kotlin/com/example/ide/context/TurnContextBuilder.kt
     - Project SDK / Build: Java 21 (Gradle)
     - Active File: ide/src/main/kotlin/com/example/ide/chat/ChatComposePanel.kt (Line 516)
     - Diagnostics in Active File:

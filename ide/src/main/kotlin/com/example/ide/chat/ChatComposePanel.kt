@@ -4700,9 +4700,11 @@ private fun SessionTabs(model: ChatModel) {
                             text = tabTitle(session.title),
                             style = TextStyle(
                                 fontSize = 12.sp,
-                                // 当前页用强调色，其余用次要色：即使色弱或主题把强调色压得很淡，
-                                // 「一行里只有一个是亮的」也比单纯的字重更容易定位。
-                                color = if (selected) accentColor else textMuted,
+                                // 选中态已经由强调色底 + 描边表达，标题再用强调色会和底色糊在一起：
+                                // 浅色主题下蓝字压蓝底、深色主题下更明显。
+                                // 这里让选中项用正文色加粗、未选中项退到次要色，
+                                // 「深底亮字」的对比比「同色系叠同色系」更清楚，也和 IDE 自己的标签页一致。
+                                color = if (selected) textPrimary else textMuted,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                             ),
                             // 标题来自模型自动生成（≤15 字）：单行显示，超长省略，不把标签撑变形。
@@ -9932,10 +9934,12 @@ private class BesideRowPositionProvider(private val row: IntRect) : PopupPositio
 }
 
 /**
- * 模型下拉的二级浮层：显示 [profile] 的生效上下文窗口，并可直接编辑。
+ * 模型下拉的二级浮层：列出可选的上下文档位，档位范围由设置页里的上下文大小决定。
  *
- * 「0 = 跟随全局」是刻意的默认：旧配置没有每模型字段，显示与修改都必须能在
- * 「沿用全局」和「单独设置」之间来回，否则用户改一下就把全局值固化成这个模型的了。
+ * 不提供手输框：这一层只是「在当前模型的窗口内挑一档」，
+ * 真正的窗口大小在设置 - 模型设置里维护，两处并存会让用户不知道该信哪个。
+ * 「0 = 跟随全局」是刻意的默认：旧配置没有每模型字段，
+ * 未单独设置时选中「等于全局值」的那一档，并在底部注明来源。
  */
 @Composable
 private fun ContextLengthPanel(
@@ -9944,85 +9948,64 @@ private fun ContextLengthPanel(
     onChanged: (LlmSettings.ModelProfile, Int) -> Unit,
 ) {
     val effective = if (profile.contextLength > 0) profile.contextLength else fallback
-    // 编辑框里的文字跟着模型走：换了悬停项就重置成该模型当前的千位数。
-    var text by remember(profile) { mutableStateOf(contextLengthInKLabel(effective)) }
-    var focused by remember { mutableStateOf(false) }
+    // 选中态按生效值判定：未单独设置时等同于选中了全局那一档。
+    val selectedTokens = effective
     val shape = RoundedCornerShape(10.dp)
     Column(
         Modifier
             // 与下拉本体同一套外形：10dp 圆角、1dp 主题边框、8dp 阴影。
-            .width(168.dp)
+            .width(180.dp)
             .shadow(elevation = 8.dp, shape = shape, clip = false)
             .clip(shape)
             .background(fieldBackground)
             .border(1.dp, borderColor, shape)
             .padding(horizontal = 10.dp, vertical = 8.dp),
-) {
+    ) {
         BasicText("上下文大小", style = TextStyle(fontSize = 11.sp, color = textMuted))
         Spacer(Modifier.height(6.dp))
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .background(rowHoverColor.copy(alpha = 0.5f))
-                .border(1.dp, if (focused) accentColor else borderColor, RoundedCornerShape(6.dp))
-                .padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            BasicTextField(
-                value = text,
-                onValueChange = { input ->
-                    // 只接受数字：单位固定 K，写成「256k」之类的自由文本没法稳定解析。
-                    val digits = input.filter { it.isDigit() }.take(7)
-                    text = digits
-                    val k = digits.toIntOrNull()
-                    if (k != null && k > 0) onChanged(profile, k * 1000)
-                },
-                singleLine = true,
-                textStyle = TextStyle(fontSize = 13.sp, color = textPrimary),
-                cursorBrush = SolidColor(accentColor),
-                modifier = Modifier.weight(1f).onFocusChanged { focused = it.isFocused },
-            )
-            BasicText("K", style = TextStyle(fontSize = 11.sp, color = textMuted))
-        }
-        Spacer(Modifier.height(8.dp))
-        // 预设档位：以模型设置里填的窗口为上限，标出不超过它的常用档。
-        // 超出上限的档位直接不出现——选了服务端也不收，不如不给这个选项。
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            contextLengthPresets(effective).forEach { tokens ->
-                val selected = tokens == profile.contextLength.takeIf { it > 0 }
-                val shape = RoundedCornerShape(5.dp)
-                Box(
+        // 档位上限取该模型的生效窗口，超出上限的档直接不出现——
+        // 选了服务端也不收，不如不给这个选项。
+        Column(Modifier.fillMaxWidth()) {
+            contextLengthPresets(effective).forEachIndexed { index, tokens ->
+                if (index > 0) Spacer(Modifier.height(4.dp))
+                val selected = tokens == selectedTokens
+                val rowShape = RoundedCornerShape(6.dp)
+                Row(
                     Modifier
-                        .weight(1f)
-                        .clip(shape)
+                        .fillMaxWidth()
+                        .clip(rowShape)
                         .background(if (selected) accentColor.copy(alpha = 0.12f) else Color.Transparent)
                         .border(
                             1.dp,
                             if (selected) accentColor.copy(alpha = 0.5f) else borderColor,
-                            shape,
+                            rowShape,
                         )
                         .clickable { onChanged(profile, tokens) }
-                        .padding(vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     BasicText(
                         text = formatContextLength(tokens),
                         style = TextStyle(
-                            fontSize = 11.sp,
+                            fontSize = 12.sp,
                             color = if (selected) accentColor else textPrimary,
                             fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
                         ),
+                        modifier = Modifier.weight(1f),
                     )
+                    if (selected) {
+                        SvgGlyph(ActionIcons.CHECK, 12.dp, accentColor)
+                    }
                 }
             }
         }
         Spacer(Modifier.height(6.dp))
         BasicText(
-            text = if (profile.contextLength > 0) "已单独设置" else "跟随全局 ${contextLengthInKLabel(fallback)}K",
+            text = if (profile.contextLength > 0) {
+                "该模型已单独设置"
+            } else {
+                "跟随设置中的 ${contextLengthInKLabel(fallback)}K"
+            },
             style = TextStyle(fontSize = 10.sp, color = textMuted),
         )
     }

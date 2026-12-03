@@ -20,6 +20,15 @@ sealed interface AgentStreamEvent {
         /** 工具元信息里声明的 SVG 图标，UI 可直接渲染。 */
         val icon: String = "",
     ) : AgentStreamEvent
+    /**
+     * 一条 `run_command` 被宿主判成危险命令，执行前先请用户拍板。
+     *
+     * 与 [ToolCallStarted] / [ToolExecuted] 分开：那两条是「已经在执行 / 执行完了」，
+     * 而这张卡出现时进程一定还没启动。UI 必须在 [CommandApprovalRequest.id] 上把
+     * 用户的决定送回 `Agent.setCommandApprovalHandler`，否则这一轮会一直挂在这里。
+     */
+    data class CommandApprovalRequested(val request: CommandApprovalRequest) : AgentStreamEvent
+
     data class ToolExecuted(
         val name: String,
         val content: String,

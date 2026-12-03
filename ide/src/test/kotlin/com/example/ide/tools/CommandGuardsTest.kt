@@ -139,4 +139,45 @@ class CommandGuardsTest {
         assertTrue(message.contains("executor"))
         assertTrue(message.contains("mvn clean package"))
     }
+
+    /**
+     * 危险命令要先问用户。判据看参数而不是只看程序名：
+     * `git status` / `./gradlew test` 直接跑，`git reset --hard` / `clean` 必须弹卡。
+     */
+    @Test
+    fun `dangerous commands ask for approval`() {
+        listOf(
+            "rm -rf build",
+            "rmdir old",
+            "kill 1234",
+            "find . -delete",
+            "git clean -fd",
+            "git reset --hard HEAD~1",
+            "git checkout -- src/Main.java",
+            "git push --force origin main",
+            "npm uninstall lodash",
+            "./gradlew clean build",
+            "unzip -o dist.zip -d out",
+            "bash -lc \"rm -rf build\"",
+        ).forEach { command ->
+            assertNotNull(CommandGuards.dangerousReason(command), "应先确认：$command")
+        }
+    }
+
+    @Test
+    fun `safe and hard blocked commands do not show an approval card`() {
+        listOf(
+            "ls -la",
+            "git status -s",
+            "git log --oneline -5",
+            "./gradlew test",
+            "mvn -q compile",
+            "grep -rn TODO src",
+            // 硬禁命令直接失败，画一张「允许就能跑」的卡会误导用户。
+            "sudo rm -rf /",
+            "shutdown -h now",
+        ).forEach { command ->
+            assertNull(CommandGuards.dangerousReason(command), "不应弹审批卡：$command")
+        }
+    }
 }

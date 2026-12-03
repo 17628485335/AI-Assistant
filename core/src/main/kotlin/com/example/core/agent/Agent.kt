@@ -26,6 +26,14 @@ interface Agent {
     fun setDispatchPolicy(policy: DispatchPolicy) {}
 
     /**
+     * 安装本轮危险命令的审批通道；null = 移除。
+     *
+     * 默认空实现：不执行 shell 的 Agent（测试替身、纯规划节点）不需要它。
+     * 真实实现必须在每次请求前重装，并在收尾时摘掉——见 [CommandApprovalHandler]。
+     */
+    fun setCommandApprovalHandler(handler: CommandApprovalHandler?) {}
+
+    /**
      * 让当前这一轮尽快停下。
      *
      * 默认空实现：不持有外部连接的 Agent（测试替身）无需实现。

@@ -14,6 +14,40 @@ internal object CommandGuards {
     val BLOCKED_COMMANDS = setOf("sudo", "shutdown", "reboot", "mkfs", "diskutil")
 
     /**
+     * 命中即要先给用户看卡片的命令，按程序名判定。
+     *
+     * 与 [BLOCKED_COMMANDS] 的区别：那一条是「没有允许按钮」，这里是「点允许就能跑这一条」。
+     * 判据只管「会不会删东西 / 覆盖东西 / 杀进程」，构建与测试照常放行——
+     * 把 `./gradlew test` 也拿去问用户，审批很快就退化成一路回车。
+     */
+    private val APPROVAL_COMMANDS = mapOf(
+        "rm" to "删除文件或目录",
+        "rmdir" to "删除目录",
+        "unlink" to "删除文件",
+        "shred" to "不可逆地擦除文件",
+        "dd" to "直接写磁盘或覆盖文件",
+        "kill" to "结束进程",
+        "pkill" to "按名字结束进程",
+        "killall" to "按名字结束进程",
+        "chmod" to "修改文件权限",
+        "chown" to "修改文件归属",
+        "launchctl" to "修改系统服务",
+        "systemctl" to "修改系统服务",
+        "diskutil" to "修改磁盘",
+    )
+
+    /** `git` 里会丢掉工作区内容或改写历史的子命令。 */
+    private val DESTRUCTIVE_GIT_COMMANDS = setOf(
+        "clean", "reset", "checkout", "restore", "rebase", "push", "branch",
+    )
+
+    /** 包管理器里会卸载软件包的子命令。 */
+    private val UNINSTALL_ARGS = setOf("uninstall", "remove", "purge", "rm", "erase")
+
+    /** 会覆盖既有文件的解压 / 归档参数。 */
+    private val OVERWRITE_ARGS = setOf("-o", "--overwrite", "x", "xf", "xvf")
+
+    /**
      * 只读子代理（explorer）可以执行的命令。
      *
      * 为什么不干脆禁掉 shell：explorer 的工具表里连 `run_command` 都没有时，「扫整个项目」
@@ -91,6 +125,74 @@ internal object CommandGuards {
             if (args.any { it in OUTPUT_ARGS || it.startsWith("--output=") }) return readOnlyRefusal(tokens)
         }
         return null
+    }
+
+    /**
+     * 危险命令判据：返回 null = 直接执行；返回文本 = 先弹卡片问用户。
+     *
+     * 与 [readOnlyViolation] 分开是刻意的：只读守卫回答「explorer 能不能跑」，
+     * 这里回答「任何模式下要不要先问一句」。只读命令一定不危险，但危险命令未必是
+     * 只读白名单之外——`chmod` 对 explorer 是拒绝，对主对话则应该是「问过再跑」。
+     * 判据看参数而不只看程序名：`git status` 放行，`git reset --hard` 要问。
+     */
+    fun dangerousReason(command: String): String? = dangerousReason(command, depth = 0)
+
+    private fun dangerousReason(command: String, depth: Int): String? {
+        val tokens = tokenize(command)
+        val program = tokens.firstOrNull()?.substringAfterLast('/')?.lowercase() ?: return null
+        val args = tokens.drop(1)
+        // shell 包装不能成为后门：里面的每一段脚本都按同一套判据递归检查。
+        if (program in SHELL_WRAPPERS) {
+            if (depth >= MAX_WRAPPER_DEPTH) return "shell 包装层数过深，无法确认会执行什么"
+            val flagIndex = args.indexOfFirst { it.startsWith("-") && 'c' in it.drop(1) }
+            val script = if (flagIndex >= 0) args.drop(flagIndex + 1) else args
+            val parts = splitShellScript(script.joinToString(" ").trim()) ?: return "脚本里有无法逐条判定的写法"
+            parts.firstNotNullOfOrNull { part ->
+                dangerousReason(part, depth + 1)?.let { reason -> "shell 包装内的命令会$reason" }
+            }?.let { return it }
+            return null
+        }
+        // 硬禁命令由 RunCommandTool 直接拒，不再画一张「允许就能跑」的假卡片。
+        if (program in BLOCKED_COMMANDS) return null
+        APPROVAL_COMMANDS[program]?.let { return it }
+        if (program == "find" && args.any { it in FIND_WRITE_ARGS }) {
+            return "find 的删除或执行参数会改动文件"
+        }
+        if ((program == "sort" || program == "tree") && args.any { it in OUTPUT_ARGS }) {
+            return "命令会把结果写到文件里"
+        }
+        when (program) {
+            "git" -> gitDanger(args)?.let { return it }
+            "npm", "npmw", "pnpm", "yarn", "brew", "pip", "pip3", "apt", "apt-get", "yum" -> {
+                if (args.any { it in UNINSTALL_ARGS }) return "卸载软件包会改动环境"
+            }
+            "gradle", "gradlew", "mvn", "mvnw" -> {
+                if ("clean" in args) return "clean 会删除构建产物"
+            }
+            "unzip", "tar", "jar" -> {
+                if (args.any { it in OVERWRITE_ARGS }) return "解压会覆盖已有文件"
+            }
+        }
+        return null
+    }
+
+    /** `git` 的危险子命令：只读查看与本地提交都不问，会丢内容 / 改历史的才问。 */
+    private fun gitDanger(args: List<String>): String? {
+        val sub = args.dropWhile { it.startsWith("-") }.firstOrNull()?.lowercase() ?: return null
+        if (sub !in DESTRUCTIVE_GIT_COMMANDS) return null
+        return when (sub) {
+            "clean" -> "git clean 会删除未跟踪的文件"
+            "reset" -> if ("--hard" in args) "git reset --hard 会丢弃工作区改动" else null
+            "checkout", "restore" -> "git $sub 会覆盖工作区文件"
+            "rebase" -> "git rebase 会改写提交历史"
+            "push" -> if ("--force" in args || args.any { it.startsWith("--force-with-lease") } || "-f" in args) {
+                "git push --force 会覆盖远端提交"
+            } else {
+                null
+            }
+            "branch" -> if ("-D" in args || "--delete" in args) "git branch -D 会删除分支" else null
+            else -> null
+        }
     }
 
     /**

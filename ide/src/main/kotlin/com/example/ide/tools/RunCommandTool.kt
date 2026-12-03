@@ -51,8 +51,10 @@ class RunCommandTool(private val project: Project) {
         // 把 class/jar 原样吐出来（unzip -p xxx.class、xxd/od/strings 指向 jar）同理：
         // 输出是乱码，模型读不懂，只会用同一命令反复重试。
         binaryDumpHint(tokens)?.let { throw ToolFailure(it) }
-        if (tokens.first().lowercase() in CommandGuards.BLOCKED_COMMANDS) {
-            throw ToolFailure("出于安全原因禁止执行: ${tokens.first()}")
+        // 与守卫判据同一口径：绝对路径（/usr/bin/sudo）也不能绕过硬禁名单。
+        val program = tokens.first().substringAfterLast('/').lowercase()
+        if (program in CommandGuards.BLOCKED_COMMANDS) {
+            throw ToolFailure("出于安全原因禁止执行: $program")
         }
 
         val dir = ToolPaths.resolveDirectory(project, cwd, ".")

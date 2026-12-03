@@ -177,6 +177,9 @@ class AgentPoolService(private val project: Project) : Disposable {
                 // 同一批里多条命令能否并发，取决于它们是不是只读：判据与子代理的守卫是同一份规则，
                 // 免得「主对话认为可并发、子代理却拒执行」两套口径。
                 readOnlyCommandGuard = CommandGuards::readOnlyViolation,
+                // 危险命令不是在工具层直接拒，而是在执行前交给界面问用户一次。
+                // 判据与只读守卫同源，只是回答的问题不同（见 CommandGuards.dangerousReason）。
+                dangerousCommandGuard = CommandGuards::dangerousReason,
                 initialPlan = sessionId?.let { loadPlan(store, it) },
                 onPlanChanged = { snapshot ->
                     // 回调在 agent 线程上、频率等于“计划变化次数”（每步一次），

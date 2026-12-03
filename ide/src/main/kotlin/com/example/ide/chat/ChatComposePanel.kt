@@ -4641,7 +4641,24 @@ private fun SessionTabs(model: ChatModel) {
                             // 免得像素级省略在字符截断之后又咬掉一格。
                             .widthIn(max = 150.dp)
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (selected) cardBackground else Color.Transparent)
+                            // 选中态不能只靠字重：12sp 的 SemiBold 在深色主题下几乎看不出差别，
+                            // 而 cardBackground 与 panelBackground 只差一点灰，整排标签看起来一样重。
+                            // 同时给三样东西——淡淡的强调色底、一圈强调色描边、强调色文字，
+                            // 任何主题下都能一眼分出当前页；未选中项用次要文字色退到背景里。
+                            .background(
+                                if (selected) accentColor.copy(alpha = 0.14f) else Color.Transparent,
+                            )
+                            .then(
+                                if (selected) {
+                                    Modifier.border(
+                                        width = 1.dp,
+                                        color = accentColor.copy(alpha = 0.55f),
+                                        shape = RoundedCornerShape(6.dp),
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
                             // 右键先切到该标签页，再在标签下方弹出菜单（重命名 / 重新生成标题 / 关闭）。
                             .pointerInput(index, model.sessions.size) {
                                 awaitPointerEventScope {
@@ -4683,8 +4700,10 @@ private fun SessionTabs(model: ChatModel) {
                             text = tabTitle(session.title),
                             style = TextStyle(
                                 fontSize = 12.sp,
-                                color = textPrimary,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                // 当前页用强调色，其余用次要色：即使色弱或主题把强调色压得很淡，
+                                // 「一行里只有一个是亮的」也比单纯的字重更容易定位。
+                                color = if (selected) accentColor else textMuted,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                             ),
                             // 标题来自模型自动生成（≤15 字）：单行显示，超长省略，不把标签撑变形。
                             // 不再给固定宽度上限：由整行限制总宽，短标题时 × 就能紧跟标题。

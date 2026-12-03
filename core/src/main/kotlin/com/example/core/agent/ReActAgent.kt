@@ -42,11 +42,14 @@ class ReActAgent(
     /** 软上限：到这一步先注入「请收敛」提示，不强制结束；应小于等于 [maxSteps]。 */
     softSteps: Int? = null,
     /**
-     * 到软上限后收窄工具表：只留精读类工具，不再放行「扩范围」的那几个。
+     * 到软上限后关闭「扩范围」的调用：只留精读类工具，不再放行那几个。
+     *
+     * 工具**声明**始终是整份（前缀缓存要求逐字节稳定，见 [requestTools]），关闭发生在执行层
+     * （见 [enforceNarrowedGate]）：调用照旧发出，但直接回执「本轮不执行」。
      *
      * 只给子代理用（explorer 12 步、软上限 8）：「请收敛」这句话对它是背景音，实测它会把
      * 剩下的步数继续花在 search / find 上，到硬上限被截断，十几步读到的入口只剩一段残报告。
-     * 收窄工具表是它读得懂的信号：想再扩范围就没有工具可用，只能把已读到的东西写成结论。
+     * 关闭扩范围是它读得懂的信号：想再扩范围只会拿到回执，只能把已读到的东西写成结论。
      */
     private val convergeAfterSoftSteps: Boolean = false,
     /** true = Chat 模式：只读工具可用，写入/执行类工具直接拒绝，而不是靠提示词自觉。 */
@@ -60,6 +63,19 @@ class ReActAgent(
      * 真正的命令级判定在派发方：工具被包装成「先校验再执行」（见 `SubAgentContext`）。
      */
     private val readOnlyShell: Boolean = false,
+
+    /**
+     * 「这条 `run_command` 是不是只读」的判据，由宿主注入（core 不知道具体平台的命令集）。
+     *
+     * 只用于判断**同一批里能不能并发**：`run_command` 不在 [READ_ONLY_TOOLS] 里——它完全可能
+     * 是构建、写文件——所以整批包含命令时，以前一律串行。
+     * 实测一次「打包插件」任务里，每一轮都是 2~3 条互不相关的命令（列目录、看 zip、查产物），
+     * 串行等于把等待时间叠加：单条 5 秒，一轮就多等十几秒。
+     *
+     * 保守起来按「全部只读才并发」：判据缺失、或任一条被判成非只读，就照旧串行——
+     * 两个写命令并发互相覆盖，比多等几秒贵得多。
+     */
+    private val readOnlyCommandGuard: ((String) -> String?)? = null,
     /**
      * 上次会话结束时的编排状态，由会话层落盘、重建 agent 时传回。
      *
@@ -282,7 +298,7 @@ class ReActAgent(
             // 收尾轮：只允许再要一次总结，不再执行任何工具。
             // 提示只作用于本次请求，不写入对话历史；它挂在这份请求的最后一条消息尾部（见 [requestWithHint]）。
             val finalRound = forceSummary || (stepLimit != null && steps >= stepLimit)
-            // 子代理到软上限后收窄工具表：不是「劝它收敛」，而是拿掉扩范围的手段。
+            // 子代理到软上限后关闭扩范围手段：不是「劝它收敛」，而是让这类调用拿不到结果（见 enforceNarrowedGate）。
             val narrowed = convergeAfterSoftSteps && hintStep != null && steps >= hintStep
             val hint = when {
                 forceSummary -> FORCE_SUMMARY_HINT
@@ -310,8 +326,9 @@ class ReActAgent(
             var response: LlmResponse? = null
             // 收尾轮从协议层就拿掉工具表：提示词只能「劝」，而实测模型会一边说「信息够了」
             // 一边继续要 search_code / read_file，正文为空——这一轮的正文就是交出去的结论。
-            // 简单任务同理：本轮不授予派发时，`dispatch_subagent` 从声明里直接消失——模型想派也派不了。
-            val requestTools = if (finalRound) emptyList<ToolSpec>() else effectiveTools(narrowed).map { it.spec }
+            // 其余各步一律发**整份**工具表：tools 排在 prompt 最前面，声明一变整段前缀缓存就作废
+            //（Anthropic 下 system 与 tools 都在 messages 之前）。派发禁用与软上限收敛都走执行层。
+            val requestTools = if (finalRound) emptyList<ToolSpec>() else tools.map { it.spec }
             chatStream(request, requestTools).collect { event ->
                 // 同一轮里取消也要立刻生效：模型正在持续吐 token 时，收集端每一段都能止损。
                 checkCanceled()
@@ -430,6 +447,12 @@ class ReActAgent(
             // 派发闸门：同一批里只放行一个子代理（见 [enforceDispatchGate]）。
             enforceDispatchGate(toolCalls, pending, results)
 
+            // 派发禁用：简单任务这一轮没有授予派发，工具虽已声明但调用一律不执行（见 [enforceWithheldDispatchGate]）。
+            enforceWithheldDispatchGate(toolCalls, pending, results)
+
+            // 收敛闸门：子代理到软上限后，扩范围类工具虽仍在声明里，但不再执行（见 [enforceNarrowedGate]）。
+            enforceNarrowedGate(narrowed, toolCalls, pending, results)
+
             // 计划闸门：本轮 todo_write 写出了更大的计划时，丢掉同一批里的写类调用。
             enforcePlanGate(toolCalls, pending, results)
 
@@ -465,7 +488,9 @@ class ReActAgent(
                 }
                 // 只读且互不干扰的工具之间没有先后依赖，一次调用多个时并发执行，缩短往返；
                 // 写类工具仍按模型给出的顺序串行执行，避免后一个覆盖前一个的结果。
-                val computed = if (pending.size > 1 && pending.all { toolCalls[it].name in PARALLEL_SAFE_TOOLS }) {
+                // `run_command` 的只读身份由宿主判据逐条确认（见 [readOnlyCommandGuard]）：
+                // 它不在 [READ_ONLY_TOOLS] 里，没有这层判断时同一批命令只能一条条等。
+                val computed = if (pending.size > 1 && pending.all { isParallelSafe(toolCalls[it]) }) {
                     coroutineScope {
                         pending.map { i -> async { runTool(toolCalls[i]) } }.awaitAll()
                     }
@@ -724,30 +749,11 @@ class ReActAgent(
     }.flowOn(Dispatchers.IO)
 
     /**
-     * 本轮真正发给模型的工具表。
+     * 界面发请求前估算上下文用量：与实际发出的声明一致。
      *
-     * 两处裁剪都在这里：简单任务拿掉 `dispatch_subagent`（见 [DispatchPolicy]），
-     * 子代理到软上限后拿掉「扩范围」的那几个（见 [convergeAfterSoftSteps]）。
-     * 只影响协议层声明，不动 [tools]：执行层白名单与写缓存仍然按完整工具表算。
+     * 声明恒为整份 [tools]，不随派发策略或软上限收敛而变——见 [requestTools] 处关于前缀缓存的说明。
      */
-    private fun effectiveTools(narrowed: Boolean = false): List<Tool> {
-        val forbidDispatch = dispatchPolicy == DispatchPolicy.FORBIDDEN
-        if (!forbidDispatch && !narrowed) return tools
-        return tools.filter { tool ->
-            when {
-                forbidDispatch && tool.spec.name == DISPATCH_SUBAGENT_TOOL -> false
-                narrowed && tool.spec.name in EXPAND_TOOLS -> false
-                else -> true
-            }
-        }
-    }
-
-    /**
-     * 界面发请求前估算上下文用量：必须与实际发出的声明一致（见 [effectiveTools]）。
-     *
-     * 声明少一个工具时预估也要少——否则简单任务显示的开销会比真实发出量高一截。
-     */
-    override fun toolSpecs(): List<ToolSpec> = effectiveTools().map { it.spec }
+    override fun toolSpecs(): List<ToolSpec> = tools.map { it.spec }
 
     /**
      * 子代理报告里提到的文件名（小写）。
@@ -771,7 +777,7 @@ class ReActAgent(
      *
      * 缓存在实例上：agent 被 AgentPoolService 复用，工具表在生命周期内不变，
      * 而估算要跑一遍三十多个工具的完整 schema，不能每步都算。
-     * 按完整工具表估算（不随 [effectiveTools] 变小）：这是上界，偏大的方向误把预算算小，只会更早摘要。
+     * 按完整工具表估算（声明恒为整表，不做收窄）：这是上界，偏大的方向误把预算算小，只会更早摘要。
      */
     private val toolSchemaTokenCost: Int by lazy { toolSchemaTokens() }
 
@@ -954,6 +960,54 @@ class ReActAgent(
     }
 
     /**
+     * 收敛闸门：子代理到软上限后不再执行「扩范围」类工具。
+     *
+     * 为什么不在协议层删声明：tools 排在 prompt 最前面，删一个工具就让整段前缀缓存作废，
+     * 每收窄一次都要为全部历史重付一次 prefill；而硬删声明本身也拦不住「模型按历史原样重试」。
+     * 拦在执行层效果相同——调用回来的是回执，它读得懂「这条不再执行」。
+     *
+     * 与 [enforceScanGate] 的分工：那道管主对话自己扫仓库的次数；这道只对
+     * `convergeAfterSoftSteps` 的子代理生效，拿掉的是「找东西」而不是「看东西」（见 [EXPAND_TOOLS]）。
+     */
+    private fun enforceNarrowedGate(
+        narrowed: Boolean,
+        toolCalls: List<ToolCall>,
+        pending: MutableList<Int>,
+        results: Array<ToolResult?>,
+    ) {
+        if (!narrowed) return
+        val iterator = pending.iterator()
+        while (iterator.hasNext()) {
+            val index = iterator.next()
+            if (toolCalls[index].name !in EXPAND_TOOLS) continue
+            iterator.remove()
+            // noNewInfo：回执不是观察，文案每步都一样，不声明会被当成「同一份输出重复」判成死循环。
+            results[index] = ToolResult(false, convergeNote(toolCalls[index].name), noNewInfo = true)
+        }
+    }
+
+    /**
+     * 派发禁用闸门：本轮判成单点任务时，`dispatch_subagent` 虽仍声明，但调用一律不执行。
+     *
+     * 声明保留是为了前缀缓存稳定（见 [requestTools]）；真正的门禁在执行层，
+     * 因此「按历史原样重试」的调用同样堵得住，与 [runTool] 里的兜底是同一口径。
+     */
+    private fun enforceWithheldDispatchGate(
+        toolCalls: List<ToolCall>,
+        pending: MutableList<Int>,
+        results: Array<ToolResult?>,
+    ) {
+        if (dispatchPolicy != DispatchPolicy.FORBIDDEN) return
+        val iterator = pending.iterator()
+        while (iterator.hasNext()) {
+            val index = iterator.next()
+            if (toolCalls[index].name != DISPATCH_SUBAGENT_TOOL) continue
+            iterator.remove()
+            results[index] = ToolResult(false, DISPATCH_WITHHELD_NOTE, noNewInfo = true)
+        }
+    }
+
+    /**
      * 一次派发会不会真的改文件。
      *
      * 只看子代理类型是否只读（[SubAgentType.readOnly]），不放行则交给计划闸门按写类处理：
@@ -1065,9 +1119,24 @@ class ReActAgent(
         return when (action.ifBlank { "status" }) {
             "diff" -> path.isEmpty()
             "status", "log" -> true
-            // branch 只回一行当前分支，扫不到仓库内容。
+// branch 只回一行当前分支，扫不到仓库内容。
             else -> false
         }
+    }
+
+    /**
+     * 这条调用能不能和同一批的其它调用并发执行。
+     *
+     * 默认沿用 [PARALLEL_SAFE_TOOLS]（只读 + 彼此无副作用）。`run_command` 是唯一的例外：
+     * 它既能跑 `ls` 也能跑 `gradle build`，所以身份不能由工具名决定，只能逐条问宿主判据
+     * （[readOnlyCommandGuard]）。判据缺失或返回拒绝原因时一律当作非只读，退回串行。
+     */
+    private fun isParallelSafe(call: ToolCall): Boolean {
+        if (call.name != RUN_COMMAND_TOOL) return call.name in PARALLEL_SAFE_TOOLS
+        val guard = readOnlyCommandGuard ?: return false
+        val command = argString(call.arguments, COMMAND_ARG)?.trim().orEmpty()
+        if (command.isEmpty()) return false
+        return runCatching { guard(command) }.getOrNull() == null
     }
 
     /**
@@ -1607,9 +1676,11 @@ class ReActAgent(
          */
         private val SCAN_TOOLS = setOf("search_code", "list_directory", "glob_files", "find_symbol")
 
-        /** shell 工具名，与 `RunCommandTool` 的 `@ToolMeta(name)` 保持一致。 */
+/** shell 工具名，与 `RunCommandTool` 的 `@ToolMeta(name)` 保持一致。 */
         private const val SHELL_TOOL = "run_command"
 
+        /** `run_command` 的命令参数名：与工具声明一致（见 `SubAgentContext.COMMAND_ARG`）。 */
+        private const val COMMAND_ARG = "command"
         /** git 工具名，与 `GitInfoTool` 的 `@ToolMeta(name)` 保持一致。 */
         private const val GIT_INFO_TOOL = "git_info"
 
@@ -1667,23 +1738,30 @@ class ReActAgent(
         /**
          * 简单任务里模型仍要派发的回执。
          *
-         * 工具声明里已经没有它（见 [effectiveTools]），这条是给「按历史原样重试」的口子堵死用的：
-         * 历史里留着上一轮的派发调用，模型会把它当成可选动作再试一次。
+* 工具声明里仍保留它（前缀缓存要求整表稳定），真正的门禁在执行层（见 [enforceWithheldDispatchGate]）；
+         * 这条回执专门堵「按历史原样重试」的口子：历史里留着上一轮的派发调用，模型会把它当成可选动作再试一次。
          */
         private const val DISPATCH_WITHHELD_NOTE =
             "本轮没有授予派发：这一问是单点范围（用户已把范围指到具体文件、类或行），" +
                 "直接在主对话里读完并回答即可；确实需要跨模块取证时，先说明为什么必须扩大范围。"
 
         /**
-         * 子代理到软上限后的收敛提示：与「收窄工具表」配套使用（见 [convergeAfterSoftSteps]）。
+         * 子代理到软上限后的收敛提示：与「执行层关闭扩范围工具」配套使用（见 [convergeAfterSoftSteps]）。
          *
          * 只劝不收工具时实测无效：它会把剩下的步数继续花在 search / find 上，到硬上限被截断，
          * 报告只剩半截。这一句告诉它「扩范围的手段已经没了」，免得把最后几步花在被拒的调用上。
+         *
+         * 工具声明仍留在请求里（前缀缓存要求整表逐字节稳定），真正不执行由 [enforceNarrowedGate] 保证。
          */
         private const val CONVERGE_HINT =
             "扩范围的工具已关闭（search / 目录 / glob / 符号 / shell 这一轮都不执行）：" +
                 "不要再试着扩大范围，剩下的步数只能用来精读已经定位到的文件。" +
                 "请在本轮按交付格式输出报告：已确认的写进正文，读不到的写「未能确认」。"
+
+        /** 收敛闸门执行后的回执：说明这条调用被拒的原因，以及剩下的步数该花在哪。 */
+        private fun convergeNote(name: String): String =
+            "本轮不执行 $name：已达到软上限，扩范围的工具已关闭。" +
+                "剩下的步数只能用来精读已经定位到的文件，按交付格式输出报告即可。"
 
         /** 派发之后主对话又亲自重读了子代理报过的文件：这一次派发的性价比很低。 */
         private const val DISPATCH_REREAD_HINT =
@@ -1927,9 +2005,14 @@ class ReActAgent(
          */
         private const val APPROVAL_CALL_ID = "plan-approval"
 
-        /** 兜底确认卡片的参数：与 `AskUserTool` 收到的 JSON 同形（question + options + recommended）。 */
+        /**
+         * 兜底确认卡片的参数：与 `AskUserTool` 收到的 JSON 同形（question + options）。
+         *
+         * 不带 `recommended`：推荐徽标只表示「模型认为哪一项更优」，而这张卡是框架在模型
+         * 没开口时补的，替它表态只会给用户一个没有依据的偏向；选项本身已经说明了两个方向。
+         */
         private fun approvalArguments(): String =
-            """{"question":"$APPROVAL_QUESTION","options":"$APPROVAL_OPTIONS","recommended":"1"}"""
+            """{"question":"$APPROVAL_QUESTION","options":"$APPROVAL_OPTIONS"}"""
 
 /**
          * 兜底确认卡片的工具结果正文。
@@ -1951,9 +2034,13 @@ class ReActAgent(
         private const val RESUME_QUESTION = "这份计划的步骤还没走完，继续吗？"
         private const val RESUME_OPTIONS = "继续执行|先停一下"
 
-        /** 「计划还没走完」卡片的参数：与 `AskUserTool` 收到的 JSON 同形（带推荐项）。 */
+        /**
+         * 「计划还没走完」卡片的参数：与 `AskUserTool` 收到的 JSON 同形（不带推荐项）。
+         *
+         * 与 [approvalArguments] 同一口径：「继续执行 / 先停一下」是用户的决定，不是框架的偏好。
+         */
         private fun resumeArguments(): String =
-            """{"question":"$RESUME_QUESTION","options":"$RESUME_OPTIONS","recommended":"1"}"""
+            """{"question":"$RESUME_QUESTION","options":"$RESUME_OPTIONS"}"""
 
         /** 「计划还没走完」卡片的工具结果正文：与 [approvalPrompt] 同一形状。 */
         private fun resumePrompt(): String =
@@ -2002,7 +2089,7 @@ class ReActAgent(
             "find_symbol", "file_outline", "find_references", "read_diagnostics",
             "web_search", "fetch_url", "git_info", "library_api", "read_log",
             "read_image", "call_hierarchy", "list_tests", "list_run_configurations",
-            "project_dependencies", "todo_write", "ask_user", DISPATCH_SUBAGENT_TOOL,
+            "project_dependencies", "archive_inspect", "todo_write", "ask_user", DISPATCH_SUBAGENT_TOOL,
         )
 
         /**
@@ -2020,6 +2107,7 @@ class ReActAgent(
         )
 
 /**
+         * 同一轮里可以并发执行、结果互不干扰的工具。
          * 同一轮里可以并发执行、结果互不干扰的工具。
          *
          * 与 [READ_ONLY_TOOLS] 分开：只读只是「不改文件」，不代表并发安全。

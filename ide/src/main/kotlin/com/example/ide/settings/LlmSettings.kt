@@ -110,6 +110,15 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
         var baseUrl: String = "https://api.openai.com/v1"
 
         /**
+         * 本模型的上下文窗口（token）。
+         *
+         * 0 表示「未单独设置」，一律回退到 [State.contextLength] 的全局值：
+         * 这样旧配置（没有这个字段）读出来仍然是原来那个窗口，迁移是零风险的；
+         * 一旦用户在模型下拉或设置页里改过，就只影响这一个模型。
+         */
+        var contextLength: Int = 0
+
+        /**
          * 推理强度：`off` / `low` / `medium` / `high`，默认 `high`。
          *
          * 混合思考模型默认只回正文，带上 `reasoning.effort` 才会流式返回 `reasoning_content`。
@@ -185,7 +194,8 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                   - Use directory listing and code search tools to locate definitions and references across the project before reading large files blindly. Then read only the relevant line range via `read_file(range="a-b")`.
                   - Use terminal/command tools to run tests, linters, or builds to verify your changes when appropriate.
                   - For long-running servers use `start_process` + `read_log` + `stop_process` instead of `nohup ... &` + `sleep` + `curl` loops.
-                  - Never execute destructive shell commands (e.g., `rm -rf`, `git reset --hard`) or leak sensitive credentials.
+- Never execute destructive shell commands (e.g., `rm -rf`, `git reset --hard`) or leak sensitive credentials.
+                $BATCH_CALLS_RULE
                 - **Error Recovery**: If a tool call or build/test command fails, analyze the error output and iterate to fix it rather than stopping immediately.
                 - **Converge, Do Not Spin**: Stop retrying once the environment stops giving new information. If two consecutive tool calls return essentially the same output (same 404, same compile error, same log lines), the approach is wrong - change strategy, inspect the real cause (log tail, route mapping, classpath), or report the blocker. Never kill and restart a process with the same command and expect a different result.
                 - **Throwaway Verification**: Temporary probes, scripts, and repro apps belong in `/tmp` or the build-output directory (e.g. `target/`), never in source directories. Keep exactly one repro file and edit it in place - never spawn `Probe2`, `Probe3`, ... variants. Prefer a unit or framework test (e.g. `MockMvc`) over starting a real server and curling it, and delete the probe when it is no longer needed.
@@ -522,6 +532,29 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 "simply does not put `dispatch_subagent` in your tool list"
 
             /**
+             * 编码规则：同一批把该做的只读调用一次发完。
+             *
+             * 实测一次「打包插件」的 20 轮请求里，有 13 轮是 run_command 逐条试：
+             * 列目录、看 zip、看 jar、路径写错重来、换一种写法再看。每一次往返都要整份重发历史
+             * （ReActAgent 不裁剪上下文），所以真正省下来的是轮数，不是单次 token。
+             *
+             * `todo_write` 点名要并进第一批：它单独占一轮时那一轮除了计划没有任何信息产出。
+             */
+            private const val BATCH_CALLS_RULE: String =
+                "- **Batch Independent Calls**: Everything you already know you need in this turn - locating " +
+                    "files, reading them, inspecting build output - goes into one tool batch, not one call per " +
+                    "step. Independent read-only calls in the same batch run in parallel; write tools still run " +
+                    "in order because they can depend on each other. Splitting a lookup you could have written " +
+                    "on the first try across turns only adds round trips. When a probe may be refused by the " +
+                    "harness (decompiling a jar, dumping a whole archive), pick the tool that answers it in one " +
+                    "call - `archive_inspect` for zip/jar contents, `library_api` for classes - instead of one " +
+                    "rejected attempt followed by a retry. `todo_write` does not need a turn of its own either: " +
+                    "fold it into the first batch."
+
+            /** 判断上面那条「同批一次发完」是否已经写过：取它最有辨识度的一句。 */
+            private const val BATCH_CALLS_ANCHOR: String = "**Batch Independent Calls**"
+
+            /**
              * 编排规则新增「探索结果必须先变成计划、再让用户确认」：旧版只说了「先探索、再按已确认计划
              * 逐步执行」，模型会把探索报告直接当成可以开干的许可，用户看到计划时文件已经改完。
              * 以旧版结尾为锚点追加，用户自己改写过的段落不动。
@@ -677,6 +710,18 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
             models.firstOrNull { it.displayName == activeModelName } ?: models.firstOrNull()
                 ?: ModelProfile().apply { name = "gpt-4o-mini"; displayName = "gpt-4o-mini" }
 
+        /**
+         * 某个模型的生效上下文窗口：模型自己设过就用自己的，否则回退到全局 [contextLength]。
+         *
+         * 全局值只作为「没单独设置过」的默认，因此旧配置行为不变；
+         * 界面上的进度环、压缩阈值、子代理预算都该走这里，而不是直接读全局值。
+         */
+        fun contextLengthOf(profile: ModelProfile?): Int =
+            profile?.contextLength?.takeIf { it > 0 } ?: contextLength
+
+        /** 当前选中模型的生效上下文窗口。 */
+        fun activeContextLength(): Int = contextLengthOf(getActiveModel())
+
         @Suppress("DEPRECATION")
         fun migrateLegacy() {
             if (models.isEmpty() && (apiKey.isNotBlank() || model.isNotBlank())) {
@@ -787,6 +832,17 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 promptCodingAndToolRules = promptCodingAndToolRules.replace(
                     UNFINISHED_PLAN_ANCHOR,
                     UNFINISHED_PLAN_ANCHOR + UNFINISHED_PLAN_RULE,
+                )
+            }
+
+            // 编码规则新增「同批把只读调用一次发完」：以默认记忆规则那行为锚点插入，
+            // 用户改写过那个位置（锚点不在）的保持原样，已升级过的不重复插。
+            if (promptCodingAndToolRules.contains(MEMORY_RULE) &&
+                !promptCodingAndToolRules.contains(BATCH_CALLS_ANCHOR)
+            ) {
+                promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                    MEMORY_RULE,
+                    BATCH_CALLS_RULE + "\n" + MEMORY_RULE,
                 )
             }
 

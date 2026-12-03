@@ -259,7 +259,7 @@ class SubAgentTrace internal constructor(val type: SubAgentType) {
         val DIGEST_TOOLS = setOf(
             "read_file", "file_outline", "search_code", "glob_files", "list_directory",
             "find_symbol", "find_references", "call_hierarchy", "read_diagnostics",
-            "project_dependencies", "library_api", "git_info",
+            "project_dependencies", "library_api", "git_info", "archive_inspect",
         )
 
         /** 取证工具里表示「看了哪儿」的参数，按优先级取第一个非空的。 */

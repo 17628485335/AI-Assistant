@@ -67,7 +67,7 @@ class AgentPoolService(private val project: Project) : Disposable {
             owner,
             profile.displayName, profile.name, profile.baseUrl, profile.apiKey, profile.reasoningEffort,
             LlmProtocol.fromId(profile.protocol).id,
-            settings.temperature.toString(), settings.contextLength.toString(),
+            settings.temperature.toString(), settings.contextLengthOf(profile).toString(),
             settings.charsPerToken.toString(),
             settings.tavilyApiKey, readOnly.toString(),
         ).joinToString("|")
@@ -84,7 +84,7 @@ class AgentPoolService(private val project: Project) : Disposable {
             )
             val registry = ToolRegistry()
             val budget = ContextPolicy.Budget(
-                maxTokens = settings.contextLength,
+                maxTokens = settings.contextLengthOf(profile),
                 charsPerToken = settings.charsPerToken,
                 // 预算按 tiktoken 计数：编码要跟当前模型对齐，否则中文会话会估小一半。
                 model = profile.name,
@@ -132,6 +132,9 @@ class AgentPoolService(private val project: Project) : Disposable {
                 softSteps = SOFT_AGENT_STEPS,
                 // Chat 模式在工具层面只读，不依赖提示词约束。
                 readOnlyTools = readOnly,
+                // 同一批里多条命令能否并发，取决于它们是不是只读：判据与子代理的守卫是同一份规则，
+                // 免得「主对话认为可并发、子代理却拒执行」两套口径。
+                readOnlyCommandGuard = CommandGuards::readOnlyViolation,
                 initialPlan = sessionId?.let { loadPlan(store, it) },
                 onPlanChanged = { snapshot ->
                     // 回调在 agent 线程上、频率等于“计划变化次数”（每步一次），

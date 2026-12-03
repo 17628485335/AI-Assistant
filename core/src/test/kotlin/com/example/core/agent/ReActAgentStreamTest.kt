@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -245,6 +246,11 @@ class ReActAgentStreamTest {
         assertEquals(1, prompted.size)
         assertEquals("plan-approval", prompted.single().callId)
         assertTrue(prompted.single().arguments.contains("开始执行|先调整计划"))
+        // 兜底卡片不替模型表态：框架合成的提问没有依据给某一项打「推荐」。
+        assertFalse(
+            prompted.single().arguments.contains("recommended"),
+            "框架补的确认卡不该带推荐项：${prompted.single().arguments}",
+        )
         // 卡片必须排在正文之后：先给结论、再请用户拍板。
         assertEquals(
             listOf("ToolCallStarted", "ToolExecuted", "Complete"),
@@ -360,6 +366,59 @@ class ReActAgentStreamTest {
         val opened = ReActAgent(client(), registry(), readOnlyTools = true, readOnlyShell = true)
             .runStream("看目录").toList()
         assertTrue(opened.filterIsInstance<AgentStreamEvent.ToolExecuted>().single().ok)
+    }
+
+    /**
+     * 同一批里的命令能否并发，取决于它们全部只读。
+     *
+     * 跨轮往返省不掉（每轮仍是一次请求），能省的只有等待：实测打包类任务每轮 2~3 条互不相关的
+     * 命令（列目录、看 zip、查产物），串行等于把每条的超时/耗时叠加。
+     * 判据由宿主注入——core 不知道具体平台的命令集，所以没有判据时必须退回串行。
+     */
+    @Test
+    fun `read only commands in one batch run concurrently`() = runBlocking {
+        assertEquals(2, peakConcurrency(guard = { null }), "两条只读命令应同时执行")
+    }
+
+    @Test
+    fun `command rejected by the guard keeps the batch sequential`() = runBlocking {
+        // 判据返回拒绝原因 = 这条命令不是只读：整批退回串行，避免两个写命令互相覆盖。
+        assertEquals(1, peakConcurrency(guard = { "不是只读命令" }))
+    }
+
+    @Test
+    fun `missing guard keeps the batch sequential`() = runBlocking {
+        assertEquals(1, peakConcurrency(guard = null), "没有判据就不能假定命令只读")
+    }
+
+    /** 跑一轮含两条互不相关的 `run_command` 的对话，返回 handler 的并发峰值。 */
+    private fun peakConcurrency(guard: ((String) -> String?)?): Int = runBlocking {
+        val current = AtomicInteger(0)
+        val peak = AtomicInteger(0)
+        val registry = ToolRegistry().apply {
+            register(ToolSpec("run_command", "Run", mapOf("command" to ToolSpec.ParameterSpec()))) { args ->
+                val now = current.incrementAndGet()
+                peak.updateAndGet { maxOf(it, now) }
+                Thread.sleep(150)
+                current.decrementAndGet()
+                "ran ${args["command"]}"
+            }
+        }
+        // 两条命令参数必须不同：逐字节相同会被判成「重复调用」直接回执，测到的就不是并发了。
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(
+                        ToolCall("1", "run_command", """{"command":"ls"}"""),
+                        ToolCall("2", "run_command", """{"command":"pwd"}"""),
+                    ),
+                ),
+                emptyList<String>() to LlmResponse("完成"),
+            ),
+        )
+        ReActAgent(client, registry, readOnlyCommandGuard = guard).runStream("看目录").toList()
+        peak.get()
     }
 
     /**

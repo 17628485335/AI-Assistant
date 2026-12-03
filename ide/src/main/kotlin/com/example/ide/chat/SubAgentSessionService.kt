@@ -366,7 +366,7 @@ class SubAgentSessionService(private val project: Project) : Disposable {
             measuredTokens = measuredTokens,
             measuredCompletionTokens = measuredCompletionTokens,
             measuredAgainstEstimate = measuredAgainstEstimate,
-            budgetTokens = settings.contextLength.coerceAtLeast(1),
+            budgetTokens = settings.activeContextLength().coerceAtLeast(1),
             encoding = TokenCounter.encodingLabelFor(settings.getActiveModel().name),
         )
         runCatching { store.writeUsage(id, snapshot) }

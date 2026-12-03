@@ -52,18 +52,8 @@ class DispatchToolTableTest {
     }
 
     @Test
-    fun `forbidden policy withholds the tool from the declared table`() {
-        val agent = ReActAgent(ToolRecordingClient(emptyList()), registry())
-        assertTrue(agent.toolSpecs().any { it.name == "dispatch_subagent" })
-
-        agent.setDispatchPolicy(DispatchPolicy.FORBIDDEN)
-
-        assertFalse(agent.toolSpecs().any { it.name == "dispatch_subagent" })
-    }
-
-    @Test
-    fun `forbidden policy refuses a call that was not declared`() = runBlocking {
-        // 按历史原样重试、或模型硬编一个调用名：工具表里没有它，执行侧也要堵死。
+    fun `forbidden policy keeps the table byte stable and blocks execution`() = runBlocking {
+        // 前缀缓存要求 tools 逐字节稳定：禁用派发只改执行层，不改声明。
         val client = ToolRecordingClient(
             listOf(
                 LlmResponse("", listOf(ToolCall("1", "dispatch_subagent", """{"type":"explorer","task":"x"}"""))),
@@ -71,10 +61,16 @@ class DispatchToolTableTest {
             ),
         )
         val agent = ReActAgent(client, registry())
+        assertTrue(agent.toolSpecs().any { it.name == "dispatch_subagent" })
+
         agent.setDispatchPolicy(DispatchPolicy.FORBIDDEN)
+
+        assertTrue(agent.toolSpecs().any { it.name == "dispatch_subagent" })
 
         val events = agent.runStream("这个类有什么 bug").toList()
 
+        // 声明里还在，但每一步发出的工具表与禁用前逐字节相同。
+        assertTrue(client.toolNames.all { it.any { name -> name == "dispatch_subagent" } })
         val executed = events.filterIsInstance<AgentStreamEvent.ToolExecuted>().single()
         assertFalse(executed.ok)
         assertTrue(executed.content.contains("没有授予派发"))
@@ -92,9 +88,9 @@ class DispatchToolTableTest {
     }
 
     @Test
-    fun `soft step limit narrows the table for explorer style agents`() = runBlocking {
+    fun `soft step limit keeps the table stable and blocks expand tools`() = runBlocking {
         // explorer 的处境：步骤快用完时再给它 search/list_directory，它就会继续扩范围，
-        // 到硬上限被截断。软上限之后这些工具必须直接消失。
+        // 到硬上限被截断。软上限之后这些调用必须拿不到结果——但声明要留着，否则前缀缓存整段作废。
         val client = ToolRecordingClient(
             listOf(
                 LlmResponse("", listOf(ToolCall("1", "search_code", """{"query":"a"}"""))),
@@ -112,11 +108,18 @@ class DispatchToolTableTest {
             readOnlyTools = true,
         )
 
-        agent.runStream("摸清这个模块").toList()
+        val events = agent.runStream("摸清这个模块").toList()
 
-        // 软上限之前是全量工具表；到软上限之后只剩精读类（第 3 次请求起）。
-        assertTrue(client.toolNames[0].contains("search_code"))
-        assertFalse(client.toolNames[2].contains("search_code"))
+        // 每一步的工具表逐字节相同（收尾轮按设计置空，单独排除）：收窄只发生在执行层。
+        assertTrue(client.toolNames.size >= 3)
+        assertTrue(client.toolNames[0] == client.toolNames[1])
+        assertTrue(client.toolNames[1] == client.toolNames[2])
+        assertTrue(client.toolNames[2].contains("search_code"))
         assertTrue(client.toolNames[2].contains("read_file"))
+        // 软上限后的那条 search 被拦下，回执说明扩范围已关闭。
+        val blocked = events.filterIsInstance<AgentStreamEvent.ToolExecuted>()
+            .filter { it.name == "search_code" && !it.ok }
+        assertTrue(blocked.isNotEmpty())
+        assertTrue(blocked.last().content.contains("软上限"))
     }
 }

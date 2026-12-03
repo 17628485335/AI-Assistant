@@ -110,6 +110,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
@@ -1486,7 +1487,7 @@ private class ChatModel(val project: Project) {
     /** 当前可用预算；与发送时用同一口径，否则环的比例会跳。 */
     private fun currentBudgetTokens(): Int {
         val settings = LlmSettings.getInstance().settings
-        return settings.contextLength.coerceAtLeast(1)
+        return settings.activeContextLength().coerceAtLeast(1)
     }
 
     private fun currentEncodingLabel(): String =
@@ -2029,6 +2030,34 @@ private class ChatModel(val project: Project) {
         val openIndex = sessions.indexOfFirst { it.id == sessionId }
         deleteSessionFiles(sessionId)
         if (openIndex >= 0) dropSessionTab(openIndex)
+        refreshHistory()
+    }
+
+    /**
+     * 清空全部历史会话。
+     *
+     * 与 [deleteHistorySession] 同一套收尾（落盘文件、标签页、内存缓存一起清），
+     * 区别只在「正在生成」的处理：单个删除是直接拒绝，批量删除则跳过这些、把跳过的数量合成一条提示，
+     * 否则只要有一个会话在跑，整个清空就完全点不动。
+     */
+    fun deleteAllHistorySessions() {
+        val targets = historySessions.map { it.id }
+        if (targets.isEmpty()) return
+        val busyIds = targets.filterTo(HashSet()) { id ->
+            sessions.firstOrNull { it.id == id }?.busy == true
+        }
+        val deletable = targets.filter { it !in busyIds }
+        if (deletable.isEmpty()) {
+            notify("有 ${busyIds.size} 个会话正在生成回复或还有排队消息，请先停止再删除")
+            return
+        }
+        deletable.forEach(::deleteSessionFiles)
+        // 逐个摘标签页：每次都重新定位下标，前面的删除不会让后面的定位失效。
+        deletable.forEach { id ->
+            val index = sessions.indexOfFirst { it.id == id }
+            if (index >= 0) dropSessionTab(index)
+        }
+        if (busyIds.isNotEmpty()) notify("已跳过 ${busyIds.size} 个正在生成回复的会话")
         refreshHistory()
     }
 
@@ -2979,7 +3008,8 @@ private class ChatModel(val project: Project) {
                 val mentionPaths = mentionedPaths(project, text, mentionResolutionSnapshot)
                 // 「这一轮该不该派子代理」由框架按发送现场判定，不交给模型自行解释：
                 // agent 实例按配置缓存复用（见 AgentPoolService），策略只能每请求设置一次，
-                // 且必须赶在下面 toolSpecs() 估 token 之前——那时工具表已经被这一轮收窄过了。
+                // 注意：这里只决定「本轮允不允许派发」（执行层据此拦截），不再改工具声明——
+                // 工具表恒为整表，声明一变前缀缓存就整段作废（见 ReActAgent.requestTools）。
                 agent.setDispatchPolicy(
                     TaskShapePolicy.decide(
                         DispatchSignals.shape(text, mentionPaths, editorSnapshot, project.basePath),
@@ -3064,8 +3094,9 @@ private class ChatModel(val project: Project) {
                     }
                     // 请求发出前先算一遍完整上下文：服务端用量要等响应才有，
                     // 而界面在等待期间就该显示「这一轮要发出去多少」。
+                    val profile = settings.getActiveModel()
                     val modelName = profile.name
-                    val budgetTokens = settings.contextLength.coerceAtLeast(1)
+                    val budgetTokens = settings.contextLengthOf(profile).coerceAtLeast(1)
                     val encodingLabel = TokenCounter.encodingLabelFor(modelName)
                     // tools 声明每个请求都发：只算 messages 会低估几千 token，用量会显示偏小。
                     val toolSchemaTokens = agent.toolSchemaTokens()
@@ -3906,22 +3937,24 @@ private fun AppendToComposerButton(
     // 菜单开着的时候按钮必须一直可见：否则鼠标一进菜单，按钮就淡掉、菜单也跟着没了。
     val shown = visible || menuOpen
     Box(modifier) {
-        Box(
-            Modifier
-                .alpha(if (shown) 1f else 0f)
-                .clip(RoundedCornerShape(4.dp))
-                .background(if (hovered || menuOpen) chipBackground else Color.Transparent)
-                .then(if (shown) Modifier.hoverable(interaction) else Modifier)
-                .then(
-                    if (shown) Modifier.clickable { menuOpen = !menuOpen } else Modifier,
+        TooltipBox("加入输入框", enabled = shown) {
+            Box(
+                Modifier
+                    .alpha(if (shown) 1f else 0f)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(if (hovered || menuOpen) chipBackground else Color.Transparent)
+                    .then(if (shown) Modifier.hoverable(interaction) else Modifier)
+                    .then(
+                        if (shown) Modifier.clickable { menuOpen = !menuOpen } else Modifier,
+                    )
+                    .padding(3.dp),
+            ) {
+                SvgGlyph(
+                    svg = ActionIcons.APPEND,
+                    size = 12.dp,
+                    tint = if (menuOpen) textPrimary else textMuted,
                 )
-                .padding(3.dp),
-        ) {
-            SvgGlyph(
-                svg = ActionIcons.APPEND,
-                size = 12.dp,
-                tint = if (menuOpen) textPrimary else textMuted,
-            )
+            }
         }
         if (menuOpen) {
             AppendTargetMenu(
@@ -4155,14 +4188,14 @@ private fun ChatScreen(
  * 结构：遮罩 → 卡片（标题行 + 搜索框 + 会话列表 + 底部提示）。
  * 视觉沿用输入区弹层：卡片 14dp 圆角 + 1dp 主题边框，列表项 6dp 圆角、悬停 rowHoverColor，
  * 当前会话用强调色标题，与标签栏的选中态一致。
- * 删除收在行内做二次确认（点一次换成「删除 / 取消」），不弹二级对话框：
- * 一按就丢掉一整段对话，值得多问一句，但不值得为它再开一个窗口。
+ * 删除是行尾的一次点击，不做二次确认：会话都还在本地，误删的代价比多点一次低。
  */
 @Composable
 private fun SessionHistoryOverlay(model: ChatModel) {
     var query by remember { mutableStateOf("") }
-    // 正在等二次确认的会话 id；换搜索词或重新展开都会作废。
-    var confirming by remember { mutableStateOf<String?>(null) }
+    // 标题行的「全部删除」二次确认态：点一次换成「删除全部 / 取消」。
+    // 单个会话不确认（误删代价小），一次性清空则值得多问一句。
+    var confirmingAll by remember { mutableStateOf(false) }
     val keyword = query.trim()
     val listed = model.historySessions
         .filter { keyword.isEmpty() || it.title.contains(keyword, ignoreCase = true) }
@@ -4230,14 +4263,64 @@ private fun SessionHistoryOverlay(model: ChatModel) {
                     style = TextStyle(fontSize = 11.sp, color = textMuted),
                 )
                 Spacer(Modifier.weight(1f))
-                BasicText(
-                    text = "×",
-                    style = TextStyle(fontSize = 14.sp, color = textMuted),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable { model.closeHistory() }
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                )
+                // 「全部删除」只在有历史时出现：列表为空时这个按钮没有任何意义。
+                if (model.historySessions.isNotEmpty()) {
+                    if (confirmingAll) {
+                        BasicText(
+                            text = "删除全部？",
+                            style = TextStyle(fontSize = 11.sp, color = contextDangerColor),
+                        )
+                        TooltipBox("删除全部历史会话") {
+                            BasicText(
+                                text = "删除",
+                                style = TextStyle(
+                                    fontSize = 11.sp,
+                                    color = contextDangerColor,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable {
+                                        confirmingAll = false
+                                        model.deleteAllHistorySessions()
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                        TooltipBox("取消删除") {
+                            BasicText(
+                                text = "取消",
+                                style = TextStyle(fontSize = 11.sp, color = textMuted),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable { confirmingAll = false }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    } else {
+                        TooltipBox("删除全部历史会话") {
+                            BasicText(
+                                text = "全部删除",
+                                style = TextStyle(fontSize = 11.sp, color = textMuted),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable { confirmingAll = true }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(2.dp))
+                }
+                TooltipBox("关闭历史提问") {
+                    BasicText(
+                        text = "×",
+                        style = TextStyle(fontSize = 14.sp, color = textMuted),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { model.closeHistory() }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
             }
             Spacer(Modifier.height(10.dp))
             Box(
@@ -4253,11 +4336,7 @@ private fun SessionHistoryOverlay(model: ChatModel) {
                 }
                 BasicTextField(
                     value = query,
-                    onValueChange = {
-                        query = it
-                        // 列表内容一变，行内的「确认删除」就不再指向原来那一行。
-                        confirming = null
-                    },
+                    onValueChange = { query = it },
                     singleLine = true,
                     textStyle = TextStyle(fontSize = 12.sp, color = textPrimary),
                     cursorBrush = SolidColor(textPrimary),
@@ -4289,14 +4368,8 @@ private fun SessionHistoryOverlay(model: ChatModel) {
                             title = meta.title.ifBlank { ChatSessionStore.DEFAULT_TITLE },
                             detail = sessionMetaDetail(meta),
                             active = meta.id == activeId,
-                            confirming = meta.id == confirming,
                             onOpen = { model.openHistorySession(meta.id) },
-                            onAskDelete = { confirming = meta.id },
-                            onCancelDelete = { confirming = null },
-                            onDelete = {
-                                confirming = null
-                                model.deleteHistorySession(meta.id)
-                            },
+                            onDelete = { model.deleteHistorySession(meta.id) },
                         )
                     }
                 }
@@ -4313,7 +4386,7 @@ private fun SessionHistoryOverlay(model: ChatModel) {
 /**
  * 历史会话列表的一行：标题 + 时间/规模 + 行尾删除。
  *
- * [confirming] 为 true 时整行进入二次确认态：底色换成危险色浅底，右侧变成「删除 / 取消」。
+ * [active] 为真时整行描边强调色。
  * 删除按钮平时用弱化文字色，悬停才转危险色——一屏几十行全是红字会让人以为每一行都有问题。
  */
 @Composable
@@ -4321,10 +4394,7 @@ private fun SessionHistoryRow(
     title: String,
     detail: String,
     active: Boolean,
-    confirming: Boolean,
     onOpen: () -> Unit,
-    onAskDelete: () -> Unit,
-    onCancelDelete: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -4335,13 +4405,7 @@ private fun SessionHistoryRow(
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 1.dp)
             .clip(shape)
-            .background(
-                when {
-                    confirming -> contextDangerColor.copy(alpha = 0.08f)
-                    hovered -> rowHoverColor
-                    else -> Color.Transparent
-                },
-            )
+            .background(if (hovered) rowHoverColor else Color.Transparent)
             .then(if (active) Modifier.border(1.dp, accentColor.copy(alpha = 0.45f), shape) else Modifier)
             .hoverable(interaction)
             .clickable(onClick = onOpen)
@@ -4369,26 +4433,7 @@ private fun SessionHistoryRow(
                 )
             }
         }
-        if (confirming) {
-            BasicText("删除？", style = TextStyle(fontSize = 11.sp, color = contextDangerColor))
-            Spacer(Modifier.width(8.dp))
-            BasicText(
-                text = "删除",
-                style = TextStyle(fontSize = 11.sp, color = contextDangerColor, fontWeight = FontWeight.Medium),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
-                    .clickable(onClick = onDelete)
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-            )
-            BasicText(
-                text = "取消",
-                style = TextStyle(fontSize = 11.sp, color = textMuted),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
-                    .clickable(onClick = onCancelDelete)
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-            )
-        } else {
+TooltipBox("删除这条历史会话") {
             BasicText(
                 text = "删除",
                 style = TextStyle(
@@ -4397,7 +4442,7 @@ private fun SessionHistoryRow(
                 ),
                 modifier = Modifier
                     .clip(RoundedCornerShape(4.dp))
-                    .clickable(onClick = onAskDelete)
+                    .clickable(onClick = onDelete)
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             )
         }
@@ -4517,6 +4562,22 @@ private fun SessionTabStatusSlot(busy: Boolean, unseen: Boolean) {
     }
 }
 
+/** 会话标签标题最多显示的字符数，超出部分用省略号收尾。 */
+private const val TAB_TITLE_MAX_CHARS = 8
+
+/**
+ * 标签页标题按字符数截断。
+ *
+ * 只靠行宽 + [TextOverflow.Ellipsis] 截断时，实际显示几个字取决于字体与状态位宽度，
+ * 同样都是中文标题有的能放下 12 个、有的只能放 7 个，一排标签参差不齐。
+ * 这里先按字符数截齐，再交给文本组件做兜底省略。
+ * 按 code point 计数：emoji 之类的代理对不能从中间切开。
+ */
+private fun tabTitle(title: String, maxChars: Int = TAB_TITLE_MAX_CHARS): String {
+    if (title.codePointCount(0, title.length) <= maxChars) return title
+    return title.substring(0, title.offsetByCodePoints(0, maxChars)) + "…"
+}
+
 @Composable
 private fun SessionTabs(model: ChatModel) {
     // 右键菜单指向的标签页下标；-1 表示没有打开。
@@ -4566,10 +4627,19 @@ private fun SessionTabs(model: ChatModel) {
         ) {
             itemsIndexed(model.sessions, key = { _, session -> session.id }) { index, session ->
                 val selected = index == model.activeIndex
+                // 悬停状态提到整行：× 只在鼠标落在标签上时出现，标签平时就能少占一格宽度。
+                val rowInteraction = remember { MutableInteractionSource() }
+                val rowHovered by rowInteraction.collectIsHoveredAsState()
                 Box {
                     Row(
                         Modifier
-                            .padding(end = 4.dp)
+                            .padding(end = 3.dp)
+                            .height(20.dp)
+                            // 宽度上限放在整行上：文本作为普通子项只占自身宽度，
+                            // 短标题时 × 紧跟标题，长标题才在剩余空间里省略。
+                            // 标题已按 8 个字符截断，这里只留出「8 个中文 + 省略号 + 悬停时的 ×」的余量，
+                            // 免得像素级省略在字符截断之后又咬掉一格。
+                            .widthIn(max = 150.dp)
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (selected) cardBackground else Color.Transparent)
                             // 右键先切到该标签页，再在标签下方弹出菜单（重命名 / 重新生成标题 / 关闭）。
@@ -4603,27 +4673,32 @@ private fun SessionTabs(model: ChatModel) {
                                     model.switchSession(index)
                                 }
                             }
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                            .hoverable(rowInteraction)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         // 行首状态位：进行中转圈 / 有未查看结果时绿点，都没有则不占位。
                         SessionTabStatusSlot(busy = session.busy, unseen = session.unseenCompletion)
                         BasicText(
-                            text = session.title,
+                            text = tabTitle(session.title),
                             style = TextStyle(
                                 fontSize = 12.sp,
                                 color = textPrimary,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                             ),
                             // 标题来自模型自动生成（≤15 字）：单行显示，超长省略，不把标签撑变形。
+                            // 不再给固定宽度上限：由整行限制总宽，短标题时 × 就能紧跟标题。
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 160.dp),
                         )
-                        Spacer(Modifier.width(2.dp))
-                        SessionTabCloseButton {
-                            menuIndex = -1
-                            model.closeSession(index)
+                        // × 只在该行被悬停时出现：平时连占位都不留，标签因此能贴得更紧；
+                        // 悬停时才补上左侧间距，避免图标与标题粘在一起。
+                        if (rowHovered) {
+                            Spacer(Modifier.width(2.dp))
+                            SessionTabCloseButton {
+                                menuIndex = -1
+                                model.closeSession(index)
+                            }
                         }
                     }
                     if (menuIndex == index) {
@@ -4735,27 +4810,29 @@ private fun SessionOverflowMenu(
  * 原来是一个 12sp 的「×」字形，热区只有字形本身（约 8×14dp），鼠标稍偏就点不中。
  * 这里改成固定 16dp 的方框：热区是方框整块，图标仍按 10dp 绘制，
  * 视觉大小与原来的「×」基本一致，不会让标签看起来变重。
- * 悬停时才出现浅底并把图标提亮，与收藏行、复制按钮同一套反馈；
- * 未悬停时底色透明，一排标签不会挂满灰块。
+ * 只在鼠标移到标签上时才出现（由调用方按整行悬停决定是否组合），
+ * 出现时给浅底并把图标提亮，与收藏行、复制按钮同一套反馈。
  */
 @Composable
 private fun SessionTabCloseButton(onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    Box(
-        Modifier
-            .size(18.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .background(if (hovered) chipBackground else Color.Transparent)
-            .hoverable(interaction)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        SvgGlyph(
-            svg = ActionIcons.CLOSE,
-            size = 11.dp,
-            tint = if (hovered) textPrimary else textMuted,
-        )
+    TooltipBox("关闭会话") {
+        Box(
+            Modifier
+                .size(16.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (hovered) chipBackground else Color.Transparent)
+                .hoverable(interaction)
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            SvgGlyph(
+                svg = ActionIcons.CLOSE,
+                size = 11.dp,
+                tint = if (hovered) textPrimary else textMuted,
+            )
+        }
     }
 }
 
@@ -5089,38 +5166,40 @@ private fun ScrollNavButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(6.dp)
-    Box(
-        Modifier
-            .size(24.dp)
-            .shadow(if (hovered && enabled) 3.dp else 0.dp, shape)
-            .clip(shape)
-            .background(
+    TooltipBox(hint) {
+        Box(
+            Modifier
+                .size(24.dp)
+                .shadow(if (hovered && enabled) 3.dp else 0.dp, shape)
+                .clip(shape)
+                .background(
+                    when {
+                        !enabled -> fieldBackground.copy(alpha = 0.55f)
+                        hovered -> rowHoverColor
+                        else -> fieldBackground.copy(alpha = 0.92f)
+                    },
+                )
+                .border(1.dp, borderColor, shape)
+                .hoverable(interaction)
+                .clickable(
+                    enabled = enabled,
+                    interactionSource = interaction,
+                    indication = null,
+                    onClickLabel = hint,
+                    onClick = onClick,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            SvgGlyph(
+                svg,
+                12.dp,
                 when {
-                    !enabled -> fieldBackground.copy(alpha = 0.55f)
-                    hovered -> rowHoverColor
-                    else -> fieldBackground.copy(alpha = 0.92f)
+                    !enabled -> textMuted.copy(alpha = 0.35f)
+                    hovered -> textPrimary
+                    else -> textMuted
                 },
             )
-            .border(1.dp, borderColor, shape)
-            .hoverable(interaction)
-            .clickable(
-                enabled = enabled,
-                interactionSource = interaction,
-                indication = null,
-                onClickLabel = hint,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        SvgGlyph(
-            svg,
-            12.dp,
-            when {
-                !enabled -> textMuted.copy(alpha = 0.35f)
-                hovered -> textPrimary
-                else -> textMuted
-            },
-        )
+        }
     }
 }
 
@@ -5789,28 +5868,30 @@ private fun UserContextButton(user: UiItem.User, visible: Boolean) {
     if (user.context.isNullOrBlank()) return
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    Box(
-        Modifier
-            // 与复制按钮同一套几何：4dp 圆角 + 3dp 内边距，两个图标大小、间距逐项对齐。
-            .alpha(if (visible) 1f else 0f)
-            .clip(RoundedCornerShape(4.dp))
-            .background(if (hovered) chipBackground else Color.Transparent)
-            // 隐藏时也不接指针：不能让人点到看不见的按钮。
-            .then(if (visible) Modifier.hoverable(interaction) else Modifier)
-            .then(
-                if (visible) {
-                    Modifier.clickable { user.contextExpanded = !user.contextExpanded }
-                } else {
-                    Modifier
-                },
+    TooltipBox(if (user.contextExpanded) "收起本轮上下文" else "查看本轮上下文", enabled = visible) {
+        Box(
+            Modifier
+                // 与复制按钮同一套几何：4dp 圆角 + 3dp 内边距，两个图标大小、间距逐项对齐。
+                .alpha(if (visible) 1f else 0f)
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (hovered) chipBackground else Color.Transparent)
+                // 隐藏时也不接指针：不能让人点到看不见的按钮。
+                .then(if (visible) Modifier.hoverable(interaction) else Modifier)
+                .then(
+                    if (visible) {
+                        Modifier.clickable { user.contextExpanded = !user.contextExpanded }
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(3.dp),
+        ) {
+            SvgGlyph(
+                svg = ActionIcons.CONTEXT,
+                size = 12.dp,
+                tint = if (user.contextExpanded) textPrimary else textMuted,
             )
-            .padding(3.dp),
-    ) {
-        SvgGlyph(
-            svg = ActionIcons.CONTEXT,
-            size = 12.dp,
-            tint = if (user.contextExpanded) textPrimary else textMuted,
-        )
+        }
     }
 }
 
@@ -5865,24 +5946,29 @@ private fun UserImageChips(item: UiItem.User, project: Project) {
 private fun UserImageChip(project: Project, dataUrl: String, name: String) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    Row(
-        Modifier
-            .widthIn(max = 260.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .background(accentColor.copy(alpha = if (hovered) 0.20f else 0.12f))
-            .hoverable(interaction)
-            .clickable { openImageInEditor(project, dataUrl, name) }
-            .padding(horizontal = 7.dp, vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        SvgGlyph(ComposerIcons.IMAGE, 12.dp, accentColor)
-        BasicText(
-            text = name,
-            style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = accentColor),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+TooltipBox("在编辑器中打开图片") {
+        Row(
+            Modifier
+                .widthIn(max = 260.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(accentColor.copy(alpha = if (hovered) 0.20f else 0.12f))
+                .hoverable(interaction)
+                .clickable(
+                    onClickLabel = "在编辑器中打开图片",
+                    onClick = { openImageInEditor(project, dataUrl, name) },
+                )
+                .padding(horizontal = 7.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            SvgGlyph(ComposerIcons.IMAGE, 12.dp, accentColor)
+            BasicText(
+                text = name,
+                style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = accentColor),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -6022,6 +6108,27 @@ private fun awaitingApproval(session: UiSession): Boolean {
         if (item is UiItem.Tool && item.name == "ask_user") pending = item.answer == null
     }
     return pending
+}
+
+/**
+ * 本轮是否有一张还没回答的提问卡片。
+ *
+ * 与 [awaitingApproval] 是两件事：那个看的是「计划闸门待确认」，模型写完计划就为真，
+ * 哪怕它还没开口问。卡片标题只按这里区分——没有提问就老老实实叫「任务进度」，
+ * 否则用户会看到一张「计划待确认」却找不到任何要他确认的问题。
+ *
+ * 扫描口径必须与 [awaitingApproval] 的兜底分支一致：都只看本轮**最后一个** ask_user。
+ * 两条各取一头（一条命中即返回、一条扫完为止）时，同一轮里出现「先问后答」或
+ * 「先答后问」，标题与下方清单会各说各话——标题说待确认，清单却已经是答过的那份。
+ */
+private fun roundHasOpenQuestion(session: UiSession): Boolean {
+    val items = session.items
+    val start = currentRoundStart(items)
+    if (start < 0) return false
+    val last = (start + 1 until items.size)
+        .mapNotNull { items[it] as? UiItem.Tool }
+        .lastOrNull { it.name == "ask_user" }
+    return last != null && last.answer == null
 }
 
 /**
@@ -6197,15 +6304,17 @@ private fun TodoProgressCard(model: ChatModel) {
     // 提问卡片上只有一句「按这个计划执行吗」，清单看不见就只能盲确认。
     // 所以这时改画只读预览：默认展开、标题标明待确认，点一下仍可收起。
     val pending = awaitingApproval(session)
+    // 标题只认「真有未回答的提问」：闸门待确认但模型还没开口时，叫「任务进度」即可。
+    val asking = roundHasOpenQuestion(session)
     val done = plan.count { it.state.settled() }
     // 折叠行尾部的「现在做到哪」：第一个还没落定的条目（先看进行中的那个）。
     // 不展开就看得出还在干哪一件，全部完成时这一格变成「全部完成」。
     val current = plan.firstOrNull { !it.state.settled() }?.text
     // 展开态挂在提问上：切会话或消息流重建后仍是用户刚才的选择；
     // 没动过就按默认收起——进度卡片先占一行，要看逐条再点开。
-    // 待确认时反过来：默认展开，不然这张卡就等于没出现。
+    // 真有提问时反过来：默认展开，不然这张卡就等于没出现。
     val owner = roundOwner(session.items)
-    val expanded = owner?.todosExpanded ?: pending
+    val expanded = owner?.todosExpanded ?: asking
     val shape = RoundedCornerShape(10.dp)
     Column(
         Modifier
@@ -6236,12 +6345,12 @@ private fun TodoProgressCard(model: ChatModel) {
                 // 与消息流里的计划卡用同一枚清单图标：一眼看出这是一份任务清单。
                 ToolIcon("todo_write")
                 Spacer(Modifier.width(6.dp))
-BasicText(
-                    text = if (pending) "计划待确认" else "任务进度",
+                BasicText(
+                    text = if (asking) "计划待确认" else "任务进度",
                     style = TextStyle(fontSize = 12.sp, color = textPrimary),
                 )
                 Spacer(Modifier.width(4.dp))
-                if (pending) {
+                if (asking) {
                     // 待确认时报「共几项」，不报「完成 0/N」：此时一项都还没做。
                     BasicText(
                         text = "${plan.size} 项",
@@ -6621,7 +6730,7 @@ private fun QueuedMessageCard(model: ChatModel) {
     }
 }
 
-/** 排队卡片的一行：序号 + 单行预览 + 图片张数 + 三个动作。 */
+/** 排队卡片的一行：序号 + 单行预览 + 图片张数；三个动作只在鼠标移到这一行时才出现。 */
 @Composable
 private fun QueuedMessageRow(
     index: Int,
@@ -6632,9 +6741,15 @@ private fun QueuedMessageRow(
     onStopAndPromote: () -> Unit,
     onRemove: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
     Row(
         Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            // 悬停时才铺一行底色：按钮出现的同时给出「这一行现在可操作」的落点提示。
+            .background(if (hovered) rowHoverColor else Color.Transparent)
+            .hoverable(interaction)
             .padding(horizontal = 2.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -6658,34 +6773,40 @@ private fun QueuedMessageRow(
                 style = TextStyle(fontSize = 11.sp, color = textMuted),
             )
         }
-        Spacer(Modifier.width(8.dp))
-        // 队首已经是下一条要跑的，「插队」对它无事可做；但队列暂停在等用户回答时例外——
-        // 那时点队首等于「不回答这张卡片，先跑这条」，是唯一能让队列重新动起来的手动入口。
-        SummaryActionButton(
-            label = "插队",
-            background = null,
-            contentColor = textPrimary,
-            enabled = index > 0 || pausedForAnswer,
-            onClick = onPromote,
-        )
-        Spacer(Modifier.width(6.dp))
-        // 「停止并插队」只有在真有一轮在跑时才有额外含义；空闲（或它已在队首）时无事可做。
-        SummaryActionButton(
-            label = "停止并插队",
-            background = null,
-            contentColor = textPrimary,
-            enabled = generating || index > 0,
-            onClick = onStopAndPromote,
-        )
-        Spacer(Modifier.width(6.dp))
-        SummaryActionButton(
-            label = "删除",
-            background = revertButtonColor,
-            contentColor = Color.White,
-            onClick = onRemove,
-        )
+        if (hovered) {
+            Spacer(Modifier.width(8.dp))
+            // 队首已经是下一条要跑的，「插队」对它无事可做；但队列暂停在等用户回答时例外——
+            // 那时点队首等于「不回答这张卡片，先跑这条」，是唯一能让队列重新动起来的手动入口。
+            SummaryActionButton(
+                label = "插队",
+                background = null,
+                contentColor = textPrimary,
+                enabled = index > 0 || pausedForAnswer,
+                tooltip = "把这条移到队首，下一条就发它",
+                onClick = onPromote,
+            )
+            Spacer(Modifier.width(4.dp))
+            // 「停止并插队」只有在真有一轮在跑时才有额外含义；空闲（或它已在队首）时无事可做。
+            SummaryActionButton(
+                label = "停止并插队",
+                background = null,
+                contentColor = textPrimary,
+                enabled = generating || index > 0,
+                tooltip = "停止当前回答，立刻发送这一条",
+                onClick = onStopAndPromote,
+            )
+            Spacer(Modifier.width(4.dp))
+SummaryActionButton(
+                label = "删除",
+                background = revertButtonColor,
+                contentColor = Color.White,
+                tooltip = "从队列中移除这一条",
+                onClick = onRemove,
+            )
+        }
     }
 }
+
 /**
  * 输入框上方的文件变更汇总卡片（仅服务当前轮）。
  *
@@ -6745,11 +6866,21 @@ private fun FileChangeSummaryCard(model: ChatModel) {
             // 主操作用反白按钮：底色取正文色（浅色主题为黑），文字取卡片底色，两套主题都保持高对比。
             // 没有待确认的文件时这两个按钮无事可做，整行隐藏；回看差异直接点行或行尾的图标。
             if (waiting.isNotEmpty()) {
-                SummaryActionButton("保留", background = textPrimary, contentColor = panelBackground) {
+SummaryActionButton(
+                    "保留",
+                    background = textPrimary,
+                    contentColor = panelBackground,
+                    tooltip = "保留本轮的全部文件变更",
+                ) {
                     model.keepAllChanges()
                 }
-                Spacer(Modifier.width(6.dp))
-                SummaryActionButton("撤销", background = revertButtonColor, contentColor = Color.White) {
+                Spacer(Modifier.width(4.dp))
+                SummaryActionButton(
+                    "撤销",
+                    background = revertButtonColor,
+                    contentColor = Color.White,
+                    tooltip = "撤销本轮的全部文件变更",
+                ) {
                     model.revertAllChanges()
                 }
             }
@@ -6826,9 +6957,9 @@ private fun FileChangeSummaryRow(
         // 悬停时把增删行数换成「确认 / 还原」，避免两套按钮同时出现；
         // 已经处理过的文件不再给按钮，只在数字后面写一行结论。
         if (hovered && pending) {
-            RowGlyph("✓", changeCreateColor) { model.keepChange(change) }
+            RowGlyph("✓", changeCreateColor, tooltip = "保留这个文件的变更") { model.keepChange(change) }
             Spacer(Modifier.width(2.dp))
-            RowGlyph("✗", diffRemoveColor) { model.revertChange(change) }
+            RowGlyph("✗", diffRemoveColor, tooltip = "撤销这个文件的变更") { model.revertChange(change) }
         } else {
             if (change.added > 0) {
                 BasicText(
@@ -6852,66 +6983,78 @@ private fun FileChangeSummaryRow(
             }
         }
         Spacer(Modifier.width(6.dp))
-        DiffGlyphButton { model.showDiff(change) }
+DiffGlyphButton(tooltip = "在编辑器中查看差异") { model.showDiff(change) }
     }
 }
 
-/** 汇总卡片头部的按钮：有底色时是填充按钮，无底色时是描边按钮（对应参考图的「查看变更」）。 */
+/**
+ * 卡片头部 / 排队行内的小动作按钮：有底色时是填充按钮，无底色时是描边按钮。
+ *
+ * 尺寸按「一行里并排三个动作仍放得下预览文字」定：内边距 7×2、字号 11sp，
+ * 高度约 20dp。卡片里名词只有两个汉字（保留 / 撤销），不需要标准按钮那么大的点击区域。
+ */
 @Composable
 private fun SummaryActionButton(
     label: String,
     background: Color?,
     contentColor: Color,
     enabled: Boolean = true,
+    tooltip: String? = null,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(6.dp)
+    val shape = RoundedCornerShape(5.dp)
     // 禁用态统一走描边 + 弱化文字：队列首行已经是下一条要跑的，「插队」对它无事可做，
     // 但按钮留着比整行消失好——三个按钮的位置在所有行上保持一致。
     val fill = if (enabled) background else null
     val textColor = if (enabled) contentColor else textMuted
-    Box(
-        Modifier
-            .clip(shape)
-            .then(if (fill != null) Modifier.background(fill) else Modifier.border(1.dp, borderColor, shape))
-            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        BasicText(
-            text = label,
-            style = TextStyle(fontSize = 12.sp, color = textColor, fontWeight = FontWeight.Medium),
-        )
+    TooltipBox(tooltip) {
+        Box(
+            Modifier
+                .clip(shape)
+                .then(if (fill != null) Modifier.background(fill) else Modifier.border(1.dp, borderColor, shape))
+                .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
+                .padding(horizontal = 7.dp, vertical = 2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            BasicText(
+                text = label,
+                style = TextStyle(fontSize = 11.sp, color = textColor, fontWeight = FontWeight.Medium),
+            )
+        }
     }
 }
 
 /** 行内的 ✓ / ✗ 小按钮。 */
 @Composable
-private fun RowGlyph(glyph: String, color: Color, onClick: () -> Unit) {
-    Box(
-        Modifier
-            .clip(RoundedCornerShape(4.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 5.dp, vertical = 1.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        BasicText(text = glyph, style = TextStyle(fontSize = 12.sp, color = color))
+private fun RowGlyph(glyph: String, color: Color, tooltip: String? = null, onClick: () -> Unit) {
+    TooltipBox(tooltip) {
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .clickable(onClick = onClick)
+                .padding(horizontal = 5.dp, vertical = 1.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            BasicText(text = glyph, style = TextStyle(fontSize = 12.sp, color = color))
+        }
     }
 }
 
 /** 行尾的「+」小方框按钮：打开该文件的左右对照 Diff。 */
 @Composable
-private fun DiffGlyphButton(onClick: () -> Unit) {
+private fun DiffGlyphButton(tooltip: String? = null, onClick: () -> Unit) {
     val shape = RoundedCornerShape(3.dp)
-    Box(
-        Modifier
-            .size(16.dp)
-            .clip(shape)
-            .border(1.dp, borderColor, shape)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        BasicText(text = "+", style = TextStyle(fontSize = 10.sp, color = textMuted))
+    TooltipBox(tooltip) {
+        Box(
+            Modifier
+                .size(16.dp)
+                .clip(shape)
+                .border(1.dp, borderColor, shape)
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            BasicText(text = "+", style = TextStyle(fontSize = 10.sp, color = textMuted))
+        }
     }
 }
 
@@ -7443,6 +7586,61 @@ private class HoverCardPositionProvider(private val gapPx: Int) : PopupPositionP
     }
 }
 
+/** 悬停提示的停留时长：太短会在扫过一排图标时连成一片，太长又像点了没反应。 */
+private const val TOOLTIP_DELAY_MILLIS = 420L
+
+/**
+ * 图标 / 动作按钮的悬停提示：鼠标在按钮上停住一小会儿，才在它上方浮出一行说明。
+ *
+ * 不复用 Compose 的 `TooltipArea`（已废弃），而是复用 [SelectionIsolatedPopup] +
+ * [HoverCardPositionProvider]：位置、留白与粘贴模式、上下文额度环的悬停卡片一致。
+ * 提示层不接指针事件，鼠标从按钮移到提示上也不会被顶掉；[text] 为空时直接透传内容。
+ */
+@Composable
+private fun TooltipBox(text: String?, enabled: Boolean = true, content: @Composable () -> Unit) {
+    if (text.isNullOrBlank() || !enabled) {
+        content()
+        return
+    }
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    var shown by remember { mutableStateOf(false) }
+    // 悬停够久才弹：快速扫过整排工具按钮时不会一路弹出提示。
+    LaunchedEffect(hovered, text) {
+        if (hovered) {
+            delay(TOOLTIP_DELAY_MILLIS)
+            shown = true
+        } else {
+            shown = false
+        }
+    }
+    val density = LocalDensity.current
+    val gapPx = with(density) { 6.dp.roundToPx() }
+    val positionProvider = remember(gapPx) { HoverCardPositionProvider(gapPx) }
+    Box(Modifier.hoverable(interaction)) {
+        content()
+        if (shown) {
+            SelectionIsolatedPopup(
+                popupPositionProvider = positionProvider,
+                onDismissRequest = { shown = false },
+            ) {
+                val shape = RoundedCornerShape(6.dp)
+                Box(
+                    Modifier
+                        .widthIn(max = 240.dp)
+                        .shadow(6.dp, shape)
+                        .clip(shape)
+                        .background(fieldBackground)
+                        .border(1.dp, borderColor, shape)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    BasicText(text = text, style = TextStyle(fontSize = 11.sp, color = textPrimary))
+                }
+            }
+        }
+    }
+}
+
 /** 千分位格式化；负值（未知）显示占位符，避免出现 0 这种误导性数字。 */
 private fun formatCount(value: Int): String =
     if (value < 0) "—" else "%,d".format(Locale.ROOT, value)
@@ -7522,6 +7720,7 @@ private fun CopyIconButton(
     modifier: Modifier = Modifier,
     size: Dp = 13.dp,
     visible: Boolean = true,
+    tooltip: String = "复制",
 ) {
     val clipboard = LocalClipboardManager.current
     val interaction = remember { MutableInteractionSource() }
@@ -7533,31 +7732,33 @@ private fun CopyIconButton(
             copied = false
         }
     }
-    Box(
-        modifier
-            // 只是变透明，尺寸不变：布局位置固定，悬停前后的文字位置完全一致。
-            .alpha(if (visible) 1f else 0f)
-            .clip(RoundedCornerShape(4.dp))
-            .background(if (hovered) chipBackground else Color.Transparent)
-            // 隐藏时也不接指针：不能让人点到看不见的按钮。
-            .then(if (visible) Modifier.hoverable(interaction) else Modifier)
-            .then(
-                if (visible) {
-                    Modifier.clickable {
-                        clipboard.setText(AnnotatedString(text))
-                        copied = true
-                    }
-                } else {
-                    Modifier
-                },
+    TooltipBox(tooltip, enabled = visible) {
+        Box(
+            modifier
+                // 只是变透明，尺寸不变：布局位置固定，悬停前后的文字位置完全一致。
+                .alpha(if (visible) 1f else 0f)
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (hovered) chipBackground else Color.Transparent)
+                // 隐藏时也不接指针：不能让人点到看不见的按钮。
+                .then(if (visible) Modifier.hoverable(interaction) else Modifier)
+                .then(
+                    if (visible) {
+                        Modifier.clickable {
+                            clipboard.setText(AnnotatedString(text))
+                            copied = true
+                        }
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(3.dp),
+        ) {
+            SvgGlyph(
+                svg = if (copied) ActionIcons.CHECK else ActionIcons.COPY,
+                size = size,
+                tint = if (copied) textPrimary else textMuted,
             )
-            .padding(3.dp),
-    ) {
-        SvgGlyph(
-            svg = if (copied) ActionIcons.CHECK else ActionIcons.COPY,
-            size = size,
-            tint = if (copied) textPrimary else textMuted,
-        )
+        }
     }
 }
 
@@ -7575,28 +7776,30 @@ private fun FavoriteStarButton(text: String, visible: Boolean = true) {
     val favorited = store.isFavorite(text)
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    Box(
-        Modifier
-            // 只是变透明，尺寸不变：布局位置固定，悬停前后的文字位置完全一致。
-            .alpha(if (visible) 1f else 0f)
-            .clip(RoundedCornerShape(4.dp))
-            .background(if (hovered && visible) chipBackground else Color.Transparent)
-            // 隐藏时也不接指针：不能让人点到看不见的按钮。
-            .then(if (visible) Modifier.hoverable(interaction) else Modifier)
-            .then(
-                if (visible) {
-                    Modifier.clickable { store.toggle(text) }
-                } else {
-                    Modifier
-                },
+    TooltipBox(if (favorited) "取消收藏" else "收藏", enabled = visible) {
+        Box(
+            Modifier
+                // 只是变透明，尺寸不变：布局位置固定，悬停前后的文字位置完全一致。
+                .alpha(if (visible) 1f else 0f)
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (hovered && visible) chipBackground else Color.Transparent)
+                // 隐藏时也不接指针：不能让人点到看不见的按钮。
+                .then(if (visible) Modifier.hoverable(interaction) else Modifier)
+                .then(
+                    if (visible) {
+                        Modifier.clickable { store.toggle(text) }
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(3.dp),
+        ) {
+            SvgGlyph(
+                svg = if (favorited) ComposerIcons.STAR_FILLED else ComposerIcons.STAR,
+                size = 13.dp,
+                tint = if (favorited) accentColor else textMuted,
             )
-            .padding(3.dp),
-    ) {
-        SvgGlyph(
-            svg = if (favorited) ComposerIcons.STAR_FILLED else ComposerIcons.STAR,
-            size = 13.dp,
-            tint = if (favorited) accentColor else textMuted,
-        )
+        }
     }
 }
 
@@ -8312,15 +8515,17 @@ private fun AskUserAnswerRow(
             )
         }
         Spacer(Modifier.width(4.dp))
-        Box(
-            Modifier
-                .size(20.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(if (canSubmit) accentColor else chipBackground)
-                .then(if (canSubmit) Modifier.clickable { submit() } else Modifier),
-            contentAlignment = Alignment.Center,
-        ) {
-            SvgGlyph(ComposerIcons.SEND, 11.dp, if (canSubmit) Color.White else textMuted)
+        TooltipBox("发送回答") {
+            Box(
+                Modifier
+                    .size(20.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (canSubmit) accentColor else chipBackground)
+                    .then(if (canSubmit) Modifier.clickable { submit() } else Modifier),
+                contentAlignment = Alignment.Center,
+            ) {
+                SvgGlyph(ComposerIcons.SEND, 11.dp, if (canSubmit) Color.White else textMuted)
+            }
         }
     }
 }
@@ -8632,7 +8837,7 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel, listState: LazyL
         // 引用 / 图片 / 历史提问 / 收藏 / 技能，右侧放上下文进度环。
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Box {
-                ComposerToolButton(ComposerIcons.AT) {
+                ComposerToolButton(ComposerIcons.AT, tooltip = "引用文件") {
                     historyOpen = false
                     favoritesOpen = false
                     if (model.mentionOpen) model.closeMentionPicker() else model.openMentionPicker()
@@ -8649,10 +8854,10 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel, listState: LazyL
                     )
                 }
             }
-            ComposerToolButton(ComposerIcons.IMAGE) { model.pickImages() }
+            ComposerToolButton(ComposerIcons.IMAGE, tooltip = "添加图片") { model.pickImages() }
             // 第三个按钮：本会话的历史提问浮层。展开时按钮进入选中态。
             Box {
-                ComposerToolButton(ComposerIcons.QUESTIONS, selected = historyOpen) {
+                ComposerToolButton(ComposerIcons.QUESTIONS, selected = historyOpen, tooltip = "历史提问") {
                     historyOpen = !historyOpen
                     if (historyOpen) {
                         model.closeMentionPicker()
@@ -8675,7 +8880,7 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel, listState: LazyL
             }
             // 第四个按钮：收藏浮层。星标入口与最终回答底部的星标写同一份列表。
             Box {
-                ComposerToolButton(ComposerIcons.STAR, selected = favoritesOpen) {
+                ComposerToolButton(ComposerIcons.STAR, selected = favoritesOpen, tooltip = "收藏夹") {
                     favoritesOpen = !favoritesOpen
                     if (favoritesOpen) {
                         model.closeMentionPicker()
@@ -8695,7 +8900,7 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel, listState: LazyL
                     )
                 }
             }
-            ComposerToolButton(ComposerIcons.SCISSORS) { model.notify("暂无可用技能") }
+            ComposerToolButton(ComposerIcons.SCISSORS, tooltip = "技能") { model.notify("暂无可用技能") }
             // 粘贴模式开关：纯文本 / 行号引用，悬停显示当前模式。
             PasteModeButton(model)
             Spacer(Modifier.weight(1f))
@@ -8837,7 +9042,7 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel, listState: LazyL
             Spacer(Modifier.height(6.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.onGloballyPositioned { modeAnchorWidth = it.size.width }) {
-                    ComposerChip(onClick = { modeMenuOpen = !modeMenuOpen }) {
+                    ComposerChip(onClick = { modeMenuOpen = !modeMenuOpen }, tooltip = "对话模式") {
                         SvgGlyph(ComposerIcons.TERMINAL, 14.dp, textPrimary)
                         Spacer(Modifier.width(5.dp))
                         BasicText(model.mode, style = TextStyle(fontSize = 12.sp, color = textPrimary))
@@ -8865,6 +9070,7 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel, listState: LazyL
                 ComposerSquareSlot(
                     background = chipBackground,
                     enabled = !model.polishing,
+                    tooltip = "润色提示词",
                     onClick = { model.polishPrompt() },
                 ) {
                     if (model.polishing) {
@@ -8883,6 +9089,7 @@ private fun Composer(panel: ChatComposePanel, model: ChatModel, listState: LazyL
                     svg = if (generating) ComposerIcons.STOP else ComposerIcons.SEND,
                     tint = if (active) Color.White else textPrimary,
                     background = if (active) accentColor else chipBackground,
+                    tooltip = if (generating) "停止生成" else "发送",
                     onClick = { if (generating) model.stop() else model.send() },
                 )
             }
@@ -9089,6 +9296,7 @@ private fun formatTokens(tokens: Int): String = when {
 private fun ComposerToolButton(
     svg: String,
     selected: Boolean = false,
+    tooltip: String? = null,
     onHoverChange: ((Boolean) -> Unit)? = null,
     onClick: () -> Unit,
 ) {
@@ -9098,22 +9306,24 @@ private fun ComposerToolButton(
     LaunchedEffect(hovered) { onHoverChange?.invoke(hovered) }
     val shape = RoundedCornerShape(6.dp)
     // 悬停用 chip 底色、选中用强调色浅底 + 描边，和模式 chip / 列表项保持同一套状态语言。
-    Box(
-        Modifier
-            .clip(shape)
-            .background(
-                when {
-                    selected -> accentColor.copy(alpha = 0.14f)
-                    hovered -> chipBackground
-                    else -> Color.Transparent
-                },
-            )
-            .then(if (selected) Modifier.border(1.dp, accentColor.copy(alpha = 0.45f), shape) else Modifier)
-            .hoverable(interaction)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 5.dp, vertical = 4.dp),
-    ) {
-        SvgGlyph(svg, 16.dp, if (selected) accentColor else textPrimary)
+    TooltipBox(tooltip) {
+        Box(
+            Modifier
+                .clip(shape)
+                .background(
+                    when {
+                        selected -> accentColor.copy(alpha = 0.14f)
+                        hovered -> chipBackground
+                        else -> Color.Transparent
+                    },
+                )
+                .then(if (selected) Modifier.border(1.dp, accentColor.copy(alpha = 0.45f), shape) else Modifier)
+                .hoverable(interaction)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 5.dp, vertical = 4.dp),
+        ) {
+            SvgGlyph(svg, 16.dp, if (selected) accentColor else textPrimary)
+        }
     }
 }
 
@@ -9204,18 +9414,21 @@ private fun PasteModeButton(model: ChatModel) {
 @Composable
 private fun ComposerChip(
     onClick: () -> Unit,
+    tooltip: String? = null,
     background: Color = chipBackground,
     content: @Composable RowScope.() -> Unit,
 ) {
-    Row(
-        Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(background)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        content = content,
-    )
+    TooltipBox(tooltip) {
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(background)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            content = content,
+        )
+    }
 }
 
 /** 28×28 的方形插槽：内容由调用方决定，[enabled] 为 false 时不响应点击。 */
@@ -9223,18 +9436,21 @@ private fun ComposerChip(
 private fun ComposerSquareSlot(
     background: Color,
     enabled: Boolean,
+    tooltip: String? = null,
     onClick: () -> Unit,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    Box(
-        Modifier
-            .size(28.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(background)
-            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
-        contentAlignment = Alignment.Center,
-        content = content,
-    )
+    TooltipBox(tooltip) {
+        Box(
+            Modifier
+                .size(28.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(background)
+                .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
+            contentAlignment = Alignment.Center,
+            content = content,
+        )
+    }
 }
 
 /** 润色请求进行中的转圈指示器：用 Compose 基础绘制实现，不额外引入依赖。 */
@@ -9453,17 +9669,20 @@ private fun ComposerSquareButton(
     svg: String,
     tint: Color,
     background: Color,
+    tooltip: String? = null,
     onClick: () -> Unit,
 ) {
-    Box(
-        Modifier
-            .size(28.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(background)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        SvgGlyph(svg, 15.dp, tint)
+    TooltipBox(tooltip) {
+        Box(
+            Modifier
+                .size(28.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(background)
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            SvgGlyph(svg, 15.dp, tint)
+        }
     }
 }
 
@@ -9553,7 +9772,7 @@ private object ModelBranding {
  * 下拉内容分两段：
  * 1. 已配置的模型列表（可选中，选中项带圆点）；
  * 2. 分隔线之后的「自定义模型」动作项——它不是一个可选模型，
- *    点击后跳转到设置里的模型设置页，因此用虚线边框 + 强调色底 + 加号图标做区分。
+ *    点击后跳转到设置里的模型设置页；行样式与模型项一致，只靠加号图标与右侧提示区分。
  */
 @Composable
 private fun ModelChip(onOpenModelSettings: () -> Unit) {
@@ -9566,13 +9785,19 @@ private fun ModelChip(onOpenModelSettings: () -> Unit) {
     val badge = remember(revision) { formatContextLength(settings.contextLength) }
     // 选择框宽度跟随模型按钮实测宽度，名称或上下文标签变化时自动同步。
     var anchorWidth by remember { mutableStateOf(0) }
+// 下拉里鼠标停在哪个模型上：右侧二级浮层展示该模型的上下文大小。
+    // 只在进入某一行时更新，离开不清空——清空会与浮层抢焦点形成闪烁循环。
+    var hoveredModel by remember { mutableStateOf<String?>(null) }
+    // 每一行在窗口里的矩形，供二级浮层贴靠。
+    val rowBounds = remember { mutableStateMapOf<String, IntRect>() }
+    var hoveredRect by remember { mutableStateOf<IntRect?>(null) }
 
     Box(Modifier.onGloballyPositioned { anchorWidth = it.size.width }) {
         ComposerChip(onClick = {
             // 打开下拉时刷新一次：用户可能在设置页里新增/改名了模型。
             if (!expanded) revision++
             expanded = !expanded
-        }, background = Color.Transparent) {
+        }, tooltip = "切换模型", background = Color.Transparent) {
             ModelBadge(name, current.baseUrl, 15.dp)
             Spacer(Modifier.width(5.dp))
             BasicText(
@@ -9587,8 +9812,7 @@ private fun ModelChip(onOpenModelSettings: () -> Unit) {
             Spacer(Modifier.width(2.dp))
             SvgGlyph(ComposerIcons.CHEVRON_DOWN, 12.dp, textMuted)
         }
-        if (expanded) {
-            // 比 chip 略宽一点：底部「自定义模型」动作项需要放下图标 + 文案 + 箭头。
+if (expanded) {
             ComposerPopup(anchorWidth = anchorWidth, minWidth = 208.dp, onDismissRequest = { expanded = false }) {
                 settings.models.ifEmpty { listOf(current) }.forEach { profile ->
                     val label = profile.displayName.ifBlank { profile.name }
@@ -9596,6 +9820,23 @@ private fun ModelChip(onOpenModelSettings: () -> Unit) {
                         text = label,
                         selected = label == name,
                         leading = { ModelBadge(label, profile.baseUrl, 14.dp) },
+                        trailing = {
+                            BasicText(
+                                text = formatContextLength(settings.contextLengthOf(profile)),
+                                style = TextStyle(fontSize = 10.sp, color = textMuted),
+                                maxLines = 1,
+                            )
+                        },
+onHoverChange = { hovering ->
+                            // 进入某一行就切到那一条的上下文面板；离开不清空。
+                            // 离开就清空会与二级浮层抢焦点形成开→关→开的闪烁循环，
+                            // 关闭统一交给「切到别的行」或「收起下拉」。
+                            if (hovering) hoveredModel = label
+                        },
+                        onBoundsChange = { rect ->
+                            rowBounds[label] = rect
+                            if (hoveredModel == label) hoveredRect = rect
+                        },
                     ) {
                         settings.activeModelName = label
                         revision++
@@ -9616,7 +9857,173 @@ private fun ModelChip(onOpenModelSettings: () -> Unit) {
             }
         }
     }
+// 只在切换悬停行或收起下拉时关闭二级浮层。
+    // 不能「鼠标离开就关」：浮层可获焦（输入框要用），拿到焦点的一瞬间主窗口的 hover 就丢了，
+    // 关掉后焦点又回到主窗口、hover 恢复，于是开→关→开地循环闪烁。
+    if (!expanded) {
+        LaunchedEffect(expanded) { hoveredModel = null }
+    }
+    val detailLabel = hoveredModel ?: return
+    val detailProfile = settings.models.firstOrNull {
+        (it.displayName.ifBlank { it.name }) == detailLabel
+    } ?: current
+    val detailRect = rowBounds[detailLabel] ?: hoveredRect ?: return
+    Popup(
+        popupPositionProvider = remember(detailRect) { BesideRowPositionProvider(detailRect) },
+        // 可获焦才能编辑输入框；关闭只由切换行 / 收起下拉驱动，不依赖 hover。
+        focusable = true,
+        onDismissRequest = { hoveredModel = null },
+    ) {
+        ContextLengthPanel(
+            profile = detailProfile,
+            fallback = settings.contextLength,
+            onChanged = { changed, tokens ->
+                changed.contextLength = tokens
+                revision++
+            },
+        )
+    }
 }
+
+/**
+ * 二级浮层定位：贴在某一行的右侧，并与窗口右缘保持安全距离。
+ *
+ * 用行的窗口矩形而不是偏移量：浮层高度取决于内容，按行底或行中估算都会歪。
+ * 右侧放不下时（窗口很窄）退回到行的左上方，避免被窗口裁掉一半。
+ */
+private class BesideRowPositionProvider(private val row: IntRect) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ): IntOffset {
+        val gapPx = 4
+        val rightX = row.right + gapPx
+        val x = if (rightX + popupContentSize.width <= windowSize.width) {
+            rightX
+        } else {
+            (row.left - gapPx - popupContentSize.width)
+                .coerceIn(0, maxOf(0, windowSize.width - popupContentSize.width))
+        }
+        // 顶边对齐行顶边，超出窗口下缘时上移。
+        val y = row.top.coerceIn(0, maxOf(0, windowSize.height - popupContentSize.height))
+        return IntOffset(x, y)
+    }
+}
+
+/**
+ * 模型下拉的二级浮层：显示 [profile] 的生效上下文窗口，并可直接编辑。
+ *
+ * 「0 = 跟随全局」是刻意的默认：旧配置没有每模型字段，显示与修改都必须能在
+ * 「沿用全局」和「单独设置」之间来回，否则用户改一下就把全局值固化成这个模型的了。
+ */
+@Composable
+private fun ContextLengthPanel(
+    profile: LlmSettings.ModelProfile,
+    fallback: Int,
+    onChanged: (LlmSettings.ModelProfile, Int) -> Unit,
+) {
+    val effective = if (profile.contextLength > 0) profile.contextLength else fallback
+    // 编辑框里的文字跟着模型走：换了悬停项就重置成该模型当前的千位数。
+    var text by remember(profile) { mutableStateOf(contextLengthInKLabel(effective)) }
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        Modifier
+            // 与下拉本体同一套外形：10dp 圆角、1dp 主题边框、8dp 阴影。
+            .width(168.dp)
+            .shadow(elevation = 8.dp, shape = shape, clip = false)
+            .clip(shape)
+            .background(fieldBackground)
+            .border(1.dp, borderColor, shape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+) {
+        BasicText("上下文大小", style = TextStyle(fontSize = 11.sp, color = textMuted))
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .background(rowHoverColor.copy(alpha = 0.5f))
+                .border(1.dp, if (focused) accentColor else borderColor, RoundedCornerShape(6.dp))
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BasicTextField(
+                value = text,
+                onValueChange = { input ->
+                    // 只接受数字：单位固定 K，写成「256k」之类的自由文本没法稳定解析。
+                    val digits = input.filter { it.isDigit() }.take(7)
+                    text = digits
+                    val k = digits.toIntOrNull()
+                    if (k != null && k > 0) onChanged(profile, k * 1000)
+                },
+                singleLine = true,
+                textStyle = TextStyle(fontSize = 13.sp, color = textPrimary),
+                cursorBrush = SolidColor(accentColor),
+                modifier = Modifier.weight(1f).onFocusChanged { focused = it.isFocused },
+            )
+            BasicText("K", style = TextStyle(fontSize = 11.sp, color = textMuted))
+        }
+        Spacer(Modifier.height(8.dp))
+        // 预设档位：以模型设置里填的窗口为上限，标出不超过它的常用档。
+        // 超出上限的档位直接不出现——选了服务端也不收，不如不给这个选项。
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            contextLengthPresets(effective).forEach { tokens ->
+                val selected = tokens == profile.contextLength.takeIf { it > 0 }
+                val shape = RoundedCornerShape(5.dp)
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .clip(shape)
+                        .background(if (selected) accentColor.copy(alpha = 0.12f) else Color.Transparent)
+                        .border(
+                            1.dp,
+                            if (selected) accentColor.copy(alpha = 0.5f) else borderColor,
+                            shape,
+                        )
+                        .clickable { onChanged(profile, tokens) }
+                        .padding(vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicText(
+                        text = formatContextLength(tokens),
+                        style = TextStyle(
+                            fontSize = 11.sp,
+                            color = if (selected) accentColor else textPrimary,
+                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                        ),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        BasicText(
+            text = if (profile.contextLength > 0) "已单独设置" else "跟随全局 ${contextLengthInKLabel(fallback)}K",
+            style = TextStyle(fontSize = 10.sp, color = textMuted),
+        )
+    }
+}
+
+/**
+ * 上下文窗口的预设档位：不超过 [limit] 的常用值，至少给出一项。
+ *
+ * 用户把上限设成 512K 就不该再看到 1M（服务端不会接受），
+ * 但上限本身低于最小档（比如 128K）时仍给出一项，否则浮层里只剩手输框。
+ */
+private fun contextLengthPresets(limit: Int): List<Int> {
+    val candidates = listOf(256_000, 512_000, 1_000_000)
+    val within = candidates.filter { it <= limit.coerceAtLeast(1) }
+    return within.ifEmpty { listOf(limit.coerceAtLeast(1)) }
+}
+
+/** 千位显示：与设置页的「上下文长度 (K)」同一单位，避免这里写 token 数、那里写 K。 */
+private fun contextLengthInKLabel(tokens: Int): String =
+    ((tokens.coerceAtLeast(0) + 500) / 1000).toString()
 
 /**
  * 下拉选择框的定位：底边贴在触发按钮的上方，并与窗口左右边界保持安全距离。
@@ -9741,62 +10148,47 @@ private fun PopupDivider() {
 }
 
 /**
- * 下拉框里的「动作项」：刻意与可选模型区分开。
+ * 下拉框里的「动作项」：与可选模型是同一套行样式，只靠图标与右侧提示区分语义。
  *
- * - 虚线边框 + 强调色浅底：模型项是透明底 / 悬停灰底，不会被误认为同一类条目；
- * - 实心强调色方块里的加号：模型项这里放的是品牌图标或首字母块；
- * - 右侧「前往模型设置 ›」：明确这是跳转，而不是选中后立即生效；
- * - 没有选中圆点、也没有 selected 态，只有 hover 的高亮加深。
+ * 之前用虚线边框 + 强调色浅底，和弹层里其它行（透明底、悬停灰底、选中才有强调色边框）不是一套语言，
+ * 整块看起来像嵌进来的外来控件。现在统一成普通行：
+ * - 悬停用 rowHoverColor，与模型项一致，不加选中态；
+ * - 加号改为文字色描边图标：模型项放的是品牌图标或首字母块，这里不需要第二套强调色；
+ * - 右侧「模型设置 ›」用弱化色，明确这是跳转，而不是选中后立即生效。
  */
 @Composable
 private fun PopupActionItem(text: String, hint: String, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    // 几何参数（圆角 6dp、内边距 8/6）与上面的模型项完全一致，
-    // 只靠底色、虚线描边、图标与右侧提示来区分语义。
+    // 几何参数（圆角 6dp、内边距 8/6）与上面的模型项完全一致。
     val shape = RoundedCornerShape(6.dp)
     Row(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 4.dp, vertical = 2.dp)
             .clip(shape)
-            .background(accentColor.copy(alpha = if (hovered) 0.20f else 0.10f))
-            .drawBehind {
-                drawRoundRect(
-                    color = accentColor.copy(alpha = 0.6f),
-                    cornerRadius = CornerRadius(8.dp.toPx()),
-                    style = Stroke(
-                        width = 1.dp.toPx(),
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
-                    ),
-                )
-            }
+            .background(if (hovered) rowHoverColor else Color.Transparent)
             .hoverable(interaction)
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier.size(14.dp).clip(RoundedCornerShape(4.dp)).background(accentColor),
-            contentAlignment = Alignment.Center,
-        ) {
-            SvgGlyph(ComposerIcons.PLUS, 10.dp, Color.White)
-        }
+        SvgGlyph(ComposerIcons.PLUS, 14.dp, textMuted)
         Spacer(Modifier.width(7.dp))
         BasicText(
             text = text,
-            style = TextStyle(fontSize = 12.sp, color = accentColor, fontWeight = FontWeight.Medium),
+            style = TextStyle(fontSize = 12.sp, color = textPrimary),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         BasicText(
             text = hint,
-            style = TextStyle(fontSize = 10.sp, color = accentColor.copy(alpha = 0.8f)),
+            style = TextStyle(fontSize = 10.sp, color = textMuted),
             maxLines = 1,
         )
         Spacer(Modifier.width(2.dp))
-        SvgGlyph(ComposerIcons.CHEVRON_RIGHT, 12.dp, accentColor)
+        SvgGlyph(ComposerIcons.CHEVRON_RIGHT, 12.dp, textMuted)
     }
 }
 
@@ -10017,8 +10409,8 @@ private fun FavoriteRow(text: String, onInsert: () -> Unit, onRemove: () -> Unit
         Spacer(Modifier.width(4.dp))
         // 与消息区的复制按钮同一份实现：复制成功后短暂变对勾。
         CopyIconButton(text, size = 12.dp, visible = hovered)
-        FavoriteRowAction(ActionIcons.APPEND, visible = hovered, onClick = onInsert)
-        FavoriteRowAction(ActionIcons.CLOSE, visible = hovered, onClick = onRemove)
+        FavoriteRowAction(ActionIcons.APPEND, visible = hovered, tooltip = "加入输入框", onClick = onInsert)
+        FavoriteRowAction(ActionIcons.CLOSE, visible = hovered, tooltip = "从收藏中移除", onClick = onRemove)
     }
 }
 
@@ -10029,19 +10421,21 @@ private fun FavoriteRow(text: String, onInsert: () -> Unit, onRemove: () -> Unit
  * 隐藏时也不接指针，不能让人点到看不见的按钮。
  */
 @Composable
-private fun FavoriteRowAction(svg: String, visible: Boolean, onClick: () -> Unit) {
+private fun FavoriteRowAction(svg: String, visible: Boolean, tooltip: String? = null, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    Box(
-        Modifier
-            .alpha(if (visible) 1f else 0f)
-            .clip(RoundedCornerShape(4.dp))
-            .background(if (hovered) chipBackground else Color.Transparent)
-            .then(if (visible) Modifier.hoverable(interaction) else Modifier)
-            .then(if (visible) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(3.dp),
-    ) {
-        SvgGlyph(svg, 12.dp, textMuted)
+    TooltipBox(tooltip, enabled = visible) {
+        Box(
+            Modifier
+                .alpha(if (visible) 1f else 0f)
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (hovered) chipBackground else Color.Transparent)
+                .then(if (visible) Modifier.hoverable(interaction) else Modifier)
+                .then(if (visible) Modifier.clickable(onClick = onClick) else Modifier)
+                .padding(3.dp),
+        ) {
+            SvgGlyph(svg, 12.dp, textMuted)
+        }
     }
 }
 
@@ -10429,16 +10823,36 @@ private object MentionIndex {
     }
 }
 
-/** 选择框内的一项：可选前置图标，悬停高亮，选中项用强调色 + 圆点标识。 */
+/** 选择框内的一项：可选前置图标 / 尾部槽位，悬停高亮，选中项用强调色 + 圆点标识。 */
 @Composable
 private fun PopupItem(
     text: String,
     selected: Boolean = false,
     leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    onHoverChange: ((Boolean) -> Unit)? = null,
+    onBoundsChange: ((IntRect) -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    if (onHoverChange != null) {
+        LaunchedEffect(hovered) { onHoverChange(hovered) }
+    }
+    // 行在窗口里的矩形（不是父容器内坐标）：二级浮层与列表不在同一个 Popup 里，
+    // 只有窗口坐标能把它贴到这一行的右侧。
+    fun reportBounds(node: LayoutCoordinates) {
+        val origin = node.localToWindow(Offset.Zero)
+        val far = node.localToWindow(Offset(node.size.width.toFloat(), node.size.height.toFloat()))
+        onBoundsChange?.invoke(
+            IntRect(
+                left = origin.x.roundToInt(),
+                top = origin.y.roundToInt(),
+                right = far.x.roundToInt(),
+                bottom = far.y.roundToInt(),
+            ),
+        )
+    }
     // 与消息区卡片同一套语言：圆角 6dp、悬停用 rowHoverColor。
     val shape = RoundedCornerShape(6.dp)
     val background = when {
@@ -10449,6 +10863,7 @@ private fun PopupItem(
     Row(
         Modifier
             .fillMaxWidth()
+            .then(if (onBoundsChange != null) Modifier.onGloballyPositioned { reportBounds(it) } else Modifier)
             .padding(horizontal = 4.dp, vertical = 2.dp)
             .clip(shape)
             .background(background)
@@ -10473,6 +10888,10 @@ private fun PopupItem(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (trailing != null) {
+            Spacer(Modifier.width(6.dp))
+            trailing()
+        }
         if (selected) {
             Spacer(Modifier.width(8.dp))
             Box(
@@ -10735,6 +11154,7 @@ private object ToolPresentation {
         "fetch_url" -> "抓取"
         "rename_symbol" -> "重命名"
         "library_api" -> "库 API"
+        "archive_inspect" -> "归档清单"
         "project_dependencies" -> "依赖"
         "ask_user" -> "提问"
         "todo_write" -> "计划"
@@ -10772,6 +11192,7 @@ private object ToolPresentation {
         "fetch_url" -> ToolIcons.FETCH_URL
         "rename_symbol" -> ToolIcons.RENAME
         "library_api" -> ToolIcons.LIBRARY
+        "archive_inspect" -> ToolIcons.ARCHIVE
         "project_dependencies" -> ToolIcons.DEPENDENCIES
         "ask_user" -> ToolIcons.ASK_USER
         "todo_write" -> ToolIcons.TODO
@@ -10820,6 +11241,11 @@ private object ToolPresentation {
                 str("jar").substringAfterLast('/'),
                 str("class").ifBlank { str("filter") },
             ).filter { it.isNotBlank() }.joinToString(" · ").take(70)
+            // 归档清单：文件 + glob 才是这次调用真正问的问题。
+            "archive_inspect" -> listOf(
+                path.substringAfterLast('/').substringAfterLast('\\'),
+                str("glob"),
+            ).filter { it.isNotBlank() }.joinToString(" · ")
             // 依赖清单：默认是全部模块，带过滤词/模块名时直接把限定条件写出来。
             "project_dependencies" -> listOf(
                 str("module"),
@@ -11044,7 +11470,7 @@ private class SubAgentChatModel(
             measuredTokens = measuredTokens,
             measuredCompletionTokens = measuredCompletionTokens,
             measuredAgainstEstimate = measuredAgainstEstimate,
-            budgetTokens = settings.contextLength.coerceAtLeast(1),
+            budgetTokens = settings.activeContextLength().coerceAtLeast(1),
             encoding = TokenCounter.encodingLabelFor(settings.getActiveModel().name),
         )
     }

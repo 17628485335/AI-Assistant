@@ -42,6 +42,9 @@ class PsiTools : ToolProvider {
             Tool.of<GitInfoTool> { GitInfoTool(project).handle(it) },
             Tool.of<RenameSymbolTool> { RenameSymbolTool(project).handle(it) },
             Tool.of<LibraryApiTool> { LibraryApiTool(project).handle(it) },
+            // 归档包清单：`unzip -l` / `jar tf` 被 RunCommandTool 拦下之后，
+            // 「构建产物里打进了什么」必须有一个一次就能答完的正式入口。
+            Tool.of<ArchiveInspectTool> { ArchiveInspectTool(project).handle(it) },
             // 项目模型层：IDE 实际挂到 classpath 上的库清单。
             // 「pom 里有依赖、代码却报 Cannot resolve」时，一次调用就能看清根因是没同步，
             // 不必再用 ls ~/.m2 / mvn dependency:tree 一步步拼证据。

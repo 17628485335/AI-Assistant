@@ -127,6 +127,8 @@ class SubAgentContext(
             // 只读探索到软上限后收窄工具表：它是「扫完再写报告」的活，
             // 继续放行 search / find 只会把剩余步数花在扩范围上，到硬上限被截断（详见 ReActAgent）。
             convergeAfterSoftSteps = type.readOnly,
+            // 同一批里多条命令能否并发，取决于它们是不是只读。
+            readOnlyCommandGuard = readOnlyCommandGuard,
         )
         // 恢复时宿主传的是落盘历史（不含 system）：系统提示词必须在这里补在最前面，
         // 否则恢复出来的子代理会丢掉角色设定与工具约定，接着聊的语气和边界全变。

@@ -1,5 +1,6 @@
 package com.example.ide.action
 
+import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmClients
 import com.example.core.llm.LlmConfig
 import com.example.core.llm.LlmProtocol
@@ -21,6 +22,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.vcs.CommitMessageI
 import com.intellij.openapi.vcs.VcsDataKeys
 import java.nio.file.Path
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -31,6 +33,8 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * 优先级：暂存区 `git diff --cached` → 工作区 `git diff HEAD` → 未跟踪文件名。
  * 这样「只勾了部分文件」时生成的是勾选内容的描述，而不是整个工作区的。
+ *
+ * 一次进行中的生成记在 [Running] 里：按钮据此换成「停止」，再点一次就关掉响应体。
  */
 class GenerateCommitMessageAction : AnAction(
     "生成提交信息",
@@ -39,8 +43,13 @@ class GenerateCommitMessageAction : AnAction(
 ) {
 
     private companion object {
-        /** 正在生成的项目：避免连点发出多份请求，也用于禁用按钮。 */
-        val running: MutableSet<Project> = ConcurrentHashMap.newKeySet()
+        /**
+         * 正在生成的项目 → 当前请求的 client。
+         *
+         * 留着 client 是为了「停止」：取消只能靠 `cancelStream()` 关掉响应体，
+         * 光标记一个布尔量的话，阻塞在 socket 读上的线程收不到任何信号。
+         */
+        val running: MutableMap<Project, LlmClient> = ConcurrentHashMap()
 
         /** 送给模型的 diff 上限：改动很大时只取开头，成本与延迟都可控。 */
         const val DIFF_MAX_CHARS = 12_000
@@ -66,63 +75,30 @@ class GenerateCommitMessageAction : AnAction(
         val project = e.project
         // 只在提交面板里出现：拿不到提交消息控件说明当前不在提交上下文。
         val inCommitPanel = e.getData(VcsDataKeys.COMMIT_MESSAGE_CONTROL) != null
-        e.presentation.isEnabledAndVisible = project != null && inCommitPanel && project !in running
+        val generating = project != null && project in running
+        e.presentation.isEnabledAndVisible = project != null && inCommitPanel
+        // 生成中不再禁用按钮：此时它承担的是「停止」，禁用等于把唯一的出口也拿掉。
+        e.presentation.text = if (generating) "停止生成" else "生成提交信息"
+        e.presentation.description =
+            if (generating) "停止本次生成，已生成的内容不会被填入提交框" else "读取当前改动，让模型生成 Git 提交信息并填入提交框"
+        e.presentation.icon = SvgIcon.of(if (generating) ComposerIcons.STOP else ComposerIcons.SPARKLES, 16)
     }
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
+        // 已经有一份在跑：这次点击是「停止」。只关掉响应体，不动提交框——
+        // 半截的提交信息没有任何价值，写进去反而要用户自己删。
+        running[project]?.let { client ->
+            client.cancelStream()
+            return
+        }
         val control = e.getData(VcsDataKeys.COMMIT_MESSAGE_CONTROL) ?: return
-        if (!running.add(project)) return
 
-        // 提交框里可能已经有用户写的草稿：先取下来，生成结果追加在后面而不是覆盖。
-        val existing = e.getData(VcsDataKeys.COMMIT_MESSAGE_DOCUMENT)?.text.orEmpty()
         val profile = LlmSettings.getInstance().settings.getActiveModel()
         if (profile.apiKey.isBlank()) {
-            running.remove(project)
             notify(project, "请先在设置中配置模型 API Key", NotificationType.WARNING)
             return
         }
-
-        object : Task.Backgroundable(project, "生成提交信息", true) {
-            override fun run(indicator: ProgressIndicator) {
-                val generated = runCatching { generate(project, profile, indicator) }
-                    .getOrElse { error ->
-                        if (indicator.isCanceled) return
-                        notify(
-                            project,
-                            "生成提交信息失败：${error.message ?: error.javaClass.simpleName}",
-                            NotificationType.ERROR,
-                        )
-                        return
-                    }
-                if (generated.isBlank()) {
-                    notify(project, "生成提交信息失败：模型没有返回可用内容", NotificationType.WARNING)
-                    return
-                }
-                ApplicationManager.getApplication().invokeLater {
-                    control.setCommitMessage(merge(existing, generated))
-                }
-            }
-
-            override fun onFinished() {
-                running.remove(project)
-            }
-        }.queue()
-    }
-
-    private fun generate(
-        project: Project,
-        profile: LlmSettings.ModelProfile,
-        indicator: ProgressIndicator,
-    ): String {
-        val dir = ToolPaths.root(project)
-        val diff = collectChanges(dir)
-        if (diff.isBlank()) throw IllegalStateException("当前没有可提交的改动")
-        indicator.checkCanceled()
-
-        // 最近几条标题只用来对齐风格（type/scope 的写法、中文还是英文），不要求照抄内容。
-        val recent = git(dir, listOf("git", "--no-pager", "log", "-8", "--pretty=format:%s"))
-        indicator.checkCanceled()
 
         val client = LlmClients.create(
             LlmConfig(
@@ -134,6 +110,62 @@ class GenerateCommitMessageAction : AnAction(
                 protocol = LlmProtocol.fromId(profile.protocol),
             ),
         )
+        // 先登记再排队：update 由 EDT 轮询，登记之后按钮下一次刷新就变成「停止」。
+        running[project] = client
+
+        object : Task.Backgroundable(project, "生成提交信息", true) {
+            override fun run(indicator: ProgressIndicator) {
+                val generated = runCatching { generate(project, client, indicator) }
+                    .getOrElse { error ->
+                        if (error is CancellationException || indicator.isCanceled) return
+                        notify(
+                            project,
+                            "生成提交信息失败：${error.message ?: error.javaClass.simpleName}",
+                            NotificationType.ERROR,
+                        )
+                        return
+                    }
+                if (generated.isBlank()) {
+                    if (!indicator.isCanceled) {
+                        notify(project, "生成提交信息失败：模型没有返回可用内容", NotificationType.WARNING)
+                    }
+                    return
+                }
+                // 填之前再确认一次：取消可能发生在「内容已拿到、还没回填」这一瞬。
+                if (indicator.isCanceled) return
+                ApplicationManager.getApplication().invokeLater {
+                    // 提交框的现有内容由生成结果取代：用户点这个按钮就是要一段完整的提交信息，
+                    // 追加在草稿后面会得到两份标题，提交时还得自己删。
+                    control.setCommitMessage(generated)
+                }
+            }
+
+            override fun onFinished() {
+                running.remove(project)
+            }
+        }.queue()
+    }
+
+    /**
+     * 取改动 → 生成 → 清理成可直接提交的纯文本。
+     *
+     * [client] 由调用方创建并登记：停止按钮拿到的必须是同一个实例，
+     * 否则 `cancelStream()` 关不掉这里正在读的那条连接。
+     */
+    private fun generate(
+        project: Project,
+        client: LlmClient,
+        indicator: ProgressIndicator,
+    ): String {
+        val dir = ToolPaths.root(project)
+        val diff = collectChanges(dir)
+        if (diff.isBlank()) throw IllegalStateException("当前没有可提交的改动")
+        indicator.checkCanceled()
+
+        // 最近几条标题只用来对齐风格（type/scope 的写法、中文还是英文），不要求照抄内容。
+        val recent = git(dir, listOf("git", "--no-pager", "log", "-8", "--pretty=format:%s"))
+        indicator.checkCanceled()
+
         val response = client.chat(
             listOf(
                 Message.system(SYSTEM_PROMPT),
@@ -190,9 +222,6 @@ class GenerateCommitMessageAction : AnAction(
             .removePrefix("提交信息:")
             .trim()
     }
-
-    private fun merge(existing: String, generated: String): String =
-        if (existing.isBlank()) generated else existing.trimEnd() + "\n\n" + generated
 
     private fun notify(project: Project, message: String, type: NotificationType) {
         ApplicationManager.getApplication().invokeLater {

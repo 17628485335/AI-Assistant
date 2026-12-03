@@ -63,6 +63,8 @@ class RunCommandTool(private val project: Project) {
         // 与 run_tests 共用同一套定位顺序，找不到时给明确提示而不是让它盲试。
         val argv = BuildCommands.rewrite(dir, tokens)
 
+        // 启动时间要在进程起来之前记：产物是「这次命令写出来的」，与旧文件靠 mtime 区分。
+        val startedAt = System.currentTimeMillis()
         val result = try {
             ProcessRunner.run(dir, argv, timeoutMs, maxOutputChars = RAW_OUTPUT_LIMIT)
         } catch (e: IOException) {
@@ -94,7 +96,9 @@ class RunCommandTool(private val project: Project) {
             else -> emptyOutputMessage(tokens)
         }
         if (result.exitCode != 0 && !allowNonZero) throw ToolFailure(content)
-        return content
+        // 构建成功时把产物清单一并给出：「产物在哪、有几个、各多大」本该由这次命令回答，
+        // 否则模型要再花 2~4 轮去列目录、再查包里有什么（见 [BuildArtifacts]）。
+        return content + BuildArtifacts.summary(dir, argv, startedAt)
     }
 
     /**
@@ -237,28 +241,36 @@ class RunCommandTool(private val project: Project) {
     }
 
     /**
-     * 会吐出二进制或整包清单的命令：unzip -p 某个 .class、xxd/od/strings/cat 指向 class/jar、
-     * `jar tf` / `unzip -l` 列 jar 内容。
+     * 会吐出二进制或整包清单的命令：unzip -p 某个 .class、xxd/od/strings/cat 指向 class/jar，
+     * 以及 `jar tf` / `unzip -l` 列整包条目。
      *
-     * 这类调用在历史里很常见（想「看看库里有什么」），前者不可读、后者几千行被截断，
-     * 后续都是原样重试。统一在入口拦下并指向 library_api。
+     * 两类目标要分开指路：内容不可读（class 字节码）该用 library_api；
+     * 清单太长（条目几千行，截断后不可用）该用 archive_inspect——它按目录聚合、
+     * 能按 glob 收窄，一次调用就能回答「产物里到底有什么」。
+     * 此前一律指向 library_api，实测模型想确认打包产物时会连开六七轮换命令重试。
      */
     private fun binaryDumpHint(tokens: List<String>): String? {
         val name = tokens.first().substringAfterLast('/').lowercase()
         val targets = tokens.drop(1).filter { !it.startsWith("-") }
         val classTarget = targets.any { it.endsWith(".class") }
-        val archiveTarget = targets.any { it.endsWith(".jar") || it.endsWith(".zip") }
-        val hit = when (name) {
-            // unzip -p 吐二进制；-l 列出整包条目（几千行，截断后不可用）
-            "unzip" -> classTarget || (archiveTarget && tokens.any { it == "-l" })
-            "xxd", "od", "hexdump", "strings", "cat" -> classTarget || archiveTarget
-            // jar tf 列出的是整包条目（Spring 一个包几千行，截断后无法使用）；
-            // 只看类名用 library_api 的 filter，比整包清单更短也更准。
-            "jar" -> targets.firstOrNull() in setOf("t", "tf", "tv", "x", "xf") && (classTarget || archiveTarget)
+        val archiveTarget = targets.any { it.endsWith(".jar") || it.endsWith(".zip") || it.endsWith(".war") }
+        if (!classTarget && !archiveTarget) return null
+        val listing = when (name) {
+            // unzip -l 列整包条目；不列清单时（-p 取内容）走下面的反编译分支。
+            "unzip" -> archiveTarget && tokens.any { it == "-l" }
+            // jar tf / jar t 列条目；x / xf 是把内容解出来，与直接读二进制同类。
+            "jar" -> targets.firstOrNull() in setOf("t", "tf", "tv")
             else -> false
         }
-        if (!hit) return null
-        return "不要用 $name 直接读 class/jar：输出是乱码或几千行清单，定位不到任何 API。\n$LIBRARY_API_HINT"
+        if (listing) return "不要用 $name 列整包条目：几千行清单被截断后无法定位。\n$ARCHIVE_HINT"
+        val readBinary = when (name) {
+            "unzip" -> classTarget
+            "xxd", "od", "hexdump", "strings", "cat" -> classTarget || archiveTarget
+            "jar" -> targets.firstOrNull() in setOf("x", "xf")
+            else -> false
+        }
+        if (!readBinary) return null
+        return "不要用 $name 直接读 class/jar：输出是乱码，定位不到任何 API。\n$LIBRARY_API_HINT"
     }
 
     /**
@@ -291,6 +303,11 @@ class RunCommandTool(private val project: Project) {
         const val LIBRARY_API_HINT =
             "要查 jar 里的类与方法请用 library_api：只传完整类名（如 org.foo.Bar）即可自动定位 jar；" +
                 "不知道在哪个库时只传 filter，它会在项目依赖里按类名搜索。"
+
+        /** 列整包清单的统一指路文案：与 [LIBRARY_API_HINT] 分开，回答的是另一个问题。 */
+        const val ARCHIVE_HINT =
+            "要确认 zip/jar 里打进了哪些文件请用 archive_inspect：传 path 即按目录聚合，加 glob 只看某一类条目；" +
+                "它一次就给出条目数与体积，不用换几种命令反复试。"
 
         /** 小于该长度的输出不做去重：短日志里的重复往往有意义（diff、代码片段）。 */
         const val MIN_DEDUPE_CHARS = 2_000

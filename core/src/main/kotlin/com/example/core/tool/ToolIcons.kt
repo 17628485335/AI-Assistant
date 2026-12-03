@@ -300,6 +300,17 @@ object ToolIcons {
   <path d="M6 16v-4h12v4"/>
 </svg>"""
 
+    /** 归档包：拉链式封口的长方体，表示「一个打包好的 jar / zip」。 */
+    const val ARCHIVE: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3.5" y="4.5" width="17" height="15" rx="2"/>
+  <path d="M10 4.5v15"/>
+  <path d="M12 8h2.5"/>
+  <path d="M12 11.5h2.5"/>
+  <path d="M12 15h2.5"/>
+</svg>"""
+
     /** 长期记忆：芯片形状，外圈引脚表示「可被取回」。 */
     const val MEMORY: String = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
     fill="none" stroke="currentColor" stroke-width="2"

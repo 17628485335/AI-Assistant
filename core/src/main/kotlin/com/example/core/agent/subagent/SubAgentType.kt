@@ -37,7 +37,7 @@ enum class SubAgentType(
             "read_file", "list_directory", "glob_files", "search_code",
             "find_symbol", "file_outline", "find_references", "call_hierarchy",
             "read_diagnostics", "list_tests", "project_dependencies", "library_api",
-            "git_info", "read_log", "read_image", "web_search", "fetch_url",
+            "archive_inspect", "git_info", "read_log", "read_image", "web_search", "fetch_url",
             // 只读命令：不放开它，大范围扫描就只能退回主对话里自己 grep，
             // 子代理反而省不下上下文。逐步判定见宿主的只读命令守卫。
             RUN_COMMAND_TOOL,
@@ -56,6 +56,7 @@ enum class SubAgentType(
             "read_file", "list_directory", "glob_files", "search_code",
             "find_symbol", "file_outline", "find_references", "call_hierarchy",
             "read_diagnostics", "list_tests", "project_dependencies", "library_api",
+            "archive_inspect",
             "apply_edit", "edit_lines", "write_file", "apply_patch",
             "delete_path", "move_path", "rename_symbol",
             "run_command", "run_tests", "list_run_configurations", "run_configuration",

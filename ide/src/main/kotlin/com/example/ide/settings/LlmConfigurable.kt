@@ -59,6 +59,7 @@ private class ModelDraft(
     baseUrl: String = "https://api.openai.com/v1",
     reasoningEffort: String = "high",
     protocol: String = LlmProtocol.OPENAI.id,
+    contextLength: Int = 0,
 ) {
     var displayName by mutableStateOf(displayName)
     var name by mutableStateOf(name)
@@ -66,6 +67,11 @@ private class ModelDraft(
     var baseUrl by mutableStateOf(baseUrl)
     var reasoningEffort by mutableStateOf(reasoningEffort)
     var protocol by mutableStateOf(protocol)
+
+    /** 本模型的上下文窗口（token）；空串表示跟随全局，Apply 时写 0。 */
+    var contextLengthK by mutableStateOf(
+        if (contextLength > 0) contextLengthInK(contextLength).toString() else "",
+    )
 }
 
 private class LlmPageState(settings: LlmSettings.State) {
@@ -84,7 +90,9 @@ private class LlmPageState(settings: LlmSettings.State) {
     fun load(settings: LlmSettings.State) {
         drafts.clear()
         settings.models.forEach {
-            drafts += ModelDraft(it.displayName, it.name, it.apiKey, it.baseUrl, it.reasoningEffort, it.protocol)
+            drafts += ModelDraft(
+                it.displayName, it.name, it.apiKey, it.baseUrl, it.reasoningEffort, it.protocol, it.contextLength,
+            )
         }
         val index = drafts.indexOfFirst { it.displayName == settings.activeModelName }
         activeIndex = if (index >= 0) index else if (drafts.isNotEmpty()) 0 else -1
@@ -120,7 +128,8 @@ private class LlmPageState(settings: LlmSettings.State) {
                 draft.apiKey != origin.apiKey ||
                 draft.baseUrl != origin.baseUrl ||
                 draft.reasoningEffort != origin.reasoningEffort ||
-                draft.protocol != LlmProtocol.fromId(origin.protocol).id
+                draft.protocol != LlmProtocol.fromId(origin.protocol).id ||
+                contextLengthOfDraft(draft) != origin.contextLength
             ) {
                 return true
             }
@@ -164,6 +173,17 @@ class LlmConfigurable : Configurable {
 /** 上下文长度以 K（1000 token）为单位展示：输入 256 就是 256000 token。 */
 private fun contextLengthInK(tokens: Int): Int = (tokens + 500) / 1000
 
+/**
+ * 草稿里的每模型上下文窗口：留空 = 0，表示跟随全局。
+ *
+ * 保留 0 而不是在读取时补上全局值：否则用户只是打开设置页再点保存，
+ * 就把全局值固化成了这一个模型的私有值，之后改全局对他不再生效。
+ */
+private fun contextLengthOfDraft(draft: ModelDraft): Int =
+    (draft.contextLengthK.trim().toIntOrNull() ?: 0).let { k ->
+        if (k > 0) (k * 1000).coerceAtLeast(1000) else 0
+    }
+
 /** 把页面编辑态写回配置，并同步回页面（名称补全后的结果要立刻可见）。 */
 private fun persistModels(page: LlmPageState) {
     val settings = LlmSettings.getInstance().settings
@@ -177,6 +197,8 @@ private fun persistModels(page: LlmPageState) {
             // 空串/auto 只可能来自旧数据（已统一升级为 high），这里兼作兜底。
             reasoningEffort = draft.reasoningEffort.trim().lowercase().ifEmpty { "high" }
             protocol = LlmProtocol.fromId(draft.protocol).id
+            // 0 = 跟随全局；这里保留用户「没单独设置」的意图，不把全局值写死进来。
+            contextLength = contextLengthOfDraft(draft)
         }
     }
     val active = settings.models.getOrNull(page.activeIndex) ?: settings.models.firstOrNull()
@@ -294,6 +316,20 @@ private fun LlmPage(page: LlmPageState) {
                         }
                         HGap(6.dp)
                     }
+                }
+            }
+            FormRow(
+                "上下文长度 (K):",
+                hint = "该模型自己的上下文窗口，单位 K（1 K = 1000 token）。留空表示跟随「对话参数」里的全局值；" +
+                    "填了就只影响这一个模型，进度环、压缩阈值与子代理预算都按它算。",
+            ) {
+                NarrowField {
+                    SettingsTextField(
+                        value = current.contextLengthK,
+                        onValueChange = { current.contextLengthK = it.filter { c -> c.isDigit() }.take(7) },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = "跟随全局",
+                    )
                 }
             }
         }

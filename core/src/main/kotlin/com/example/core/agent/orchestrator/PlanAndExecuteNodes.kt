@@ -14,11 +14,11 @@ import java.util.UUID
  *
  * 通用文案（`ReActAgent.CONVERGE_HINT`）要求「按交付格式输出报告」——那是 explorer 的约定，
  * 而规划节点交的是计划条目。实测模型会在两者之间直接纠结（thinking 里逐条比对格式），
- * 一旦服从报告格式，`PlanFormat.parse` 就解析不到条目，整份计划被丢掉。
+ * 一旦服从报告格式，`PlanText.parse` 就解析不到条目，整份计划被丢掉。
  *
  * 两个节点各用一条，不能共用：规划节点交的是「这次要做的步骤」，replan 交的是
- * **完整计划**（已完成条目必须原样保留）。一句「只写 `[ ]` 行」会让 replan 把 `[x]`
- * 冲成待执行，`updatePlan` 之后已完成步骤就被重做一遍。
+ * **完整计划**（已完成条目必须原样保留）。一句「只写没标记的条目」会让 replan 把
+ * `（已完成）` 冲掉，`updatePlan` 之后已完成步骤就被重做一遍。
  *
  * 工具名单与 `ReActAgent.EXPAND_TOOLS` 对齐：漏掉 git / 引用 / 调用层级，模型会去调它们，
  * 白拿一次「已关闭」的回执；关闸从触发那一轮起一直生效（每轮按步数重算），
@@ -27,114 +27,17 @@ import java.util.UUID
 private const val PLAN_CONVERGE_HINT =
     "扩范围的工具已关闭（search / 目录 / glob / 符号 / 引用 / 调用层级 / git / shell 从这一轮起都不再执行）：" +
         "不要再试着扩大范围，剩下的步数只能用来精读已经定位到的文件。" +
-        "你是规划节点：确认够了就按输出格式只写计划条目行（有序列表、标题加粗，如 `1. [ ] **标题**：描述`；" +
-        "沿用现有计划里已完成的条目保留 `[x]`），" +
+        "你是规划节点：确认够了就按输出格式只写计划条目行（有序列表、标题加粗，如 `1. **标题**：描述`；" +
+        "沿用现有计划里已完成的条目在行尾保留 `（已完成）`），" +
         "缺哪些前提写进步骤描述；不要写「摘要 / 关键路径 / 风险」这类报告小节。"
 
 /** 重新规划节点的收敛提示：交的是完整计划，标记原样保留（见 [PLAN_CONVERGE_HINT] 的说明）。 */
 private const val REPLAN_CONVERGE_HINT =
     "扩范围的工具已关闭（search / 目录 / glob / 符号 / 引用 / 调用层级 / git / shell 从这一轮起都不再执行）：" +
         "不要再试着扩大范围，剩下的步数只能用来精读已经定位到的文件。" +
-        "你是重新规划节点：确认够了就按输出格式输出**完整计划**（有序列表、标题加粗）——已完成的条目保留 `[x]` 且描述逐字不改，" +
-        "失败的条目要么改写成可直接执行的 `[ ]`，要么标 `[-]` 并把原因写在该行末尾；" +
+        "你是重新规划节点：确认够了就按输出格式输出**完整计划**（有序列表、标题加粗）——已完成的条目在行尾保留 `（已完成）` 且描述逐字不改，" +
+        "没做成的条目要么改写成可直接执行的描述，要么在行尾写 `（已取消：原因）`；" +
         "不要写「摘要 / 关键路径 / 风险」这类报告小节。"
-
-/**
- * 计划文本的解析与规范化。
- *
- * 模型写计划时格式并不稳定（有无列表符号、`[x]` 大小写、`[✓]`、全角括号），
- * 而 [PlanAndExecuteState] 的进度完全建立在行首标记上：解析错一个标记，
- * 闸门就会把「已完成」当成「待执行」重做一遍。所以这里只认标记，其余一律丢弃。
- */
-internal object PlanFormat {
-
-    /**
-     * 有序列表序号：`1.` / `1、` / `1)`。
-     *
-     * 计划要输出成有序列表，序号必然会出现在行首；不认它的话一条都匹配不上，
-     * 整份计划会被当成「模型没按格式写」丢掉。序号本身不入库——它是位置，
-     * 由 [PlanAndExecuteState.steps] 现算，存下来只会在 replan 插入条目后错位。
-     */
-    private const val ORDERED_PREFIX = """(?:\d+\s*[.、)]\s*)?"""
-
-    /** 半角括号：`[ ]` / `[~]` / `[x]` / `[✓]` / `[-]`，前面允许有序序号与列表符号。 */
-    private val ITEM_HALF = Regex("""^\s*$ORDERED_PREFIX(?:[-*+]\s*)?\[( |~|x|X|✓|-)]\s*(.+?)\s*$""")
-
-    /** 全角括号：模型抄格式时偶尔写成 `［ ］`，只认半角会让整份计划解析成空。 */
-    private val ITEM_FULL = Regex("""^\s*$ORDERED_PREFIX(?:[-*+]\s*)?［( |~|x|X|✓|-)］\s*(.+?)\s*$""")
-
-    /** 代码围栏里的 `[x]` 是示例或说明，不是计划条目。 */
-    private const val FENCE = "```"
-
-    /**
-     * 单条计划的正文上限（含 `**标题**`）。
-     *
-     * 这份正文有三个读者：计划卡（用户确认前逐条读）、执行子代理（当这一步的任务）、
-     * replan（据此改计划）。实测模型会把调研结论整段塞进来——一条 200+ 字，
-     * 九条计划要滚三屏才算看完，而用户确认的其实只是「要做哪几步」。
-     *
-     * 提示词里已经要求「一条一句话（≤60 字）」，这里是硬兜底：模型偶尔仍会写长，
-     * 截断保证卡片与下游上下文都有确定的上界。上限比提示词的要求宽一倍，
-     * 正常写出来的条目不会被碰到，只有明显失控的那几条会被截。
-     */
-    const val MAX_ITEM_CHARS = 120
-
-    /**
-     * 从一段模型输出里抽出计划条目，返回 `[ ] 描述` 形式的原文。
-     *
-     * 有序序号只在这里剥掉：条目序号是位置（见 [ORDERED_PREFIX]），
-     * 而 `**标题**` 原样保留——界面靠它把标题渲染成加粗，正文不必来回增删标记。
-     *
-     * 单条超过 [MAX_ITEM_CHARS] 时截断（见 [clamp]）：plan 与 replan 都走这里，
-     * 双向截断后两边正文仍能逐字对上，进度不会被重新对齐。
-     *
-     * 跳过代码围栏内的行：模型常在解释里贴一段「格式是这样的」的示例，
-     * 那些 `[ ]` 会被当成真条目插进计划，用户会看到凭空多出来的步骤。
-     *
-     * 没有任何条目时返回空串：那表示「模型没按格式写」，调用方据此保持原计划不变，
-     * 而不是把计划清空——清空会让闸门以为任务已经结束。
-     */
-    fun parse(text: String): String {
-        val items = mutableListOf<String>()
-        var inFence = false
-        text.lineSequence().forEach { raw ->
-            if (raw.trimStart().startsWith(FENCE)) {
-                inFence = !inFence
-                return@forEach
-            }
-            if (inFence) return@forEach
-            val match = ITEM_HALF.find(raw) ?: ITEM_FULL.find(raw) ?: return@forEach
-            val body = clamp(match.groupValues[2].trim())
-            if (body.isEmpty()) return@forEach
-            items += "${markOf(match.groupValues[1])} $body"
-        }
-        return items.joinToString("\n")
-    }
-
-    /**
-     * 超长条目收到 [MAX_ITEM_CHARS] 以内，并补一个省略号表示「后面还有、已省略」。
-     *
-     * 优先在句读处收尾：卡在词中间的一句话既读不通，也看不出是被截的。
-     * 只在截断点足够靠后（过了一半）时才认那个句读，否则宁可硬切——
-     * 否则一条「标题：短句，然后极长的清单」会被截到只剩标题。
-     */
-    private fun clamp(body: String): String {
-        if (body.length <= MAX_ITEM_CHARS) return body
-        val cut = body.take(MAX_ITEM_CHARS)
-        val stop = cut.indexOfLast { it in "。；！？，,;" }
-        val head = if (stop >= MAX_ITEM_CHARS / 2) cut.take(stop) else cut
-        // 去掉截断处的标点与标记符号：留着会读成「。…」，加粗/代码段的收尾符被切掉一半时还会露出生记号。
-        return head.trimEnd(' ', '。', '；', '！', '？', '，', ',', ';', '：', ':', '*', '`') + "…"
-    }
-
-    /** 把各种写法归一到 [StepStatus.mark] 的四种标记。 */
-    private fun markOf(raw: String): String = when (raw.lowercase()) {
-        "x", "✓" -> StepStatus.DONE.mark
-        "~" -> StepStatus.RUNNING.mark
-        "-" -> StepStatus.SKIPPED.mark
-        else -> StepStatus.PENDING.mark
-    }
-}
 
 /**
  * 规划节点：读现状，把目标拆成可独立执行的步骤。
@@ -191,7 +94,7 @@ class PlanNode(
         if (hasReadTool && session.trace.callDigest.none { it.startsWith(READ_FILE_TOOL) }) {
             session.send(EVIDENCE_NUDGE, sink)
         }
-        val items = PlanFormat.parse(session.answer)
+        val items = PlanText.parse(session.answer)
         state.recordPlanNarrative(session.answer)
         // 解析不出条目时保持原计划：把计划清空等于告诉闸门「任务已结束」。
         if (items.isNotBlank()) {
@@ -212,8 +115,10 @@ class PlanNode(
         append("## 目标\n").append(state.userGoal.trim()).append('\n')
         // 已有计划时把原文与用户回应一起给它：用户说「开始」应原样返回，
         // 说「改成 X」才能在原计划上改，而不是从零再规划一份对不上的清单。
+        // 展示用 [PlanText.render] 而不是 planItems 原文：方括号标记不回到模型眼前，
+        // 它照抄回来就不会把内部标记混进计划正文。
         if (state.hasPlan) {
-            append("\n## 现有计划（上一轮已交用户确认）\n").append(state.planItems).append('\n')
+            append("\n## 现有计划（上一轮已交用户确认）\n").append(PlanText.render(state.steps)).append('\n')
             if (state.userFeedback.isNotBlank()) {
                 append("\n## 用户对这份计划的回应\n").append(state.userFeedback).append('\n')
             }
@@ -265,27 +170,28 @@ class PlanNode(
    - **静态审查/排查/调研类步骤**：写清核查的模块/文件范围与要产出的结论（关键调用链、问题点或确认结论），**不逐条列举核查点**——那是执行步骤读完代码后自己展开的。
 3. **全局审查与覆盖边界**：
    - 当目标是全项目审查、安全/Bug 扫描或全局梳理时，必须按模块或目录划出完整覆盖范围，**不能把当前 git 变更文件当作全部范围**。
-   - 若因上下文或成本限制存在无法覆盖的区域，必须在清单**最后一条**单独列出边界说明，格式为：`1. [ ] **未覆盖范围**：<区域/模块>（原因：<具体原因>）`，避免把局部结论当成全项目结论。
+   - 若因上下文或成本限制存在无法覆盖的区域，必须在清单**最后一条**单独列出边界说明，格式为：`1. **未覆盖范围**：<区域/模块>（原因：<具体原因>）`，避免把局部结论当成全项目结论。
 4. **已有计划的增量调整（重要）**：
    - 当对话中已存在计划时，严格按用户反馈调整：
-     - 用户确认同意：条目、顺序、描述都不动，按输出格式重新编号输出整份计划（描述逐字照抄）。
-     - 用户要求修改：仅修改对应条目，其余未涉及的条目（尤其是所有 `[x]` 已完成条目）**必须逐字原样保留，严禁修改措辞、标点或合并拆分**（下游按条目文本严格对齐进度）。
+     - 用户确认同意：条目、顺序、描述都不动，按输出格式重新编号输出整份计划（含行尾标记，逐字照抄）。
+     - 用户要求修改：仅修改对应条目，其余未涉及的条目（尤其是行尾带 `（已完成）` 的条目）**必须逐字原样保留，严禁修改措辞、标点或合并拆分**（下游按条目文本严格对齐进度）。
 
 ## 输出格式（严格遵守）
-- **第一行必须直接以 `1. [ ] ` 或 `1. [x] ` 开头**，严禁输出任何标题、开场白、解释说明或代码块包裹。
+- **第一行必须直接以 `1. ` 开头**，严禁输出任何标题、开场白、解释说明或代码块包裹。
 - 整份计划是一个**有序列表**：每条一行，序号从 1 起连续递增，行格式固定为
-  `序号. 状态标记 **加粗标题**：具体描述`。
+  `序号. **加粗标题**：具体描述`。
+- **不要写 `[ ]` / `[x]` / `[-]` 这类方括号标记**：待执行的条目直接写描述，不加任何前缀。
 - **标题必须用 `**` 包起来加粗**，只写「这一步做什么」，控制在 16 字以内；标题后用中文冒号 `：`
   接要改/要看的东西与验证方式。
 - **一条计划就是一句话，整条不超过 60 字**（标题 + 描述合计）：只写「哪个文件/模块 + 怎么验证」。
   不要罗列需要核查的点、不要贴行号清单、不要写方法说明与背景分析——
   那些是执行步骤读代码时自己决定的，写进计划只会让用户读不完。超过 60 字的条目会被截断。
-- 状态标记三种：`[ ]` 待执行；`[x]` 已完成（仅在沿用现有计划时出现，描述逐字照抄）；
-  `[-]` 取消（原因写在该行末尾）。
+- 只有两种行尾标记：沿用现有计划时，已完成的条目在描述末尾保留 `（已完成）`；
+  取消的条目在末尾写 `（已取消：原因）`。
 - 只输出条目行，不要表头、小结、分隔线。示例：
-  1. [ ] **核查启动与配置类**：`ThgplatformAdminApplication.java`、`bootstrap.yml`（nacos 端口 / namespace），核完跑 `:admin:compileKotlin`。
-  2. [x] **定位 NPE 根因**：`SshContextListener.kt:22` 未判空，上一轮已确认（逐字照抄）。
-- 反例（太长，会被截断，不要这样写）：`1. [ ] 审查订阅订单主流程（最大风险面）：完整读 admin/service/impl/SysCompanyBusinessSubscribeServiceImpl.java（1932 行，按 page/save/audit/terminate 分段读），核查金额合计与退款计算精度、@Transactional 自调用失效、状态机缺幂等与乐观锁、单号生成并发重复……`
+  1. **核查启动与配置类**：`ThgplatformAdminApplication.java`、`bootstrap.yml`（nacos 端口 / namespace），核完跑 `:admin:compileKotlin`。
+  2. **定位 NPE 根因**：`SshContextListener.kt:22` 未判空，上一轮已确认（已完成）。
+- 反例（太长，会被截断，不要这样写）：`1. **审查订阅订单主流程**：完整读 admin/service/impl/SysCompanyBusinessSubscribeServiceImpl.java（1932 行，按 page/save/audit/terminate 分段读），核查金额合计与退款计算精度、@Transactional 自调用失效、状态机缺幂等与乐观锁、单号生成并发重复……`
 - 条数控制：常规任务控制在 **8 条以内**（若大型审查/多模块任务确需拆分，优先保证单步可在十余步内完成）；若经精读后确认无需任何改动，输出 1 条确认核查即可。
         """.trimIndent()
     }
@@ -389,7 +295,8 @@ class ExecuteNode(
 
         append("\n## 完整计划\n")
         state.steps.forEach { item ->
-            append(item.status.mark).append(' ').append(item.text)
+            // 与 plan / replan 同一套编号渲染：三处看到的计划长得一样，模型不会在两套格式间猜。
+            append(PlanText.lineOf(item))
             if (item.index == step.index) append("   ← 当前")
             append('\n')
         }
@@ -514,7 +421,7 @@ class ExecuteNode(
  * 为什么每步都要过：执行结果会推翻前提（接口签名不对、验证失败、范围比预想大），
  * 而计划是用户确认过的承诺——改写它必须是一个显式动作，不能靠执行节点顺手加条目。
  *
- * 失败条目在这里处置：拆小、换方案，或标 `[-]` 取消。原样留在计划里等于允许
+ * 失败条目在这里处置：拆小、换方案，或在行尾写 `（已取消：原因）`。原样留在计划里等于允许
  * execute → replan → execute 无限重试，只能靠步数上限兜底。
  */
 class RePlanNode(
@@ -534,18 +441,18 @@ class RePlanNode(
             sessionId = "replan-${UUID.randomUUID()}",
             // 与 [PlanNode] 同一口径：节点绕过子代理策略，根目录与共享规则要自己补。
             systemPrompt = context.systemPromptFor(SYSTEM_PROMPT.replace(ROOT_PLACEHOLDER, context.rootNote)),
-            // 不能复用 [PLAN_CONVERGE_HINT]：那条写的是「只写 `[ ]` 行」，
-            // 会把已完成的 `[x]` 冲成待执行，updatePlan 之后重做一遍。
+            // 不能复用 [PLAN_CONVERGE_HINT]：那条写的是「只写没标记的条目」，
+            // 会把行尾的 `（已完成）` 冲掉，updatePlan 之后已完成的步骤重做一遍。
             convergeHint = REPLAN_CONVERGE_HINT,
         )
         onSession(session)
         session.stream(sink)
-        val items = PlanFormat.parse(session.answer)
+        val items = PlanText.parse(session.answer)
         if (items.isNotBlank()) state.updatePlan(items)
         state.advance()
         // 计划没变不代表 replan 失败——它可能判断「不需要调整」，这是健康情况。
         // 真正要拦的是「同一步反复失败」：失败到第三次再派一次只会原样再失败，
-        // 标 [-] 交给收尾，比耗到图的步数上限有用。
+        // 标成已取消交给收尾，比耗到图的步数上限有用。
         val stuck = state.step?.takeIf { it.isOpen && state.attempts(it.index) >= MAX_ATTEMPTS }
         if (stuck != null) {
             state.markStep(stuck.index, StepStatus.SKIPPED)
@@ -558,7 +465,7 @@ class RePlanNode(
 
     private fun taskOf(state: PlanAndExecuteState): String = buildString {
         append("## 目标\n").append(state.userGoal.trim()).append('\n')
-        append("\n## 当前计划\n").append(state.planItems.trim()).append('\n')
+        append("\n## 当前计划\n").append(PlanText.render(state.steps)).append('\n')
         val done = state.stepSummaries.entries.joinToString("\n") { "第 ${it.key + 1} 步：${it.value}" }
         if (done.isNotBlank()) append("\n## 各步结论\n").append(done).append('\n')
     }.trimEnd()
@@ -574,25 +481,25 @@ class RePlanNode(
 
             ## 规则
             - 输出的是完整计划，不是差异：它会整份替换现有计划，漏掉的条目等于被删掉。
-            - 已完成的条目必须保留 `[x]`，而且描述逐字不改：写回 `[ ]` 会让它被重做一遍；
+            - 已完成的条目必须保留行尾的 `（已完成）`，而且描述逐字不改：去掉标记会让它被重做一遍；
               改措辞会让该步的执行结论对不上（计划进度按条目正文对齐，改了就丢）。
-            - 计划里的 `[~]` 表示「上次尝试过但没成功、仍未完成」，不是「正在执行」：
-              不要原样留着再派一次，要么改写成可直接执行的 `[ ]`（拆小或换方案），
-              要么标 `[-]` 取消。
-            - 取消某条时把原因写在该行末尾，不要另起一段解释——除了条目行，其余内容都会被丢弃。
-            - 执行中发现范围扩大：追加新条目；范围缩小：把多余条目标 `[-]`。
+            - 没有行尾标记的条目是「待执行，或上次尝试过但没成功」：上次没做成的不要原样留着再派一次，
+              要么改写描述（拆小或换方案），要么在行尾写 `（已取消：原因）`。
+            - 取消某条时把原因写进行尾的 `（已取消：原因）`，不要另起一段解释——除了条目行，其余内容都会被丢弃。
+            - 执行中发现范围扩大：追加新条目；范围缩小：把多余条目改写成 `（已取消：原因）`。
             - 条目保持精炼：新写或改写的条目一条一句话（整条不超过 60 字），不罗列核查点与行号清单；
               已完成的条目逐字照抄，不要借机改写长度。
-            - 计划不需要调整时，按输出格式重新编号输出当前计划（条目、顺序、描述都不动）。
+            - 计划不需要调整时，按输出格式重新编号输出当前计划（条目、顺序、描述、行尾标记都不动）。
             - 只读：不修改任何文件，也不跑构建与测试。
             - 条目数不要超过原计划（全项目审查类计划最多 12 条，其他最多 8 条）：
               要加新条目时先删掉已经没必要的条目，不要让计划越滚越长。
 
             ## 输出格式（只输出这些行，不要标题、不要解释）
-            - 有序列表：序号从 1 起连续递增，标题必须用 `**` 加粗，行格式 `序号. 状态标记 **加粗标题**：描述`。
-              1. [x] **已完成的步骤**：描述逐字照抄
-              2. [ ] **待执行或刚改写好的步骤**：描述
-              3. [-] **取消的步骤**：描述（原因写在这行末尾）
+            - 有序列表：序号从 1 起连续递增，标题必须用 `**` 加粗，行格式 `序号. **加粗标题**：描述`。
+            - **不要写 `[ ]` / `[x]` / `[-]` 这类方括号标记**：待执行或改写好的条目直接写描述，不加任何前缀。
+              1. **已完成的步骤**：描述逐字照抄（已完成）
+              2. **待执行或刚改写好的步骤**：描述
+              3. **取消的步骤**：描述（已取消：环境不具备）
         """.trimIndent()
     }
 }

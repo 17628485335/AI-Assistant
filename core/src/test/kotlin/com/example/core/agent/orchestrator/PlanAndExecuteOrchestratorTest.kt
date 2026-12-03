@@ -86,6 +86,9 @@ class PlanAndExecuteOrchestratorTest {
         assertEquals("[x] 读代码\n[x] 改代码", state.planItems)
         assertEquals(2, state.stepSummaries.size)
         assertTrue(result.answer.contains("读代码"))
+        // 最终输出是给人看的编号列表，不带 `[x]` / `[ ]` 这类内部进度标记。
+        assertFalse(result.answer.contains("[x]"))
+        assertFalse(result.answer.contains("[ ]"))
         // stepMessages 保留完整 ReAct 对话：system + user + 每轮 assistant。
         val firstStep = state.messagesOf(0)
         assertTrue(firstStep.size >= 3)
@@ -207,7 +210,7 @@ class PlanAndExecuteOrchestratorTest {
 
     @Test
     fun `plan format normalizes markers and drops prose`() {
-        val parsed = PlanFormat.parse(
+        val parsed = PlanText.parse(
             """
             好的，计划如下：
             - [ ] 读代码
@@ -221,7 +224,7 @@ class PlanAndExecuteOrchestratorTest {
 
     @Test
     fun `plan format accepts full-width brackets and skips code fences`() {
-        val parsed = PlanFormat.parse(
+        val parsed = PlanText.parse(
             """
             格式示例：
             ```
@@ -237,33 +240,63 @@ class PlanAndExecuteOrchestratorTest {
     @Test
     fun `plan format keeps bold titles and drops ordered numbering`() {
         // 计划是有序列表：序号只表示位置，入库时剥掉；`**标题**` 要留住，界面靠它加粗。
-        val parsed = PlanFormat.parse(
+        val parsed = PlanText.parse(
             """
             1. [ ] **核查启动配置**：只读 bootstrap.yml
             2、[x] **补齐默认值**：nacos 端口改为 18848
             3) [-] **跳过 E2E**：环境不具备
-            4. **没有状态标记的序号行**：不算条目
+            4. **不带状态标记的条目**：按待执行入库
             """.trimIndent(),
         )
         assertEquals(
             "[ ] **核查启动配置**：只读 bootstrap.yml\n" +
                 "[x] **补齐默认值**：nacos 端口改为 18848\n" +
-                "[-] **跳过 E2E**：环境不具备",
+                "[-] **跳过 E2E**：环境不具备\n" +
+                "[ ] **不带状态标记的条目**：按待执行入库",
             parsed,
         )
+    }
+
+    @Test
+    fun `bracketless items use trailing tags for status`() {
+        // 对外格式不带方括号：状态靠行尾的「（已完成）/（已取消：原因）」带回来。
+        val parsed = PlanText.parse(
+            """
+            好的，计划如下：
+            1. **核查启动配置**：只读 bootstrap.yml
+            2. **补齐默认值**：nacos 端口改为 18848（已完成）
+            3. **跳过 E2E**：环境不具备（已取消：没有测试库）
+            4. 这不是条目：缺少加粗标题
+            """.trimIndent(),
+        )
+        assertEquals(
+            "[ ] **核查启动配置**：只读 bootstrap.yml\n" +
+                "[x] **补齐默认值**：nacos 端口改为 18848\n" +
+                "[-] **跳过 E2E**：环境不具备（已取消：没有测试库）",
+            parsed,
+        )
+    }
+
+    @Test
+    fun `render shows numbered plan without bracket marks`() {
+        val state = PlanAndExecuteState()
+        state.updatePlan("[x] **读代码**：入口\n[ ] **改代码**：改签名")
+
+        // 三个节点给模型看的计划都是这一份：编号 + 行尾完成标记，不带 `[ ]` / `[x]`。
+        assertEquals("1. **读代码**：入口（已完成）\n2. **改代码**：改签名", PlanText.render(state.steps))
     }
 
     @Test
     fun `overlong plan items are clamped`() {
         // 一条 200+ 字的计划会让计划卡要滚三屏才读完：正文必须有硬上限。
         val long = "**核查订阅主流程**：" + "完整读一遍该服务并核查金额合计与退款计算精度".repeat(12)
-        val parsed = PlanFormat.parse("1. [ ] $long\n2. [ ] **短条目**：一句话说明")
+        val parsed = PlanText.parse("1. [ ] $long\n2. [ ] **短条目**：一句话说明")
 
         val lines = parsed.lines()
         assertEquals(2, lines.size)
         assertTrue(lines[0].endsWith("…"))
         val body = lines[0].removePrefix("[ ] ")
-        assertTrue(body.length <= PlanFormat.MAX_ITEM_CHARS + 1, "超长条目应收在硬上限内（实际 ${body.length}）")
+        assertTrue(body.length <= PlanText.MAX_ITEM_CHARS + 1, "超长条目应收在硬上限内（实际 ${body.length}）")
         // 正常长度的条目一个字符都不动。
         assertEquals("[ ] **短条目**：一句话说明", lines[1])
     }

@@ -52,12 +52,7 @@ enum class StepStatus(val mark: String) {
 
     companion object {
         /** 从已清洗过的条目行解析状态；认不出的标记一律当 [PENDING]。 */
-        fun of(line: String): StepStatus = when {
-            line.startsWith("[~]") -> RUNNING
-            line.startsWith("[x]", ignoreCase = true) || line.startsWith("[✓]") -> DONE
-            line.startsWith("[-]") -> SKIPPED
-            else -> PENDING
-        }
+        fun of(line: String): StepStatus = PlanText.statusOf(line)
     }
 }
 
@@ -299,8 +294,8 @@ open class PlanAndExecuteState(
 
     /** 计划条目，从 [planItems] 现算（理由见类注释）。 */
     val steps: List<PlanStep>
-        get() = linesOf(planItems).mapIndexed { index, line ->
-            PlanStep(index = index, text = line.substringAfter(']', line).trim(), status = StepStatus.of(line))
+        get() = PlanText.items(planItems).mapIndexed { index, item ->
+            PlanStep(index = index, text = item.text, status = item.status)
         }
 
     /** 游标指向的条目；越界或还没开始时为 null。 */
@@ -431,14 +426,14 @@ open class PlanAndExecuteState(
      * 同一正文出现多次时按出现顺序依次消耗，避免两条相同描述共用一份结论。
      */
     private fun remapByText(items: String): Remap {
-        val newSteps = linesOf(items)
-        val oldSteps = linesOf(planItems)
+        val newSteps = PlanText.lines(items)
+        val oldSteps = PlanText.lines(planItems)
         val used = HashSet<Int>()
         val indexMap = HashMap<Int, Int>()
 
         oldSteps.forEachIndexed { oldIndex, oldLine ->
-            val key = normalize(oldLine)
-            val newIndex = newSteps.indices.firstOrNull { it !in used && normalize(newSteps[it]) == key }
+            val key = PlanText.matchKey(oldLine)
+            val newIndex = newSteps.indices.firstOrNull { it !in used && PlanText.matchKey(newSteps[it]) == key }
             if (newIndex != null) {
                 used += newIndex
                 indexMap[oldIndex] = newIndex
@@ -456,13 +451,6 @@ open class PlanAndExecuteState(
         return Remap(summaries, messages, indexMap[currentStep] ?: -1)
     }
 
-    /** 条目正文的比较键：去掉状态标记与列表符号，压掉所有空白。 */
-    private fun normalize(line: String): String =
-        line.substringAfter(']', line)
-            .trim()
-            .trimStart('-', '*', '•', ' ')
-            .filterNot { it.isWhitespace() }
-
     private data class Remap(
         val summaries: Map<Int, String>,
         val messages: Map<Int, MutableList<Message>>,
@@ -478,11 +466,7 @@ open class PlanAndExecuteState(
      */
     open fun markStep(index: Int, status: StepStatus) {
         if (index < 0 || !hasPlan) return
-        val lines = linesOf(planItems)
-        if (index >= lines.size) return
-        val updated = lines.toMutableList()
-        updated[index] = "${status.mark} ${updated[index].substringAfter(']', updated[index]).trim()}"
-        updatePlanItems(updated.joinToString("\n"))
+        updatePlanItems(PlanText.applyMark(planItems, index, status))
     }
 
     /** 收尾：记下最终答案，游标归位。 */
@@ -534,7 +518,7 @@ open class PlanAndExecuteState(
          *
          * 只看行数：`[ ] / [~] / [x] / [-]` 都是条目，进度就在标记里。
          */
-        fun countOf(items: String): Int = linesOf(items).size
+        fun countOf(items: String): Int = PlanText.countOf(items)
 
         /**
          * 计划原文 → 去掉状态标记的正文，用来判断「计划是不是被改写了」。
@@ -542,8 +526,7 @@ open class PlanAndExecuteState(
          * 只做去标记，不做归一化：中文措辞的「更具体」与「换成另一件事」
          * 在字面上分不开，归一化只会制造假阳性。
          */
-        fun bodyOf(items: String): String =
-            linesOf(items).joinToString("\n") { it.substringAfter(']', it).trim() }
+        fun bodyOf(items: String): String = PlanText.bodyOf(items)
 
         /**
          * 计划是否全部完成/取消。
@@ -551,16 +534,9 @@ open class PlanAndExecuteState(
          * 空计划也算 true（空集的 `all{}` 恒为真），判断「还有没有活没干完」时
          * 必须先用 [hasPlan] 排除空计划。
          */
-        fun isFinished(items: String): Boolean =
-            linesOf(items).all { line ->
-                line.startsWith("[x]", true) || line.startsWith("[✓]") || line.startsWith("[-]")
-            }
+        fun isFinished(items: String): Boolean = PlanText.isFinished(items)
 
         /** 逐行清洗：去掉列表符号与前导空白，空行不计。 */
-        fun linesOf(items: String): List<String> =
-            items.lineSequence()
-                .map { it.trim().trimStart('-', '*', '•', ' ').trim() }
-                .filter { it.isNotEmpty() }
-                .toList()
+        fun linesOf(items: String): List<String> = PlanText.lines(items)
     }
 }

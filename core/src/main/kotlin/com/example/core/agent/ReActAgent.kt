@@ -7,6 +7,7 @@ import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmResponse
 import com.example.core.llm.LlmStreamEvent
 import com.example.core.llm.LlmUsage
+import com.example.core.agent.orchestrator.PlanText
 import com.example.core.agent.subagent.DISPATCH_SUBAGENT_TOOL
 import com.example.core.agent.subagent.RUN_COMMAND_TOOL
 import com.example.core.agent.subagent.SubAgentType
@@ -26,6 +27,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.runBlocking
@@ -84,6 +86,17 @@ class ReActAgent(
      */
     private val readOnlyCommandGuard: ((String) -> String?)? = null,
     /**
+     * 「这条 `run_command` 要不要先问用户」的判据，由宿主注入（core 不知道平台的命令集）。
+     *
+     * 返回 null = 普通命令，照常执行；返回文本 = 命中原因，先发 [AgentStreamEvent.CommandApprovalRequested]
+     * 画卡片，再挂起等 [CommandApprovalHandler]。没有宿主回调时危险命令一律取消——
+     * 宁可少跑一条，也不能在没人点头的情况下动手。
+     *
+     * 与 [readOnlyCommandGuard] 的分工：那个只决定同一批能不能并发；这里决定能不能启动。
+     * 两者都要看命令本身，不能只看工具名。
+     */
+    private val dangerousCommandGuard: ((String) -> String?)? = null,
+    /**
      * 上次会话结束时的编排状态，由会话层落盘、重建 agent 时传回。
      *
      * 少了它，「计划待确认」只活到 `AgentPoolService.invalidate()` 为止：
@@ -131,6 +144,19 @@ class ReActAgent(
      */
     override fun setDispatchPolicy(policy: DispatchPolicy) {
         dispatchPolicy = policy
+    }
+
+    /**
+     * 本轮的危险命令审批通道，与 [dispatchPolicy] 一样每请求重装。
+     *
+     * 不能放进构造器：用户点的是某一轮消息流里的那张卡，而 agent 实例跨轮复用；
+     * 上一轮遗留的 continuation 会让新的一轮被旧卡片决定。
+     */
+    @Volatile
+    private var commandApprovalHandler: CommandApprovalHandler? = null
+
+    override fun setCommandApprovalHandler(handler: CommandApprovalHandler?) {
+        commandApprovalHandler = handler
     }
 
     /**
@@ -266,6 +292,9 @@ class ReActAgent(
         var noInfoStreak = 0
         // 工具显式要求结束本轮（ask_user）：把它的内容作为本轮回答，不再请求模型。
         var stopWith: String? = null
+        // 危险命令被用户点「取消」：同样以一条回执结束本轮，但它不是 ask_user，
+        // 不能把 awaitingUserInput 置位——否则队列会被误暂停，输入框也会一直等一句回答。
+        var commandCanceled = false
         // 本轮是否执行过 ask_user（成功与否都算）：执行过就说明选择已经交到用户手里，
         // 收尾时不再补确认卡片——否则界面上会并排出现两张同类提问。
         var askedUser = false
@@ -472,6 +501,11 @@ class ReActAgent(
                 scans = scanCalls,
                 released = released || planItems.isNotEmpty(),
             )
+
+            // 危险命令闸门：对所有「本来会执行」的 run_command 逐条问宿主判据，
+            // 命中就先把卡片送出去，再挂在这里等决定。放在所有闸门之后、执行之前，
+            // 是为了保证「卡片出现时进程一定还没启动」，也避免为被别的闸门拦下的命令弹卡。
+            resolveCommandApprovals(toolCalls, pending, results) { commandCanceled = true }
 
             // 这一批真正会被执行的调用：闸门拦下的不在里面。解禁信号只能由「真的执行了」触发。
             val executed = pending.toSet()
@@ -739,7 +773,9 @@ class ReActAgent(
                     steps,
                     finishReason,
                     // ask_user 这类工具结束本轮时，问题就是本轮的全部输出，没有「最终回答」是正常的。
-                    awaitingUserInput = stopWith != null || autoAsked || resumeAsked,
+                    // 危险命令点「取消」也会 stop，但它不是提问：用户不需要再回一句话，
+                    // 队列和输入框都该立刻恢复可用。
+                    awaitingUserInput = (stopWith != null && !commandCanceled) || autoAsked || resumeAsked,
                     // 框架强制收尾时把原因报上去：界面据此说明「工具为什么被关」。
                     // 两种成因分开写：停滞是「模型在绕圈」，步数上限是「配置就这么长」，
                     // 用户该做的事完全不同（换思路 vs 调大上限）。
@@ -1059,6 +1095,69 @@ class ReActAgent(
     }
 
     /**
+     * 危险命令闸门：执行前逐条问宿主，命中就发卡片并挂起等用户决定。
+     *
+     * 与上面几道闸门最大的区别是它一定会产生一条结果回执：模型已经请求过这次调用，
+     * 协议要求每个 tool_call 都有对应的 tool 消息，不能只把卡片画在界面上却让历史缺一条。
+     * 所以「跳过 / 取消」都写进 [results]，由正常的结果循环落库并上屏。
+     *
+     * [onCanceled] 只负责把「用户点的是取消」这件事传出去：它与 ask_user 的 stop 不同，
+     * 不该让宿主把这一轮当成「还在等一句回答」而暂停队列。
+     */
+    private suspend fun FlowCollector<AgentStreamEvent>.resolveCommandApprovals(
+        toolCalls: List<ToolCall>,
+        pending: MutableList<Int>,
+        results: Array<ToolResult?>,
+        onCanceled: () -> Unit,
+    ) {
+        val guard = dangerousCommandGuard ?: return
+        var canceled = false
+        for (index in pending.toList()) {
+            if (canceled) break
+            val call = toolCalls[index]
+            if (call.name != RUN_COMMAND_TOOL) continue
+            val command = argString(call.arguments, COMMAND_ARG)?.trim().orEmpty()
+            if (command.isEmpty()) continue
+            // 判据抛异常时按「没命中」处理：宿主守卫出错不该让整轮对话失败。
+            val reason = runCatching { guard(command) }.getOrNull() ?: continue
+            checkCanceled()
+            val request = CommandApprovalRequest(
+                id = call.id.ifBlank { "cmd-$index-${System.nanoTime()}" },
+                callId = call.id,
+                command = command,
+                cwd = argString(call.arguments, CWD_ARG),
+                reason = reason,
+            )
+            // 事件必须先到达：宿主收到它才会把卡片挂到那条工具调用上并交回决定。
+            emit(AgentStreamEvent.CommandApprovalRequested(request))
+            val decision = commandApprovalHandler?.decide(request) ?: CommandDecision.CANCEL
+            checkCanceled()
+            when (decision) {
+                CommandDecision.ALLOW -> Unit
+                CommandDecision.SKIP -> {
+                    pending.remove(index)
+                    results[index] = ToolResult(
+                        false,
+                        "用户选择跳过：这条命令没有执行。请换一种做法，或直接说明这一步做不了。",
+                        noNewInfo = true,
+                    )
+                }
+                CommandDecision.CANCEL -> {
+                    pending.remove(index)
+                    results[index] = ToolResult(
+                        false,
+                        "用户点取消：这条命令没有执行，本轮已停止。",
+                        stop = true,
+                        noNewInfo = true,
+                    )
+                    canceled = true
+                    onCanceled()
+                }
+            }
+        }
+    }
+
+    /**
      * 扫描闸门：主对话自己扫仓库时，第 [SCAN_GATE_AFTER] 次之后一律不执行。
      *
      * 判据是「按范围取了多少次」而不是「读了多少文件」：[SCAN_TOOLS] 那四个工具与 shell 里的
@@ -1320,21 +1419,15 @@ class ReActAgent(
      *
      * 条目数只看行数；[PlanSummary.finished] 只看行首状态标记（全部完成/取消或清空）。
      * 恢复时走这里：磁盘上只有原文，没有派生值。
+     *
+     * 解析交给 [PlanText]：这套标记的认法只在一个地方，界面、编排器、这里不会各认一套。
      */
-    private fun summaryOfItems(items: String): PlanSummary {
-        val lines = items.lineSequence()
-            .map { it.trim().trimStart('-', '*', '•', ' ').trim() }
-            .filter { it.isNotEmpty() }
-            .toList()
-        return PlanSummary(
-            count = lines.size,
-            finished = lines.all { line ->
-                line.startsWith("[x]", true) || line.startsWith("[✓]") || line.startsWith("[-]")
-            },
-            body = lines.joinToString("\n") { it.substringAfter(']', it).trim() },
-            raw = items,
-        )
-    }
+    private fun summaryOfItems(items: String): PlanSummary = PlanSummary(
+        count = PlanText.countOf(items),
+        finished = PlanText.isFinished(items),
+        body = PlanText.bodyOf(items),
+        raw = items,
+    )
 
     /**
      * 计划还没走完：还有条目停在 `[ ]` / `[~]`。
@@ -1688,6 +1781,8 @@ class ReActAgent(
 
         /** `run_command` 的命令参数名：与工具声明一致（见 `SubAgentContext.COMMAND_ARG`）。 */
         private const val COMMAND_ARG = "command"
+        /** `run_command` 的工作目录参数名：审批卡片要把「在哪儿执行」一起给用户看。 */
+        private const val CWD_ARG = "cwd"
         /** git 工具名，与 `GitInfoTool` 的 `@ToolMeta(name)` 保持一致。 */
         private const val GIT_INFO_TOOL = "git_info"
 

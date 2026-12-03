@@ -1,5 +1,7 @@
 package com.example.ide.tools
 
+import com.example.core.agent.orchestrator.PlanText
+import com.example.core.agent.orchestrator.StepStatus
 import com.example.core.tool.ToolIcons
 import com.example.core.tool.ToolMeta
 import com.example.core.tool.ToolParam
@@ -76,30 +78,23 @@ class TodoWriteTool {
         /**
          * 计划原文 → 条目列表。
          *
-         * 输入框上方的进度卡片与工具结果必须拿到同一份解析结果，所以只留这一处：
-         * 允许 `-` / `*` / `•` 列表符号，缺少状态标记的裸文本按待办处理。
+         * 解析交给 core 的 [PlanText]：计划文本的标记、编号、行尾完成标记只在一个地方认，
+         * 界面这边只把状态映射成显示用的四态，不再自己数一遍方括号。
          *
          * [maxItemChars] 是「进上下文」的长度上限（工具结果要逐轮重发），界面展示应传
          * `Int.MAX_VALUE`：plan 模式的计划不在工具结果里，截到 120 字会让用户看到半句话。
          */
-        fun itemsOf(raw: String, maxItemChars: Int = MAX_ITEM_CHARS): List<Item> = raw.lineSequence()
-            .map { it.trim().trimStart('-', '*', '•', ' ').trim() }
-            .filter { it.isNotEmpty() }
-            .take(MAX_ITEMS)
-            .map { parse(it, maxItemChars) }
-            .toList()
+        fun itemsOf(raw: String, maxItemChars: Int = MAX_ITEM_CHARS): List<Item> =
+            PlanText.items(raw)
+                .take(MAX_ITEMS)
+                .map { Item(displayState(it.status), it.text.take(maxItemChars).ifBlank { "(空)" }) }
 
-        private fun parse(line: String, maxItemChars: Int): Item {
-            val text = line.removePrefix("-").trim()
-            val state = when {
-                text.startsWith("[x]", true) || text.startsWith("[✓]") -> State.DONE
-                text.startsWith("[~]") || text.startsWith("[>]") -> State.ACTIVE
-                text.startsWith("[-]") -> State.CANCELLED
-                text.startsWith("[ ]") -> State.PENDING
-                else -> State.PENDING
-            }
-            val body = if (text.startsWith("[")) text.substringAfter(']', text).trim() else text
-            return Item(state, body.take(maxItemChars).ifBlank { "(空)" })
+        /** 内部状态 → 展示状态：两边名称不同（进行中 / 已取消），语义一一对应。 */
+        private fun displayState(status: StepStatus): State = when (status) {
+            StepStatus.DONE -> State.DONE
+            StepStatus.RUNNING -> State.ACTIVE
+            StepStatus.SKIPPED -> State.CANCELLED
+            StepStatus.PENDING -> State.PENDING
         }
     }
 }

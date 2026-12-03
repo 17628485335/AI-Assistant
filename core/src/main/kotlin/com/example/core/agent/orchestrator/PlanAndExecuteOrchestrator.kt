@@ -124,8 +124,11 @@ class PlanAndExecuteOrchestrator(
             return buildString {
                 append("## 完成情况\n")
                 state.steps.forEach { step ->
-                    val mark = if (step.status == StepStatus.DONE) "x" else " "
-                    append("[$mark] ").append(step.text).append('\n')
+                    // 与计划同一套编号格式：最终输出里不带 `[x]` 这类方括号标记，
+                    // 没做成的条目单独说明（否则用户分不清「跳过」和「做完」）。
+                    append(step.index + 1).append(". ").append(step.text)
+                    if (step.isOpen) append("（未完成）")
+                    append('\n')
                     state.stepSummaries[step.index]?.let { append("  ").append(it.trim().replace("\n", "\n  ")).append('\n') }
                 }
             }.trimEnd()

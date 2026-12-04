@@ -47,6 +47,10 @@ internal val chipBackground: Color get() = themeColor(0xFFEDEFF2, 0xFF474A4E)
 internal val accentColor: Color get() = themeColor(0xFF2F6FED, 0xFF5B8CFF)
 internal val ringColor: Color get() = themeColor(0xFFD7D9DE, 0xFF5A5D61)
 
+// 会话标签栏：整条浅蓝底 + 当前页白底，和浏览器标签的层次一致。
+internal val tabStripBackground: Color get() = themeColor(0xFFDCE7FF, 0xFF2C3652)
+internal val tabSelectedBackground: Color get() = themeColor(0xFFFFFFFF, 0xFF3B4764)
+
 // 上下文用量的阈值配色：超过 70% 转黄、超过 90% 转红，接近窗口上限时提前预警。
 internal val contextWarnColor: Color get() = themeColor(0xFFB26A00, 0xFFE0A458)
 internal val contextDangerColor: Color get() = themeColor(0xFFB3261E, 0xFFF28B82)

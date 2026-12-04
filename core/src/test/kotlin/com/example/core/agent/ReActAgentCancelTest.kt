@@ -125,4 +125,18 @@ class ReActAgentCancelTest {
         assertTrue(failure.get() is CancellationException, "应当以取消收尾，实际：${failure.get()}")
         assertEquals(1, client.callCount, "取消后不应再发下一次请求")
     }
+
+    @Test
+    fun `cancel before the flow starts is not cleared by runStream`() {
+        val client = StallingClient()
+        val agent = ReActAgent(client, ToolRegistry())
+        // 宿主挂停止句柄时开启新一轮；此后立即点停止，runStream 启动不能再把它清掉。
+        agent.beginTurn()
+        agent.cancel()
+
+        val failure = runCatching { runBlocking { agent.runStream("问题").toList() } }.exceptionOrNull()
+
+        assertTrue(failure is CancellationException, "应当以取消收尾，实际：$failure")
+        assertEquals(0, client.callCount, "已经停止就不该再发请求")
+    }
 }

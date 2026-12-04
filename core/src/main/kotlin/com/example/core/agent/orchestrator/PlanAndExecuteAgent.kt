@@ -50,6 +50,12 @@ class PlanAndExecuteAgent(
     @Volatile
     private var canceled: Boolean = false
 
+    /** beginTurn / cancel / runStream 初始化跨线程同时发生，用同一把锁排开。 */
+    private val turnLock = Any()
+
+    /** 宿主已经为下一轮调用过 beginTurn：此时 runStream 初始化不能再清标记。 */
+    private var turnBegun = false
+
     /** 当前这一轮 worker 的 Job；只有它被取消，正在跑的节点才会真的停下。 */
     @Volatile
     private var worker: Job? = null
@@ -63,12 +69,30 @@ class PlanAndExecuteAgent(
     @Volatile
     private var activeSession: SubAgentSession? = null
 
+    override fun beginTurn() = synchronized(turnLock) {
+        turnBegun = true
+        canceled = false
+        activeSession = null
+        worker = null
+    }
+
     override fun cancel() {
-        canceled = true
+        val session = synchronized(turnLock) {
+            canceled = true
+            activeSession
+        }
         // 两条路都要走：Job.cancel 让协程在下一个挂起点退出，
         // 会话取消把阻塞在 socket 读上的那一轮叫醒。
-        activeSession?.cancel()
+        session?.cancel()
         worker?.cancel()
+    }
+
+    private fun resetCancellation() = synchronized(turnLock) {
+        if (turnBegun) {
+            turnBegun = false
+            return
+        }
+        canceled = false
     }
 
     /**
@@ -115,7 +139,7 @@ class PlanAndExecuteAgent(
      * 攒到最后才吐意味着用户几分钟里看不到任何进展。
      */
     override fun runStream(messages: List<Message>): Flow<AgentStreamEvent> = flow {
-        canceled = false
+        resetCancellation()
         val goal = messages.lastOrNull { it.role == Role.USER }?.content.orEmpty()
         // 上一轮以「计划待确认」收尾时，用户这条消息就是对计划的回应：先解锁。
         // 这一轮**不能** start()：那会把刚确认的计划清空，用户确认的清单就丢了。

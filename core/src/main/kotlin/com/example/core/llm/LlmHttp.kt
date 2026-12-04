@@ -11,6 +11,8 @@ import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import kotlin.random.Random
 
 /**
@@ -61,23 +63,39 @@ internal object LlmHttp {
      *   界面靠它把状态行从「等待模型响应」变成「连接失败，2 秒后重试（2/4）」。
      * @param isCanceled 用户是否已点过停止。退避等待按片轮询它：一次退避可能长达 8 秒，
      *   睡完才发现取消会让停止按钮在这段时间里完全没反应。
+     * @param onRequest 每次发出请求时把 future 交给调用方登记。等响应头阶段还没有响应体可关，
+     *   只有 cancel 这个 future 才能立刻打断同步等待。
      */
     fun send(
         request: HttpRequest,
         onRetry: (LlmRetryNotice) -> Unit = {},
         isCanceled: () -> Boolean = { false },
+        onRequest: (CompletableFuture<HttpResponse<InputStream>>) -> Unit = {},
     ): HttpResponse<InputStream> {
         var attempt = 0
         while (true) {
             if (isCanceled()) throw CancellationException(CANCELED_MESSAGE)
+            // 用 sendAsync + get 代替同步 send：前者返回可取消的句柄，
+            // 用户点停止时不必干等服务端返回响应头或请求自己的超时。
+            val future = client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
+            onRequest(future)
             val response = try {
-                client.send(request, HttpResponse.BodyHandlers.ofInputStream())
-            } catch (e: IOException) {
-                // HttpTimeoutException / ConnectException 都是 IOException：一个字节都没收到，
-                // 重发不会产生重复内容。
-                if (attempt >= maxRetries) throw networkFailure(attempt, e)
-                pause(attempt++, null, networkReason(e), onRetry, isCanceled)
-                continue
+                future.get()
+            } catch (e: CancellationException) {
+                throw CancellationException(CANCELED_MESSAGE)
+            } catch (e: ExecutionException) {
+                val cause = e.cause
+                if (cause is IOException) {
+                    // HttpTimeoutException / ConnectException 都是 IOException：一个字节都没收到，
+                    // 重发不会产生重复内容。
+                    if (attempt >= maxRetries) throw networkFailure(attempt, cause)
+                    pause(attempt++, null, networkReason(cause), onRetry, isCanceled)
+                    continue
+                }
+                throw cause ?: e
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException(CANCELED_MESSAGE)
             }
             if (response.statusCode() !in RETRYABLE_STATUS) return response
             // 重试前必须把这份响应的流关掉，否则连接会一直挂在服务端这边。

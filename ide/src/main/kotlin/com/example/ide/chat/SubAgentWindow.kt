@@ -499,7 +499,7 @@ private fun subAgentBriefFoldable(text: String): Boolean =
         text.count { it == '\n' } >= SUB_AGENT_BRIEF_COLLAPSED_LINES
 
 /**
- * 头部：角色名 + 读写权限 + 编排器下发的**完整任务**。
+ * 头部：角色名 + 读写权限（仅写类子代理）+ 编排器下发的**完整任务**。
  *
  * 子代理窗口是只读的：用户看不到也改不了对话，所以顶部这块灰卡就是窗口里唯一的
  * 「它被要求做什么、带着什么前提」。以前只截三行 `meta.task`（那只是任务标题的那一行），
@@ -527,8 +527,8 @@ private fun SubAgentHeader(model: SubAgentChatModel) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            // 读写权限要等 header 落盘才知道：宁可先不写，也不能把只读窗口标成「可写」。
-            if (meta != null) {
+            // 权限标签体现父会话模式；code-explorer 天生只读，标「可写」会误导，直接不显示。
+            if (meta != null && SubAgentType.fromId(meta.type)?.readOnly != true) {
                 Spacer(Modifier.width(6.dp))
                 BasicText(
                     text = if (meta.parentReadOnly) "只读" else "可写",

@@ -4,14 +4,20 @@ import com.example.core.message.Message
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /**
@@ -135,6 +141,45 @@ class LlmRetryTest {
             notices.all { it.maxAttempts == 4 && it.reason.contains("503") && it.delayMillis > 0 },
             notices.toString(),
         )
+    }
+
+    @Test
+    fun `cancel interrupts a request still waiting for response headers`() = withFastRetry {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        // 默认 executor 是单线程：handler 故意卡住等响应头，得让它和客户端各走各的线程。
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/v1/chat/completions") { exchange ->
+            exchange.requestBody.close()
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            exchange.reply(200, OK_SSE)
+        }
+        server.start()
+        val client = OpenAiLlmClient(
+            LlmConfig("http://localhost:${server.address.port}/v1", "k", "m", timeoutSeconds = 10),
+        )
+        val failure = AtomicReference<Throwable?>()
+        val worker = thread(isDaemon = true) {
+            failure.set(runCatching { client.chat(listOf(Message.user("hi"))) }.exceptionOrNull())
+        }
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS), "服务端应当已经收到请求")
+
+            val began = System.nanoTime()
+            client.cancelStream()
+            worker.join(3_000)
+            val elapsedMillis = (System.nanoTime() - began) / 1_000_000
+
+            assertFalse(worker.isAlive, "等响应头时点停止应立刻返回，实际耗时 ${elapsedMillis}ms")
+            assertTrue(failure.get() is CancellationException, "应当以取消收尾，实际：${failure.get()}")
+            assertTrue(elapsedMillis < 3_000, "取消耗时 ${elapsedMillis}ms")
+        } finally {
+            release.countDown()
+            worker.interrupt()
+            server.stop(0)
+        }
     }
 
     @Test

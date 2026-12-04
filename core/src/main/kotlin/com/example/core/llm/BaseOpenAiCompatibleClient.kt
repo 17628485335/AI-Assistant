@@ -19,6 +19,8 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 
 abstract class BaseOpenAiCompatibleClient(
     protected val config: LlmConfig,
@@ -49,6 +51,9 @@ abstract class BaseOpenAiCompatibleClient(
         retryListener = listener
     }
 
+    /** 新一轮开始与停止点击可能同时发生，清标记和置标记放在同一把锁里。 */
+    private val cancelLock = Any()
+
     /** 用户是否已请求停止本轮（见 [cancelStream]）。 */
     @Volatile
     private var canceled: Boolean = false
@@ -57,8 +62,21 @@ abstract class BaseOpenAiCompatibleClient(
     @Volatile
     private var activeBody: InputStream? = null
 
+    /**
+     * 还在等响应头的请求：这段窗口没有响应体可关，只能取消 future 本身。
+     * 请求完成即移除，停止时不会拿到已经结束的句柄。
+     */
+    private val activeRequests = ConcurrentHashMap.newKeySet<CompletableFuture<*>>()
+
+    override fun beginTurn() = synchronized(cancelLock) {
+        canceled = false
+    }
+
     override fun cancelStream() {
-        canceled = true
+        synchronized(cancelLock) { canceled = true }
+        // 先取消在途请求：等响应头时 activeBody 还是 null，只关流没有用。
+        activeRequests.toList().forEach { future -> runCatching { future.cancel(true) } }
+        // 再关已经拿到响应体、正在读 token 的流。
         runCatching { activeBody?.close() }
     }
 
@@ -100,8 +118,8 @@ abstract class BaseOpenAiCompatibleClient(
         messages: List<Message>,
         tools: List<ToolSpec>,
     ): Flow<LlmStreamEvent> = flow {
-        // 上一轮点过停止不影响这一轮：标记随请求重置。
-        canceled = false
+        // 取消状态由 beginTurn() 在挂停止句柄前重置；这里绝不能清，
+        // 否则「发送后立刻点停止」会被 flow 启动时的一句 reset 吃掉。
         for (event in streamEvents(messages, tools)) {
             emit(event)
         }
@@ -111,6 +129,8 @@ abstract class BaseOpenAiCompatibleClient(
         messages: List<Message>,
         tools: List<ToolSpec>,
     ): Sequence<LlmStreamEvent> = sequence {
+        // 停止可能发生在「点发送」与「真正开始请求」之间：这里直接退出，不再发请求。
+        if (canceled) throw CancellationException(CANCELED_MESSAGE)
         val body = buildRequestBody(messages, tools)
 
         val response = send(body)
@@ -214,7 +234,8 @@ abstract class BaseOpenAiCompatibleClient(
             if (canceled) throw CancellationException(CANCELED_MESSAGE)
             throw e
         } finally {
-            activeBody = null
+            // 只有自己关掉的才是自己登记的；并发流时不能把后来那条的句柄抹掉。
+            if (activeBody === stream) activeBody = null
         }
     }
 
@@ -314,7 +335,15 @@ abstract class BaseOpenAiCompatibleClient(
             .build()
         // 取一次快照：回调可能在这期间被清掉（本轮结束），不该对着 null 调用。
         val listener = retryListener
-        return LlmHttp.send(request, onRetry = { notice -> listener?.invoke(notice) }, isCanceled = { canceled })
+        return LlmHttp.send(
+            request,
+            onRetry = { notice -> listener?.invoke(notice) },
+            isCanceled = { canceled },
+            onRequest = { future ->
+                activeRequests += future
+                future.whenComplete { _, _ -> activeRequests.remove(future) }
+            },
+        )
     }
 
     protected open fun messageToJson(message: Message): JsonObject = JsonObject().apply {

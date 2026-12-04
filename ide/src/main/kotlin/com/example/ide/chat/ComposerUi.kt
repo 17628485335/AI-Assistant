@@ -122,7 +122,7 @@ internal fun ComposerSquareButton(
  * 这样任何模型都有可辨识的图标，也不会把未知模型都画成同一个占位图形。
  */
 @Composable
-private fun ModelBadge(name: String, baseUrl: String, size: Dp = 15.dp) {
+internal fun ModelBadge(name: String, baseUrl: String, size: Dp = 15.dp) {
     val svg = remember(name, baseUrl) { ModelBranding.svgOf(name, baseUrl) }
     if (svg != null) {
         SvgGlyph(svg, size, textPrimary)
@@ -147,7 +147,7 @@ private fun ModelBadge(name: String, baseUrl: String, size: Dp = 15.dp) {
 }
 
 /** 按模型名称 / Base URL 识别厂商，并提供未知模型的色块配色。 */
-private object ModelBranding {
+internal object ModelBranding {
 
     fun svgOf(name: String, baseUrl: String): String? {
         val key = "$name $baseUrl".lowercase()

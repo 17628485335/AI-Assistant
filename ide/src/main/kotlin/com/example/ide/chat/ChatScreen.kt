@@ -455,18 +455,13 @@ internal object ComposerIcons {
     /** 回车符（↵）：用在引用列表选中行的「点击后添加」提示上。 */
     const val RETURN = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M18.5 5.5v6.5q0 3-3 3H6"/><path d="m9 11.5-3.5 3.5 3.5 3.5"/></svg>"""
 
-    const val SPARKLES = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M11 3.5 13 9l5.5 2-5.5 2-2 5.5-2-5.5L3.5 11 9 9z"/><path d="M18.5 15.5l.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4-2.4-.9 2.4-.9z"/></svg>"""
-
     /**
-     * 实心双星芒：插件自己的图标（工具窗侧边条），与 `META-INF/pluginIcon*.svg` 同一造型。
+     * 星芒：插件图标、工具窗侧边条与「生成提交信息」共用的同一枚图标。
      *
-     * 不沿用 [SPARKLES]：那是 24 视口、1.7 描边的线性画法，缩到 16px 只剩一圈灰线，
-     * 放在侧边条上和「新增 / 历史 / 设置」那几个实心图标不是一个重量。
-     *
-     * 两颗星都用单条闭合路径直接填充，不再在大星中央留菱形空洞：
-     * 缩到 16px 时留白会被压成灰点，和插件列表里的图标看起来像空心星。
+     * 24 视口、1.7 描边的线性画法；深浅主题都靠 `currentColor`，
+     * 与 `META-INF/pluginIcon*.svg` 的路径保持一致。
      */
-    const val SPARKLES_SOLID = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M8.7 1.5C9.358 6.386 10.814 7.842 15.7 8.5 10.814 9.158 9.358 10.614 8.7 15.5 8.042 10.614 6.586 9.158 1.7 8.5 6.586 7.842 8.042 6.386 8.7 1.5Z"/><path d="M15.2 11.7C15.51 14.003 16.197 14.69 18.5 15 16.197 15.31 15.51 15.997 15.2 18.3 14.89 15.997 14.203 15.31 11.9 15 14.203 14.69 14.89 14.003 15.2 11.7Z"/></svg>"""
+    const val SPARKLES = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M11 3.5 13 9l5.5 2-5.5 2-2 5.5-2-5.5L3.5 11 9 9z"/><path d="M18.5 15.5l.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4-2.4-.9 2.4-.9z"/></svg>"""
 
     const val SEND = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M12 3.6 20.4 20 12 16.2 3.6 20z"/></svg>"""
 
@@ -484,4 +479,15 @@ internal object ComposerIcons {
 
     /** DeepSeek 品牌标识的近似画法：蓝色圆底 + 白色鲸鱼形弧线。 */
     const val DEEPSEEK = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#4D6BFE"/><path d="M5.8 14.3c2.6-4.5 6.9-6.6 10.5-5.3 1.8.6 3 2.1 3.3 3.9-1.7-.9-3.4-.7-4.8.5" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.6 17.6c1.9.9 4 .8 5.8-.3" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/></svg>"""
+
+    /** 会话标签上的 DeepSeek 标识：去掉蓝色圆底，只留鲸鱼剪影，跟随正文色。 */
+    const val DEEPSEEK_TAB = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M4.1 14.9c2.6-4.7 6.9-7 11.3-5.6 1.7.5 3 1.7 3.7 3.4-1.8-.9-3.7-.8-5.3.4-2 1.5-4.5 2-7 1.3z"/><path d="M8.3 17.2c2.1 1.1 4.5 1 6.6-.3-.8 2.2-3 3.5-5.3 3z"/></svg>"""
+
+    /**
+     * “全村的 API”配色标识：四段彩色环 + 白色圆心。
+     *
+     * SvgIcon 暂不支持渐变，这里用四段实色弧近似设计稿里的渐变环；
+     * 16dp 下与浏览器标签里的小图标观感一致。
+     */
+    const val VILLAGE_API = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#FFFFFF"/><path d="M12 1.8A10.2 10.2 0 0 1 22.2 12H16.8A4.8 4.8 0 0 0 12 7.2Z" fill="#2EC6F5"/><path d="M22.2 12A10.2 10.2 0 0 1 12 22.2V16.8A4.8 4.8 0 0 0 16.8 12Z" fill="#8B5CF6"/><path d="M12 22.2A10.2 10.2 0 0 1 1.8 12H7.2A4.8 4.8 0 0 0 12 16.8Z" fill="#4D6BFE"/><path d="M1.8 12A10.2 10.2 0 0 1 12 1.8V7.2A4.8 4.8 0 0 0 7.2 12Z" fill="#FF5DA2"/><circle cx="12" cy="12" r="4.6" fill="#FFFFFF"/></svg>"""
 }

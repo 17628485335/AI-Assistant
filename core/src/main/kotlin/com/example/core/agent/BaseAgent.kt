@@ -35,14 +35,28 @@ abstract class BaseAgent(
     /**
      * 用户是否已经请求停止本轮（见 [cancel]）。
      *
-     * 同一份 agent 会被同一会话反复复用，所以每次新请求开始时要清掉（见 [ReActAgent.runStream]）。
+     * 同一份 agent 会被同一会话反复复用，但清标记的时机很关键：
+     * 只能由宿主在挂停止句柄前通过 [beginTurn] 清，不能在 runStream 启动时清——
+     * 后者会把「发送后立刻点停止」的意图冲掉。
      */
     @Volatile
     protected var canceled: Boolean = false
         private set
 
+    /** beginTurn / cancel / runStream 初始化三者可能跨线程同时发生，用同一把锁排开。 */
+    private val turnLock = Any()
+
+    /** 宿主已经为下一轮调用过 beginTurn：此时 runStream 初始化不能再清标记。 */
+    private var turnBegun = false
+
+    override fun beginTurn() = synchronized(turnLock) {
+        turnBegun = true
+        canceled = false
+        client.beginTurn()
+    }
+
     override fun cancel() {
-        canceled = true
+        synchronized(turnLock) { canceled = true }
         // 关流是关键：等首个 token 的那几十秒里，循环一事件都没有，光靠标记停不下来。
         client.cancelStream()
     }
@@ -52,9 +66,19 @@ abstract class BaseAgent(
         if (canceled) throw CancellationException(CANCELED_MESSAGE)
     }
 
-    /** 新一轮开始前清掉上一轮的取消标记（同一份 agent 会被同一会话反复复用）。 */
-    protected fun resetCancellation() {
+    /**
+     * runStream 启动时的初始化。
+     *
+     * 宿主已经 beginTurn 时只消费这个信号，不清状态；
+     * 直接调用 runStream 的调用方（子代理、测试）没有 beginTurn，这里仍按老逻辑重置。
+     */
+    protected fun resetCancellation() = synchronized(turnLock) {
+        if (turnBegun) {
+            turnBegun = false
+            return
+        }
         canceled = false
+        client.beginTurn()
     }
 
     protected fun chat(messages: List<Message>, onToken: (String) -> Unit): LlmResponse =

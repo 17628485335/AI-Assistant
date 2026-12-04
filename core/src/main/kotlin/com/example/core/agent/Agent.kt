@@ -34,6 +34,15 @@ interface Agent {
     fun setCommandApprovalHandler(handler: CommandApprovalHandler?) {}
 
     /**
+     * 开启新一轮：宿主在挂停止句柄之前调用，清掉上一轮的取消状态。
+     *
+     * 默认空实现：不复用连接状态、也不关心停止的 Agent 无需处理。
+     * 真实实现必须在这里清，而不是等 runStream 启动再清——否则「发送后立刻点停止」
+     * 会被流启动时的重置吃掉，用户点了却照常跑。
+     */
+    fun beginTurn() {}
+
+    /**
      * 让当前这一轮尽快停下。
      *
      * 默认空实现：不持有外部连接的 Agent（测试替身）无需实现。

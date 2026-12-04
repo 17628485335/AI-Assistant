@@ -202,6 +202,9 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
             owner = session.id,
             plan = turn.mode.equals("Plan", ignoreCase = true),
         )
+    // 新一轮从挂停止句柄这一刻起才算真正开始：先清掉上一轮的取消状态，
+    // 之后（哪怕后台还没启动）点停止都会被这一轮接住，不会被 runStream 的初始化冲掉。
+    agent.beginTurn()
     // 停止按钮的句柄：从这一轮开始就能断流，而不只是等下一个事件。
     // 如果正挂在危险命令审批上，cancel() 只会置位、不会自动给决定，
     // 必须在这里补一个 CANCEL，否则这一轮会永远停在 deferred.await()。

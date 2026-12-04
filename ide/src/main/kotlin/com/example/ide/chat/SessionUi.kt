@@ -420,15 +420,15 @@ internal fun AgentStatusRow(label: String) {
 }
 
 /**
- * 标签页行首的状态位：进行中转圈、有未查看结果时亮绿点，都没有就整格不画。
+ * 标签图标右上角的状态位：进行中转圈、有未查看结果时亮绿点，都没有就不画。
  *
- * 两者互斥：还在跑的时候没有「结果」，跑完了才谈得上「没看」。
+ * 状态位叠在品牌图标上，不再单独占一列：标签行首留给模型图标，
+ * 这样“全村的 API”“DeepSeek”这类标题一眼就能认出来自哪个平台。
  */
 @Composable
 internal fun SessionTabStatusSlot(busy: Boolean, unseen: Boolean) {
     when {
         busy -> {
-            // 与状态行的呼吸圆点同一套语言：灰阶、不引入强调色，避免一排标签都在抢注意力。
             val transition = rememberInfiniteTransition(label = "tab-busy")
             val angle by transition.animateFloat(
                 initialValue = 0f,
@@ -439,10 +439,9 @@ internal fun SessionTabStatusSlot(busy: Boolean, unseen: Boolean) {
                 ),
                 label = "tab-busy-angle",
             )
-            Canvas(Modifier.size(9.dp)) {
-                val stroke = 1.5.dp.toPx()
+            Canvas(Modifier.size(7.dp)) {
+                val stroke = 1.2.dp.toPx()
                 val inset = stroke / 2
-                // 只画四分之三圈：开口那段就是「在转」的视觉线索，整圈看不出方向。
                 drawArc(
                     color = textMuted,
                     startAngle = angle,
@@ -453,24 +452,47 @@ internal fun SessionTabStatusSlot(busy: Boolean, unseen: Boolean) {
                     style = Stroke(width = stroke, cap = StrokeCap.Round),
                 )
             }
-            Spacer(Modifier.width(4.dp))
         }
         unseen -> {
-            // 实心点比转圈小一圈（6dp）：静止的图标不需要描边撑出可辨识的轮廓，
-            // 与文字同高时看起来才不笨重。
             Box(
                 Modifier
                     .size(6.dp)
                     .clip(RoundedCornerShape(percent = 50))
                     .background(doneDotColor),
             )
-            Spacer(Modifier.width(5.dp))
+        }
+    }
+}
+
+/**
+ * 会话标签行首品牌图标。
+ *
+ * 优先按标题识别平台：设计稿里的两个标签分别是“全村的 API”和 DeepSeek，
+ * 标题本身就带着平台名。其余会话沿用输入区的模型图标规则（品牌 SVG 或首字母色块）。
+ */
+@Composable
+private fun SessionTabIcon(title: String, busy: Boolean, unseen: Boolean) {
+    val svg = remember(title) {
+        when {
+            "全村" in title -> ComposerIcons.VILLAGE_API
+            "deepseek" in title.lowercase() -> ComposerIcons.DEEPSEEK_TAB
+            else -> ModelBranding.svgOf(title, "")
+        }
+    }
+    Box(Modifier.size(18.dp)) {
+        if (svg != null) {
+            SvgGlyph(svg, 18.dp, textPrimary)
+        } else {
+            ModelBadge(title, "", 18.dp)
+        }
+        Box(Modifier.align(Alignment.TopEnd)) {
+            SessionTabStatusSlot(busy = busy, unseen = unseen)
         }
     }
 }
 
 /** 会话标签标题最多显示的字符数，超出部分用省略号收尾。 */
-private const val TAB_TITLE_MAX_CHARS = 8
+private const val TAB_TITLE_MAX_CHARS = 18
 
 /**
  * 标签页标题按字符数截断。
@@ -520,7 +542,11 @@ internal fun SessionTabs(model: ChatModel) {
         if (hiddenIndices.isEmpty()) overflowOpen = false
     }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        Modifier
+            .fillMaxWidth()
+            .height(36.dp)
+            .background(tabStripBackground)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // 标签多时只让标签区横向滚动，且保持左对齐紧跟内容（fill = false），
@@ -534,36 +560,24 @@ internal fun SessionTabs(model: ChatModel) {
         ) {
             itemsIndexed(model.sessions, key = { _, session -> session.id }) { index, session ->
                 val selected = index == model.activeIndex
-                // 悬停状态提到整行：× 只在鼠标落在标签上时出现，标签平时就能少占一格宽度。
+                // 悬停只用来给未选中项一点反馈；× 常驻，和浏览器标签一样。
                 val rowInteraction = remember { MutableInteractionSource() }
                 val rowHovered by rowInteraction.collectIsHoveredAsState()
                 Box {
                     Row(
                         Modifier
-                            .padding(end = 3.dp)
-                            .height(20.dp)
-                            // 宽度上限放在整行上：文本作为普通子项只占自身宽度，
+                            .padding(end = 2.dp)
+                            .height(30.dp)
+                            // 宽度上限放在整行上：图标、标题、× 都在这一行里，
                             // 短标题时 × 紧跟标题，长标题才在剩余空间里省略。
-                            // 标题已按 8 个字符截断，这里只留出「8 个中文 + 省略号 + 悬停时的 ×」的余量，
-                            // 免得像素级省略在字符截断之后又咬掉一格。
-                            .widthIn(max = 150.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            // 选中态不能只靠字重：12sp 的 SemiBold 在深色主题下几乎看不出差别，
-                            // 而 cardBackground 与 panelBackground 只差一点灰，整排标签看起来一样重。
-                            // 同时给三样东西——淡淡的强调色底、一圈强调色描边、强调色文字，
-                            // 任何主题下都能一眼分出当前页；未选中项用次要文字色退到背景里。
+                            .widthIn(max = 200.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            // 选中项白底，未选中项直接透出浅蓝标签带；悬停时给一点浅底反馈。
                             .background(
-                                if (selected) accentColor.copy(alpha = 0.14f) else Color.Transparent,
-                            )
-                            .then(
-                                if (selected) {
-                                    Modifier.border(
-                                        width = 1.dp,
-                                        color = accentColor.copy(alpha = 0.55f),
-                                        shape = RoundedCornerShape(6.dp),
-                                    )
-                                } else {
-                                    Modifier
+                                when {
+                                    selected -> tabSelectedBackground
+                                    rowHovered -> tabSelectedBackground.copy(alpha = 0.42f)
+                                    else -> Color.Transparent
                                 },
                             )
                             // 右键先切到该标签页，再在标签下方弹出菜单（重命名 / 重新生成标题 / 关闭）。
@@ -580,10 +594,7 @@ internal fun SessionTabs(model: ChatModel) {
                                 }
                             }
                             // 双击标签页 = 重命名：与右键菜单里的「重命名…」是同一个入口。
-                            // 双击必须自己判，不能用 combinedClickable 的 onDoubleClick：
-                            // 只要给了 onDoubleClick，单击的 onClick 就要等双击超时（300ms）
-                            // 确认没有第二次点击才回调——切会话于是平白多等 0.3 秒。
-                            // clickable 的单次回调是即时的，因此切会话先落实，再回头判断是不是双击。
+                            // 单击回调必须即时，所以先切会话，再回头判断是不是双击。
                             .clickable {
                                 menuIndex = -1
                                 val now = System.currentTimeMillis()
@@ -598,35 +609,29 @@ internal fun SessionTabs(model: ChatModel) {
                                 }
                             }
                             .hoverable(rowInteraction)
-                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                            .padding(horizontal = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        // 行首状态位：进行中转圈 / 有未查看结果时绿点，都没有则不占位。
-                        SessionTabStatusSlot(busy = session.busy, unseen = session.unseenCompletion)
+                        SessionTabIcon(
+                            title = session.title,
+                            busy = session.busy,
+                            unseen = session.unseenCompletion,
+                        )
+                        Spacer(Modifier.width(6.dp))
                         BasicText(
                             text = tabTitle(session.title),
                             style = TextStyle(
-                                fontSize = 12.sp,
-                                // 选中态已经由强调色底 + 描边表达，标题再用强调色会和底色糊在一起：
-                                // 浅色主题下蓝字压蓝底、深色主题下更明显。
-                                // 这里让选中项用正文色加粗、未选中项退到次要色，
-                                // 「深底亮字」的对比比「同色系叠同色系」更清楚，也和 IDE 自己的标签页一致。
+                                fontSize = 13.sp,
                                 color = if (selected) textPrimary else textMuted,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
                             ),
-                            // 标题来自模型自动生成（≤15 字）：单行显示，超长省略，不把标签撑变形。
-                            // 不再给固定宽度上限：由整行限制总宽，短标题时 × 就能紧跟标题。
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        // × 只在该行被悬停时出现：平时连占位都不留，标签因此能贴得更紧；
-                        // 悬停时才补上左侧间距，避免图标与标题粘在一起。
-                        if (rowHovered) {
-                            Spacer(Modifier.width(2.dp))
-                            SessionTabCloseButton {
-                                menuIndex = -1
-                                model.closeSession(index)
-                            }
+                        Spacer(Modifier.width(6.dp))
+                        SessionTabCloseButton {
+                            menuIndex = -1
+                            model.closeSession(index)
                         }
                     }
                     if (menuIndex == index) {
@@ -738,8 +743,7 @@ internal fun SessionOverflowMenu(
  * 原来是一个 12sp 的「×」字形，热区只有字形本身（约 8×14dp），鼠标稍偏就点不中。
  * 这里改成固定 16dp 的方框：热区是方框整块，图标仍按 10dp 绘制，
  * 视觉大小与原来的「×」基本一致，不会让标签看起来变重。
- * 只在鼠标移到标签上时才出现（由调用方按整行悬停决定是否组合），
- * 出现时给浅底并把图标提亮，与收藏行、复制按钮同一套反馈。
+ * 按钮常驻（浏览器标签式），悬停时补浅底并把图标提亮。
  */
 @Composable
 internal fun SessionTabCloseButton(onClick: () -> Unit) {
@@ -758,7 +762,7 @@ internal fun SessionTabCloseButton(onClick: () -> Unit) {
             SvgGlyph(
                 svg = ActionIcons.CLOSE,
                 size = 11.dp,
-                tint = if (hovered) textPrimary else textMuted,
+                tint = if (hovered) textPrimary else textPrimary.copy(alpha = 0.75f),
             )
         }
     }

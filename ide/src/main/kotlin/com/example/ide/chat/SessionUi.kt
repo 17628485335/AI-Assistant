@@ -6,13 +6,11 @@
 package com.example.ide.chat
 
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
@@ -57,11 +55,11 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size as GeometrySize
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -86,7 +84,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import androidx.compose.ui.geometry.Size as GeometrySize
 
 
 /**
@@ -420,73 +417,33 @@ internal fun AgentStatusRow(label: String) {
 }
 
 /**
- * 标签图标右上角的状态位：进行中转圈、有未查看结果时亮绿点，都没有就不画。
+ * 标签标题前的状态图标：进行中转圈，其余显示星芒。
  *
- * 状态位叠在品牌图标上，不再单独占一列：标签行首留给模型图标，
- * 这样“全村的 API”“DeepSeek”这类标题一眼就能认出来自哪个平台。
+ * 与输入区「润色」按钮同一套语言——请求中转圈、空闲时星芒——所以直接复用
+ * [PolishingSpinner] 与 [ComposerIcons.SPARKLES]，不另造动画和图标。
+ * 星芒用弱化文字色，当前页提亮到强调色；进行中的转圈用强调色，扫一行就知道谁在跑。
+ * 「已完成但没看」的绿点缩成星芒右上角的小徽标，不再挤占标签宽度。
  */
 @Composable
-internal fun SessionTabStatusSlot(busy: Boolean, unseen: Boolean) {
-    when {
-        busy -> {
-            val transition = rememberInfiniteTransition(label = "tab-busy")
-            val angle by transition.animateFloat(
-                initialValue = 0f,
-                targetValue = 360f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 900, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart,
-                ),
-                label = "tab-busy-angle",
+private fun SessionTabStatusIcon(busy: Boolean, unseen: Boolean, selected: Boolean) {
+    Box(Modifier.size(14.dp)) {
+        if (busy) {
+            PolishingSpinner(accentColor, 14.dp)
+        } else {
+            SvgGlyph(
+                svg = ComposerIcons.SPARKLES,
+                size = 14.dp,
+                tint = if (selected) accentColor else textMuted,
             )
-            Canvas(Modifier.size(7.dp)) {
-                val stroke = 1.2.dp.toPx()
-                val inset = stroke / 2
-                drawArc(
-                    color = textMuted,
-                    startAngle = angle,
-                    sweepAngle = 270f,
-                    useCenter = false,
-                    topLeft = Offset(inset, inset),
-                    size = GeometrySize(size.width - stroke, size.height - stroke),
-                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+            if (unseen) {
+                Box(
+                    Modifier
+                        .size(5.dp)
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(doneDotColor)
+                        .align(Alignment.TopEnd),
                 )
             }
-        }
-        unseen -> {
-            Box(
-                Modifier
-                    .size(6.dp)
-                    .clip(RoundedCornerShape(percent = 50))
-                    .background(doneDotColor),
-            )
-        }
-    }
-}
-
-/**
- * 会话标签行首品牌图标。
- *
- * 优先按标题识别平台：设计稿里的两个标签分别是“全村的 API”和 DeepSeek，
- * 标题本身就带着平台名。其余会话沿用输入区的模型图标规则（品牌 SVG 或首字母色块）。
- */
-@Composable
-private fun SessionTabIcon(title: String, busy: Boolean, unseen: Boolean) {
-    val svg = remember(title) {
-        when {
-            "全村" in title -> ComposerIcons.VILLAGE_API
-            "deepseek" in title.lowercase() -> ComposerIcons.DEEPSEEK_TAB
-            else -> ModelBranding.svgOf(title, "")
-        }
-    }
-    Box(Modifier.size(18.dp)) {
-        if (svg != null) {
-            SvgGlyph(svg, 18.dp, textPrimary)
-        } else {
-            ModelBadge(title, "", 18.dp)
-        }
-        Box(Modifier.align(Alignment.TopEnd)) {
-            SessionTabStatusSlot(busy = busy, unseen = unseen)
         }
     }
 }
@@ -560,9 +517,6 @@ internal fun SessionTabs(model: ChatModel) {
         ) {
             itemsIndexed(model.sessions, key = { _, session -> session.id }) { index, session ->
                 val selected = index == model.activeIndex
-                // 悬停只用来给未选中项一点反馈；× 常驻，和浏览器标签一样。
-                val rowInteraction = remember { MutableInteractionSource() }
-                val rowHovered by rowInteraction.collectIsHoveredAsState()
                 Box {
                     Row(
                         Modifier
@@ -571,15 +525,20 @@ internal fun SessionTabs(model: ChatModel) {
                             // 宽度上限放在整行上：图标、标题、× 都在这一行里，
                             // 短标题时 × 紧跟标题，长标题才在剩余空间里省略。
                             .widthIn(max = 200.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            // 选中项白底，未选中项直接透出浅蓝标签带；悬停时给一点浅底反馈。
-                            .background(
-                                when {
-                                    selected -> tabSelectedBackground
-                                    rowHovered -> tabSelectedBackground.copy(alpha = 0.42f)
-                                    else -> Color.Transparent
-                                },
-                            )
+                            .clip(RoundedCornerShape(8.dp))
+                            // 选中页是白卡片，未选中项透出与对话页相同的底色；
+                            // 悬停反馈交给标题里的 ×，标签本身不再换底色。
+                            .background(if (selected) tabSelectedBackground else Color.Transparent)
+                            .drawBehind {
+                                if (selected) {
+                                    val indicatorHeight = 2.dp.toPx()
+                                    drawRect(
+                                        color = accentColor,
+                                        topLeft = Offset(0f, size.height - indicatorHeight),
+                                        size = GeometrySize(size.width, indicatorHeight),
+                                    )
+                                }
+                            }
                             // 右键先切到该标签页，再在标签下方弹出菜单（重命名 / 重新生成标题 / 关闭）。
                             .pointerInput(index, model.sessions.size) {
                                 awaitPointerEventScope {
@@ -608,22 +567,21 @@ internal fun SessionTabs(model: ChatModel) {
                                     model.switchSession(index)
                                 }
                             }
-                            .hoverable(rowInteraction)
-                            .padding(horizontal = 9.dp),
+                            .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        SessionTabIcon(
-                            title = session.title,
+                        SessionTabStatusIcon(
                             busy = session.busy,
                             unseen = session.unseenCompletion,
+                            selected = selected,
                         )
                         Spacer(Modifier.width(6.dp))
                         BasicText(
                             text = tabTitle(session.title),
                             style = TextStyle(
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 color = if (selected) textPrimary else textMuted,
-                                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                                fontWeight = FontWeight.Normal,
                             ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -762,7 +720,7 @@ internal fun SessionTabCloseButton(onClick: () -> Unit) {
             SvgGlyph(
                 svg = ActionIcons.CLOSE,
                 size = 11.dp,
-                tint = if (hovered) textPrimary else textPrimary.copy(alpha = 0.75f),
+                tint = if (hovered) textPrimary else textMuted,
             )
         }
     }

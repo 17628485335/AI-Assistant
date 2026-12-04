@@ -67,8 +67,18 @@ import kotlinx.coroutines.flow.first
 // ---------------------------------------------------------------------------
 
 /** 计划里「已经有结论」的状态：完成或取消，都不再是待办。 */
-private fun TodoWriteTool.State.settled(): Boolean =
+internal fun TodoWriteTool.State.settled(): Boolean =
     this == TodoWriteTool.State.DONE || this == TodoWriteTool.State.CANCELLED
+
+/**
+ * 这份计划是否已经开工：有一条不是 ○（待办）就算。
+ *
+ * 归档进度卡（见 `RenderUnit.RoundProgress`）据此取舍：一步都没动的轮次里，
+ * 清单本身就在该轮的计划卡上，再贴一行「任务进度 · 0/N · <第一条>」只是把
+ * 同一份清单说第二遍——模型写完计划就弹确认的那一轮，最容易出这一对重复。
+ */
+internal fun List<TodoWriteTool.Item>.started(): Boolean =
+    any { it.state != TodoWriteTool.State.PENDING }
 
 /** 任务进度里的状态符：与工具结果里的 `[x]` 文案不同，这里要一眼能分辨。 */
 private fun TodoWriteTool.State.glyph(): String = when (this) {
@@ -87,11 +97,35 @@ private fun TodoWriteTool.State.glyph(): String = when (this) {
  */
 internal fun todoItemsOf(item: UiItem.Tool): List<TodoWriteTool.Item> {
     if (item.name != TODO_WRITE_TOOL) return emptyList()
-    val args = runCatching {
-        com.google.gson.JsonParser.parseString(item.arguments).asJsonObject
-    }.getOrNull() ?: return emptyList()
-    val raw = args.get("items")?.takeIf { it.isJsonPrimitive }?.asString ?: return emptyList()
+    // 实时的整份清单优先；没有更新过时退回那次调用的入参快照（历史会话走这条路）。
+    val raw = item.livePlanItems?.takeIf { it.isNotBlank() }
+        ?: planItemsArgument(item.arguments)
+        ?: return emptyList()
     return TodoWriteTool.itemsOf(raw)
+}
+
+/** 从 `todo_write` 的入参 JSON 里取出 items 原文。 */
+internal fun planItemsArgument(arguments: String): String? = runCatching {
+    com.google.gson.JsonParser.parseString(arguments).asJsonObject
+        .get("items")?.takeIf { it.isJsonPrimitive }?.asString
+}.getOrNull()
+
+/**
+ * plan 模式的计划正文 → 消息流里的计划卡条目。
+ *
+ * Craft 模式里这张卡来自模型的 `todo_write` 调用；plan 模式的计划写在编排器状态里，
+ * 子代理拿不到那个工具，界面只能从 [com.example.core.agent.AgentStreamEvent.PlanUpdated]
+ * 拿到清单。这里把它补成一条同名条目，而不是给 plan 模式再写一套计划卡——
+ * 渲染（`MessagePlanCard`）、取舍（[keepPlanCards]）、回答后收起（`collapseRoundPlans`）
+ * 于是与 Craft 完全共用一份实现。
+ *
+ * 入参保持 `{"items": ...}` 的形状：卡片与待办进度都按这个结构解析（见 [todoItemsOf]）。
+ * 空计划返回 null：清空计划不是一份新计划，不该在消息流里贴一张空卡。
+ */
+internal fun planCardOf(items: String, round: Int = 0): UiItem.Tool? {
+    if (items.isBlank()) return null
+    val arguments = """{"items":${com.google.gson.JsonPrimitive(items)}}"""
+    return UiItem.Tool(TODO_WRITE_TOOL, arguments, round).apply { ok = true }
 }
 
 /**
@@ -143,8 +177,8 @@ internal fun awaitingApproval(session: UiSession): Boolean {
  * 本轮是否有一张还没回答的提问卡片。
  *
  * 计划卡在消息流里时输入框上方那张不出现（见 [roundHasPlanCard]），所以这里只服务
- * 两种「没有计划卡可看」的情形：plan 模式（没有 ask_user），以及执行中计划被改成
- * 更大的一份、需要重新确认时。标题据此叫「计划待确认」还是「任务进度」。
+ * 「没有计划卡可看却要确认」的情形：执行中计划被改成另一份、需要重新确认时
+ * （Plan 模式同样可能如此，它只是没有 ask_user 卡片）。标题据此叫「计划待确认」还是「任务进度」。
  *
  * 扫描口径与 [awaitingApproval] 的兜底分支一致：都只看本轮**最后一个** ask_user。
  */
@@ -168,6 +202,15 @@ private fun writtenPlanOf(item: UiItem?): List<TodoWriteTool.Item>? {
     if (item !is UiItem.Tool || item.name != TODO_WRITE_TOOL || item.ok == false) return null
     return todoItemsOf(item).takeIf { it.isNotEmpty() }
 }
+
+/**
+ * 已结束轮次里最后一次成功写入的计划，供消息流里的归档进度卡回看。
+ *
+ * 与 [roundPlan] 同一数据源（该轮最后一次 `todo_write`），但不要求用户确认过：
+ * 轮次已经结束，这一份就是当时真实的进度快照。
+ */
+internal fun archivedPlanOf(items: List<UiItem>): List<TodoWriteTool.Item> =
+    items.asReversed().firstNotNullOfOrNull(::writtenPlanOf).orEmpty()
 
 /**
  * 从 [start] 这一轮开始往后生效的计划。
@@ -219,8 +262,9 @@ private fun inheritedPlan(items: List<UiItem>, start: Int): List<TodoWriteTool.I
  * 输入框上方不该继续挂着它。
  */
 internal fun currentRoundPlan(session: UiSession): List<TodoWriteTool.Item> {
-    // plan 模式的计划由编排器维护（见 [UiSession.planItems]）：消息流里没有 todo_write 卡，
-    // 只能优先用这份；Craft 模式没有这条事件，仍然走下面的消息条目口径。
+    // plan 模式的进度由编排器维护（见 [UiSession.planItems]），消息流那张卡也会同步就地
+    // 更新（见 [UiItem.Tool.livePlanItems]）；这里先读编排器那份，内容不被展示上限截断。
+    // Craft 模式没有这条事件，仍然走下面的消息条目口径。
     // 展示不截断：120 字是工具结果进上下文的上限，不是界面读取的上限。
     val orchestrated = TodoWriteTool.itemsOf(session.planItems, maxItemChars = Int.MAX_VALUE)
     if (orchestrated.isNotEmpty()) return orchestrated
@@ -289,6 +333,17 @@ private fun subAgentOf(item: UiItem.Tool, roundActive: Boolean): SubAgentUi {
 }
 
 /**
+ * 已结束轮次里派发过的子代理，按派发顺序，供消息流里的归档卡回看。
+ *
+ * 与 [currentRoundSubAgents] 的区别只有「轮次是否还在跑」：归档时轮次必然结束，
+ * 没有结果的一律按被中断处理，不会留下一个永远转圈的胶囊。
+ */
+internal fun archivedSubAgentsOf(items: List<UiItem>): List<SubAgentUi> =
+    items.filterIsInstance<UiItem.Tool>()
+        .filter { it.name == SUBAGENT_TOOL }
+        .map { subAgentOf(it, roundActive = false) }
+
+/**
  * 派发参数里的子代理类型（`explorer` / `executor`）；参数不合法时 null。
  *
  * 胶囊、标签页命名、窗口的角色名都从这一处取：三处各解析一次，迟早会有一个跟不上格式。
@@ -307,7 +362,7 @@ internal fun subAgentLabel(type: String): String =
     SubAgentType.fromId(type)?.let { "code-" + it.id } ?: type.ifBlank { "subagent" }
 
 /** 头部统计：按类型合并计数（首次派发的顺序），如 `code-explorer ×2、code-executor ×1`。 */
-private fun subAgentBreakdown(agents: List<SubAgentUi>): String {
+internal fun subAgentBreakdown(agents: List<SubAgentUi>): String {
     val counts = LinkedHashMap<String, Int>()
     agents.forEach { agent -> counts[agent.label] = (counts[agent.label] ?: 0) + 1 }
     return counts.entries.joinToString("、") { (label, count) -> "$label ×$count" }
@@ -559,7 +614,7 @@ internal fun TodoProgressCard(model: ChatModel) {
     if (roundHasPlanCard(session)) return
     // 计划还没被确认：不报进度（一行「0/N」会让人以为已经开工），标题标明待确认，
     // 并默认展开——不然用户只能盲确认。plan 模式的确认信号是审批状态本身（没有 ask_user）；
-    // Craft 模式下走到这里，只会是「计划在执行中被改大、要重新确认」这类没有计划卡可看的情形。
+    // 两种模式走到这里，都只会是「计划在执行中被改大、要重新确认」这类没有计划卡可看的情形。
     val pending = awaitingApproval(session)
     val asking = pending && (roundHasOpenQuestion(session) || session.planItems.isNotBlank())
     val done = plan.count { it.state.settled() }
@@ -620,42 +675,61 @@ internal fun TodoProgressCard(model: ChatModel) {
 }
 
 /**
- * 计划卡里的一行：序号 + 文本。
+ * 计划卡里的一行：状态符 + 文本。
  *
- * 计划只回答「要做哪几步」，不逐项标状态——进度是会变的那一份（见 [TodoProgressCard]），
- * 这张卡是当时定下的那一份，带上勾选只会很快过时。
+ * 这张卡现在就地跟随最新进度（见 [UiItem.Tool.livePlanItems]），所以逐项标状态；
+ * 与输入框上方的 [TodoProgressRow] 用同一套符号与配色，两处看到的进度一致。
  */
 @Composable
-internal fun TodoRow(index: Int, step: TodoWriteTool.Item) {
+internal fun TodoRow(step: TodoWriteTool.Item) {
     Row(
         Modifier
             .fillMaxWidth()
             // 行距与变更卡片一致：靠 4dp 上下内边距拉开，不再额外叠 Spacer。
             .padding(horizontal = 6.dp, vertical = 4.dp),
-        // 条目文本经常折行：序号对齐首行，不跟着整行居中。
+        // 条目文本经常折行：符号对齐首行，不跟着整行居中。
         verticalAlignment = Alignment.Top,
     ) {
         BasicText(
-            text = "${index + 1}.",
-            style = TextStyle(fontSize = 12.sp, color = textMuted),
-            // 两位数序号（最多 20 项）要比一位数宽，最小宽度保证折行时仍对齐。
-            modifier = Modifier.widthIn(min = 18.dp),
+            text = step.state.glyph(),
+            style = TextStyle(
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = when (step.state) {
+                    TodoWriteTool.State.DONE -> changeCreateColor
+                    TodoWriteTool.State.ACTIVE -> accentColor
+                    else -> textMuted
+                },
+            ),
+            modifier = Modifier.widthIn(min = 18.dp).padding(top = 1.dp),
         )
         Spacer(Modifier.width(4.dp))
         BasicText(
             text = planItemText(step.text),
-            style = TextStyle(fontSize = 12.sp, color = textPrimary, lineHeight = 17.sp),
+            style = TextStyle(
+                fontSize = 12.sp,
+                color = if (step.state == TodoWriteTool.State.DONE) textMuted else textPrimary,
+                lineHeight = 17.sp,
+                textDecoration = if (step.state == TodoWriteTool.State.DONE) {
+                    TextDecoration.LineThrough
+                } else {
+                    TextDecoration.None
+                },
+            ),
             modifier = Modifier.weight(1f),
         )
     }
 }
 
 /**
- * 消息流里的计划卡：模型写下 `todo_write` 时贴出的那份静态清单。
+ * 消息流里的计划卡：计划写出来时贴出，之后随进度就地更新。
  *
- * 有序列表、不标状态：它记的是「当时定下的那几步」，之后推到哪里由输入框上方的
- * [TodoProgressCard] 实时更新。默认展开——用户此刻要读的就是它（随后模型会弹 ask_user 请确认）；
- * 回答之后由 `collapseRoundPlans` 收起，点这一行仍可回看。
+ * 两种模式共用这一张：Craft 是模型调 `todo_write`，Plan 是编排器下发计划后补出的同形条目
+ * （见 [planCardOf]）。[keepPlanCards] 只留本轮第一张，后续每次进度更新都写进它的
+ * [UiItem.Tool.livePlanItems]，列表里的 ✓ / ▸ 于是跟着模型推进；输入框上方的
+ * [TodoProgressCard] 仍是更紧凑的「做到哪了」入口。默认展开——用户此刻要读的就是它
+ * （Craft 随后会弹 ask_user，Plan 的下一条消息就是确认）；确认之后由
+ * `collapseRoundPlans` / `collapseApprovedPlans` 收起，点这一行仍可回看。
  */
 @Composable
 internal fun MessagePlanCard(item: UiItem.Tool) {
@@ -700,7 +774,7 @@ internal fun MessagePlanCard(item: UiItem.Tool) {
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 4.dp, vertical = 4.dp),
             ) {
-                plan.forEachIndexed { index, step -> TodoRow(index, step) }
+                plan.forEach { step -> TodoRow(step) }
             }
         }
     }
@@ -937,8 +1011,12 @@ internal fun QueuedMessageCard(model: ChatModel) {
         onToggle = { expanded = !expanded },
         // 比另外两张矮一点：排队行只有一行高，180dp 已经能放下五六条。
         bodyMaxHeight = 180.dp,
-        // 暂停时说明一句，否则看起来就像卡住了：队列没在跑，是因为模型正等用户回答。
-        notice = if (session.pausedForAnswer) "模型正在等待你的回答，回答后这些消息会按顺序发出" else null,
+        // 暂停时说明一句，否则看起来就像卡住了：要么模型在等回答，要么是用户按了停止。
+        notice = when {
+            session.pausedForAnswer -> "模型正在等待你的回答，回答后这些消息会按顺序发出"
+            session.queuePausedByStop -> "已停止生成，这些消息已保留；点「插队」可继续发送"
+            else -> null
+        },
         header = {
             BasicText(
                 text = "排队消息 · ${queue.size} 条",
@@ -958,6 +1036,7 @@ internal fun QueuedMessageCard(model: ChatModel) {
                     turn = turn,
                     generating = session.generating,
                     pausedForAnswer = session.pausedForAnswer,
+                    queuePaused = session.queuePausedByStop,
                     onPromote = { model.promoteQueued(index) },
                     onStopAndPromote = { model.stopAndPromoteQueued(index) },
                     onRemove = { model.removeQueued(index) },
@@ -974,6 +1053,7 @@ internal fun QueuedMessageRow(
     turn: QueuedTurn,
     generating: Boolean,
     pausedForAnswer: Boolean,
+    queuePaused: Boolean,
     onPromote: () -> Unit,
     onStopAndPromote: () -> Unit,
     onRemove: () -> Unit,
@@ -1012,13 +1092,13 @@ internal fun QueuedMessageRow(
         }
         if (hovered) {
             Spacer(Modifier.width(8.dp))
-            // 队首已经是下一条要跑的，「插队」对它无事可做；但队列暂停在等用户回答时例外——
-            // 那时点队首等于「不回答这张卡片，先跑这条」，是唯一能让队列重新动起来的手动入口。
+            // 队首已经是下一条要跑的，「插队」对它无事可做；但暂停时例外——
+            // 点队首等于「不回答这张卡片（或停止后继续），先跑这条」，是让队列重新动起来的手动入口。
             SummaryActionButton(
                 label = "插队",
                 background = null,
                 contentColor = textPrimary,
-                enabled = index > 0 || pausedForAnswer,
+                enabled = index > 0 || pausedForAnswer || queuePaused,
                 tooltip = "把这条移到队首，下一条就发它",
                 onClick = onPromote,
             )

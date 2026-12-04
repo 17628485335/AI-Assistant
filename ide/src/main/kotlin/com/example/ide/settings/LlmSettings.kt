@@ -142,7 +142,14 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
         var temperature: Double = 0.7
         var contextLength: Int = 256000
         var charsPerToken: Int = 4
-        var tavilyApiKey: String = ""
+
+        /**
+         * 联网搜索（DeepSeek 官方 Search 接口）单独使用的 API Key。
+         *
+         * 留空表示复用当前模型的 Key，见 [effectiveSearchApiKey]：
+         * 搜索与对话在 DeepSeek 下共用同一套账号，大多数用户不需要填这一项。
+         */
+        var searchApiKey: String = ""
 
         /** 系统提示词：角色设定。 */
         var promptRole: String = DEFAULT_ROLE
@@ -757,6 +764,18 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
 
         /** 当前选中模型的生效上下文窗口。 */
         fun activeContextLength(): Int = contextLengthOf(getActiveModel())
+
+        /**
+         * 联网搜索实际使用的 Key：本页单独配置的优先，留空则复用当前模型的 Key。
+         *
+         * 复用按 baseUrl 判定：只有指向 DeepSeek 的模型才能拿同一个 Key 调搜索接口
+         * （OpenAI / Anthropic 的 Key 打到 `api.deepseek.com` 只会 401）。
+         */
+        fun effectiveSearchApiKey(): String {
+            searchApiKey.trim().takeIf { it.isNotEmpty() }?.let { return it }
+            val profile = getActiveModel()
+            return if (profile.baseUrl.contains("deepseek", ignoreCase = true)) profile.apiKey.trim() else ""
+        }
 
         @Suppress("DEPRECATION")
         fun migrateLegacy() {

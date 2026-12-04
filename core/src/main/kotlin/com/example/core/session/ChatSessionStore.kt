@@ -87,6 +87,52 @@ data class SessionPlan(
     }
 }
 
+/**
+ * 排队提问的落盘投影。
+ *
+ * 图片只存文件名（字节另存在 images/ 下，与消息里的图片同一套）；编辑器现场是
+ * 发送那一刻的强时效快照，重启后已经过时，不落盘。
+ */
+data class QueuedTurnDraft(
+    val id: Long = 0,
+    val text: String = "",
+    val imageNames: List<String> = emptyList(),
+    val imageLabels: List<String> = emptyList(),
+    val mode: String = "",
+    val answersAskUser: Boolean = false,
+    val mentionResolution: Map<String, String> = emptyMap(),
+    val mentionNames: List<String> = emptyList(),
+)
+
+/** 一条危险命令审批的落盘投影：重启后把卡片恢复成「已决、只读」，不再可点。 */
+data class StoredApproval(
+    val id: String = "",
+    val callId: String = "",
+    val command: String = "",
+    val cwd: String = "",
+    val reason: String = "",
+    val decision: String = "",
+)
+
+/**
+ * 会话的界面快照：排队提问、审批结论与折叠状态。
+ *
+ * 与消息历史分开存：这些是「界面状态」而不是「对话内容」，不参与请求前缀；
+ * 停止按钮保留队列、项目关闭兜底落盘都走这一份，重启后原样贴回。
+ */
+data class SessionUiState(
+    val queue: List<QueuedTurnDraft> = emptyList(),
+    /** 队列被停止或等待回答而暂停；恢复后不自动跑，等用户手动放行。 */
+    val queuePaused: Boolean = false,
+    val approvals: List<StoredApproval> = emptyList(),
+    /** 折叠状态：key 由界面按「记录种类 + 稳定标识」生成，value = 是否展开。 */
+    val expanded: Map<String, Boolean> = emptyMap(),
+    val updatedAt: Long = 0L,
+) {
+    val isEmpty: Boolean
+        get() = queue.isEmpty() && !queuePaused && approvals.isEmpty() && expanded.isEmpty()
+}
+
 /** 会话存储：消息历史、摘要、用量与界面侧结论各一份，生命周期跟会话走。 */
 interface ChatSessionStore : AutoCloseable {
     fun listSessions(): List<SessionMeta>
@@ -158,6 +204,12 @@ interface ChatSessionStore : AutoCloseable {
 
     /** 覆写计划状态：每个会话只留最近一份，重启后闸门与 step 进度靠它恢复。 */
     fun writePlan(sessionId: String, plan: SessionPlan)
+
+    /** 读取界面快照；从未保存过（或已被清空）时返回 null。 */
+    fun readUiState(sessionId: String): SessionUiState?
+
+    /** 覆写界面快照：排队提问、审批结论与折叠状态整份写，不再拆成多份侧文件。 */
+    fun writeUiState(sessionId: String, state: SessionUiState)
 
     override fun close() = Unit
 

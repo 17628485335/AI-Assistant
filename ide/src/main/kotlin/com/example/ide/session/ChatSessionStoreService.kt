@@ -6,6 +6,7 @@ import com.example.core.session.SessionChangeState
 import com.example.core.session.SessionMeta
 import com.example.core.session.SessionPlan
 import com.example.core.session.SessionSummary
+import com.example.core.session.SessionUiState
 import com.example.core.session.SessionUsage
 import com.example.core.session.StoredMessage
 import com.intellij.openapi.Disposable
@@ -50,6 +51,8 @@ class ChatSessionStoreService(private val project: Project) : ChatSessionStore, 
         store().writeChangeState(sessionId, state)
     override fun readPlan(sessionId: String): SessionPlan? = store().readPlan(sessionId)
     override fun writePlan(sessionId: String, plan: SessionPlan) = store().writePlan(sessionId, plan)
+    override fun readUiState(sessionId: String): SessionUiState? = store().readUiState(sessionId)
+    override fun writeUiState(sessionId: String, state: SessionUiState) = store().writeUiState(sessionId, state)
 
     override fun dispose() {
         delegate?.close()

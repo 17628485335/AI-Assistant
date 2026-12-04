@@ -92,10 +92,13 @@ internal fun ChatScreen(
     }
     // 一轮结束后把过程内容（思考 / 过程说明 / 工具调用）收成一个折叠组，最终回复仍单独展示。
     // 正在流式的会话保持展开：生成过程中反复折叠既打断阅读，也会让新 token 看不见。
-    // 变更不另开归档块（由输入框上方那张卡负责）；计划只在写出来的那一轮留一张静态卡，
-    // 用户回答后它收起，实时进度同样交给输入框上方那张卡（见 [TodoProgressCard]）。
+    // 子代理 / 变更 / 进度在下一轮开启时归档成折叠卡附在这一轮末尾（见 [buildRenderUnits]）；
+    // 当前轮仍由输入框上方那几张卡片负责。归档要读完整条目流：
+    // display 已被 [keepPlanCards] 滤掉进度更新，进度会归档成「刚写出来」的那一份。
     val units by remember(session.id) {
-        derivedStateOf { buildRenderUnits(display, session.generating) }
+        derivedStateOf {
+            buildRenderUnits(display, session.generating, archiveSource = session.items)
+        }
     }
     // 每个会话各自的滚动状态，初始就把首个可见项设成最后一条：打开会话时直接落在底部，
     // 不会先渲染顶部再跳下来（避免闪烁）。
@@ -454,9 +457,21 @@ internal object ComposerIcons {
 
     const val SPARKLES = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M11 3.5 13 9l5.5 2-5.5 2-2 5.5-2-5.5L3.5 11 9 9z"/><path d="M18.5 15.5l.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4-2.4-.9 2.4-.9z"/></svg>"""
 
+    /**
+     * 实心双星芒：插件自己的图标（工具窗侧边条），与 `META-INF/pluginIcon*.svg` 同一造型。
+     *
+     * 不沿用 [SPARKLES]：那是 24 视口、1.7 描边的线性画法，缩到 16px 只剩一圈灰线，
+     * 放在侧边条上和「新增 / 历史 / 设置」那几个实心图标不是一个重量。
+     *
+     * 两颗星都用单条闭合路径直接填充，不再在大星中央留菱形空洞：
+     * 缩到 16px 时留白会被压成灰点，和插件列表里的图标看起来像空心星。
+     */
+    const val SPARKLES_SOLID = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M8.7 1.5C9.358 6.386 10.814 7.842 15.7 8.5 10.814 9.158 9.358 10.614 8.7 15.5 8.042 10.614 6.586 9.158 1.7 8.5 6.586 7.842 8.042 6.386 8.7 1.5Z"/><path d="M15.2 11.7C15.51 14.003 16.197 14.69 18.5 15 16.197 15.31 15.51 15.997 15.2 18.3 14.89 15.997 14.203 15.31 11.9 15 14.203 14.69 14.89 14.003 15.2 11.7Z"/></svg>"""
+
     const val SEND = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M12 3.6 20.4 20 12 16.2 3.6 20z"/></svg>"""
 
-    const val STOP = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2.5"/></svg>"""
+    /** 停止：在 16px 图标位里把方块放大到与发送 / 星芒相当的视觉重量。 */
+    const val STOP = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3.5"/></svg>"""
 
     /** OpenAI 标识的近似画法：三段椭圆旋转交织成结。 */
     const val OPENAI = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3"><ellipse cx="12" cy="12" rx="8.8" ry="3.9"/><ellipse cx="12" cy="12" rx="8.8" ry="3.9" transform="matrix(0.5,0.866,-0.866,0.5,16.392,-4.392)"/><ellipse cx="12" cy="12" rx="8.8" ry="3.9" transform="matrix(-0.5,0.866,-0.866,-0.5,28.392,7.608)"/></svg>"""

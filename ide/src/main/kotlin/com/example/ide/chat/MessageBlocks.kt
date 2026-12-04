@@ -105,11 +105,45 @@ internal sealed interface RenderUnit {
         override val key: Any get() = RoundChangesKey(owner)
     }
 
+    /**
+     * 一轮结束时归档的子代理：默认折叠成一行，展开后看当时派了哪几类、各自结果。
+     *
+     * 与 [RoundChanges] 同一时机（下一轮开启时归档）：当前轮由输入框上方的卡片负责。
+     */
+    class RoundSubAgents(
+        val owner: UiItem.User,
+        val agents: List<SubAgentUi>,
+        private val anchor: UiItem,
+    ) : RenderUnit {
+        override val lastItem: UiItem get() = anchor
+        override val key: Any get() = RoundSubAgentsKey(owner)
+    }
+
+    /**
+     * 一轮结束时归档的任务进度：默认折叠成一行（完成 N/M），展开后逐条回看。
+     *
+     * 计划原文留在该轮的计划卡上，这里只记「当时推到哪一步」——所以一步都没推进
+     * 的轮次不产出这个单元（见 [buildRenderUnits]，判据是 `started()`）。
+     */
+    class RoundProgress(
+        val owner: UiItem.User,
+        val plan: List<TodoWriteTool.Item>,
+        private val anchor: UiItem,
+    ) : RenderUnit {
+        override val lastItem: UiItem get() = anchor
+        override val key: Any get() = RoundProgressKey(owner)
+    }
+
     /** Process 的 key 包装：同一轮的提问气泡是 Single、key 为这条 User，两者必须能区分。 */
     private data class ProcessKey(val owner: UiItem.User)
 
     /** RoundChanges 的 key 包装：同一轮的提问气泡与 Process 也以归属提问为身份，必须能区分。 */
     private data class RoundChangesKey(val owner: UiItem.User)
+
+    /** 同上的归档单元 key：类型不同即可，一轮最多各一条。 */
+    private data class RoundSubAgentsKey(val owner: UiItem.User)
+
+    private data class RoundProgressKey(val owner: UiItem.User)
 }
 
 /**
@@ -120,13 +154,17 @@ internal sealed interface RenderUnit {
  * streaming 为 true 时最后一轮不折叠——生成过程中必须实时可见。
  *
  * 一轮 = 用户发一次请求到模型给出最终回复：ask_user 的回答同样是一轮的开头，
- * 因此它和普通提问一样夺走归属，上一段的变更也随之归档。
- * 计划不归档：它只在写出来的那一轮露一次面（见 [keepPlanCards]），之后的实时进度
- * 由输入框上方的待办卡承担。
+ * 因此它和普通提问一样夺走归属，上一段的变更/子代理/进度也随之归档。
+ * 计划卡只在写出来的那一轮露一次面（见 [keepPlanCards]），之后的实时进度
+ * 由输入框上方的待办卡承担；轮次结束后进度归档成一张折叠卡。
+ *
+ * @param archiveSource 归档采集用的完整条目流（未经 [keepPlanCards] 过滤）。进度归档必须
+ *   看到那些被滤掉的进度更新，只靠 [items] 只能拿到「刚写出来」的那一份。
  */
 internal fun buildRenderUnits(
     items: List<UiItem>,
     streaming: Boolean,
+    archiveSource: List<UiItem> = items,
 ): List<RenderUnit> {
     if (items.isEmpty()) return emptyList()
     val result = ArrayList<RenderUnit>(items.size)
@@ -190,16 +228,31 @@ internal fun buildRenderUnits(
             }
         }
         visible.forEach { result += RenderUnit.Single(it) }
-        // 已结束的轮次把变更归档成折叠块：只统计主对话自己工具卡记录的变更，
+        // 已结束的轮次把「子代理 / 变更 / 进度」归档成折叠块，按输入框上方的卡片顺序排列：
         // 保留/撤销不影响归档结果；最后一段（当前轮）不归档，交给输入框上方的卡片。
+        // 数据从 archiveSource 里按归属提问切出完整一轮：显示用的 buffer 已经被
+        // [keepPlanCards] 滤掉了进度更新，只看它会把「做到哪一步」归档成「刚写出来」。
         // 子代理的改动不进来：它在自己的卡片里单独回看，混进来会被当成「本轮变更」。
         if (roundOver && user != null) {
+            val roundItems = roundItemsOf(user, archiveSource)
             val archived = ArrayList<FileChangeUi>()
-            buffer.filterIsInstance<UiItem.Tool>()
+            roundItems.filterIsInstance<UiItem.Tool>()
                 .filter { it.name != SUBAGENT_TOOL }
                 .forEach { mergeChanges(archived, it.changes) }
+            val agents = archivedSubAgentsOf(roundItems)
+            val plan = archivedPlanOf(roundItems)
+            val anchor = buffer.last()
+            if (agents.isNotEmpty()) {
+                result += RenderUnit.RoundSubAgents(user, agents, anchor)
+            }
             if (archived.isNotEmpty()) {
-                result += RenderUnit.RoundChanges(user, archived, buffer.last())
+                result += RenderUnit.RoundChanges(user, archived, anchor)
+            }
+            // 一步都没推进的轮次不归档：清单本身就在该轮的计划卡上，再贴一行
+            // 「任务进度 · 0/N · <第一条>」只是把同一份清单说第二遍。模型写完计划
+            // 就弹确认的那一轮最容易踩到——计划写完、用户还没答，进度自然是 0/N。
+            if (plan.started()) {
+                result += RenderUnit.RoundProgress(user, plan, anchor)
             }
         }
         buffer.clear()
@@ -219,6 +272,19 @@ internal fun buildRenderUnits(
     }
     flush(roundOver = false, live = true)
     return result
+}
+
+/**
+ * 归属 [owner] 的这一轮在完整条目流里的全部条目（不含提问本身）。
+ *
+ * 与 [buildRenderUnits] 里的分段同一口径：下一条用户提问就是这一轮的终点。
+ * 找不到归属（历史数据与显示列表不同源）时返回空表，归档卡索性不出现。
+ */
+private fun roundItemsOf(owner: UiItem.User, source: List<UiItem>): List<UiItem> {
+    val start = source.indexOfFirst { it === owner }
+    if (start < 0) return emptyList()
+    val end = (start + 1 until source.size).firstOrNull { source[it] is UiItem.User } ?: source.size
+    return source.subList(start + 1, end).toList()
 }
 
 internal fun UiItem.isFinalAnswer(): Boolean = this is UiItem.Assistant && isFinal
@@ -271,6 +337,8 @@ internal fun ItemContent(
     renderer: MarkdownBlockRenderer,
     askUser: AskUserActions,
     approvals: CommandApprovalActions,
+    /** 同一条消息流里的下一条：判断这段回答后面是否还有一张收尾的提问卡。 */
+    next: UiItem? = null,
 ) {
     val previousStage = previous?.let { stageOf(it) }
     val previousRound = previous?.round ?: 0
@@ -295,6 +363,10 @@ internal fun ItemContent(
         // 不跟着摘要行缩 8dp，否则同一列卡片会有一张窄出一截（两张卡还常常前后相邻）。
         val flushToEdges = item is UiItem.Tool &&
             (item.name == "ask_user" || item.name == TODO_WRITE_TOOL || item.commandApproval != null)
+        // 回答以提问卡收尾：卡片是这段话的延续（模型先讲完、再停下来问），
+        // 复制/用量那行操作区跟着卡片一起下移，中间不再夹一排按钮（见 AnswerMetaRow）。
+        val answerBeforeAsk = (previous as? UiItem.Assistant)
+            ?.takeIf { it.isFinal && item is UiItem.Tool && item.name == "ask_user" }
         Column(Modifier.fillMaxWidth().padding(start = if (flushToEdges) 0.dp else 8.dp)) {
             if (showRoundHeader) {
                 BasicText(
@@ -314,13 +386,30 @@ internal fun ItemContent(
             when (item) {
                 is UiItem.User -> UserBubble(item, project)
                 // 空的回答块已在 display 里过滤掉，这里直接渲染。
-                is UiItem.Assistant -> AssistantBlock(item, project, styling, renderer)
+                is UiItem.Assistant -> AssistantBlock(
+                    item,
+                    project,
+                    styling,
+                    renderer,
+                    // 后面紧跟提问卡时，操作行交给那张卡画在它自己下面。
+                    showMeta = !(item.isFinal && next.isAskUserCard()),
+                )
                 is UiItem.Thinking -> ThinkingBlock(item)
-                is UiItem.Tool -> ToolBlock(item, project, askUser, approvals)
+                is UiItem.Tool -> {
+                    ToolBlock(item, project, askUser, approvals)
+                    if (answerBeforeAsk != null) {
+                        Spacer(Modifier.height(6.dp))
+                        // 缩进 8dp：这行属于正文，与正文左侧对齐，而不是与顶到边的卡片对齐。
+                        AnswerMetaRow(answerBeforeAsk, Modifier.padding(start = 8.dp))
+                    }
+                }
             }
         }
     }
 }
+
+/** 这一条是不是提问卡（ask_user）。 */
+private fun UiItem?.isAskUserCard(): Boolean = this is UiItem.Tool && name == "ask_user"
 
 /**
  * 过程折叠块：默认只显示一行摘要，点击整行展开/收起。
@@ -424,6 +513,103 @@ internal fun RoundChangeBlock(
                     .verticalScroll(listScroll),
             ) {
                 unit.changes.forEach { change -> RoundChangeRow(change, project, listScroll) }
+            }
+        }
+    }
+}
+
+/**
+ * 一轮结束后归档的子代理：默认折叠成一行，点开看当时派了哪几类、各自结果。
+ *
+ * 与 [RoundChangeBlock] 同一形态：只用于回看，胶囊仍可点开各自的会话窗口。
+ * 展开状态挂在提问上，离屏回收后依然能保持。
+ */
+@Composable
+internal fun RoundSubAgentsBlock(
+    unit: RenderUnit.RoundSubAgents,
+    project: Project,
+    onToggle: (Boolean) -> Unit,
+) {
+    val expanded = unit.owner.roundSubAgentsExpanded
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Column(Modifier.fillMaxWidth()) {
+        ChatCardHeader(
+            style = messageRowCardStyle,
+            modifier = Modifier.fillMaxWidth(),
+            interaction = interaction,
+            hovered = hovered,
+            onClick = { onToggle(!expanded) },
+            expanded = expanded,
+        ) {
+            BasicText(
+                text = "子代理 · " + subAgentBreakdown(unit.agents),
+                style = TextStyle(fontSize = 12.sp, color = textMuted),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (expanded) {
+            Spacer(Modifier.height(4.dp))
+            WrapRow(Modifier.fillMaxWidth()) {
+                unit.agents.forEach { SubAgentPill(it, project) }
+            }
+        }
+    }
+}
+
+/**
+ * 一轮结束后归档的任务进度：默认折叠成一行（完成 N/M），点开逐条回看当时的进度。
+ *
+ * 计划原文在该轮的计划卡上，这里只回答「当时做到哪一步」；
+ * 与输入框上方那张实时进度卡同源（最后一次 `todo_write`），区别只是不再更新。
+ * 一步都没推进的轮次不会出现这个块：那一行 0/N 与计划卡说的是同一件事。
+ */
+@Composable
+internal fun RoundProgressBlock(
+    unit: RenderUnit.RoundProgress,
+    onToggle: (Boolean) -> Unit,
+) {
+    val expanded = unit.owner.roundProgressExpanded
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val done = unit.plan.count { it.state.settled() }
+    // 折叠行尾部报「当时停在哪」：第一条还没落定的；全部落定就是「全部完成」。
+    val current = unit.plan.firstOrNull { !it.state.settled() }?.text?.replace("**", "")
+    Column(Modifier.fillMaxWidth()) {
+        ChatCardHeader(
+            style = messageRowCardStyle,
+            modifier = Modifier.fillMaxWidth(),
+            interaction = interaction,
+            hovered = hovered,
+            onClick = { onToggle(!expanded) },
+            expanded = expanded,
+        ) {
+            BasicText(
+                text = "任务进度 · $done/${unit.plan.size}",
+                style = TextStyle(fontSize = 12.sp, color = textMuted),
+                maxLines = 1,
+            )
+            Spacer(Modifier.width(4.dp))
+            BasicText(
+                text = "· ${current ?: "全部完成"}",
+                style = TextStyle(fontSize = 12.sp, color = textMuted),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (expanded) {
+            Spacer(Modifier.height(4.dp))
+            // 条目最多 20 条：限高滚动，展开后不会把后面的对话挤下去。
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 200.dp)
+                    .verticalScroll(remember { ScrollState(0) }),
+            ) {
+                unit.plan.forEach { TodoProgressRow(it) }
             }
         }
     }
@@ -589,12 +775,16 @@ internal fun orderedItems(items: List<UiItem>): List<UiItem> {
 /**
  * 消息流里保留哪几张计划卡（`todo_write` 工具卡）。
  *
+ * 两种模式都走这里：Craft 是模型真的调 `todo_write`，Plan 没有那次调用，
+ * 由 [planCardOf] 按编排器事件补出同形条目（见 `planCardOf`）。
+ *
  * 一份计划只在它**刚写出来**的那一轮露一次面：`todo_write` 每推进一步都会重发整份清单，
  * 全留下就是同一份计划反复叠出好几张。所以按「计划周期」取一轮里的第一张：
  * - 计划还没走完（上一份还有 `[ ]` / `[~]`）时，后续轮次的写入都只是它的进度更新，一张都不留；
  * - 计划全部勾完（或清空）即为收尾，下一个任务重新出一张。
- * 留下的那张是静态快照（序号 + 文本，不标状态），实时进度交给输入框上方的
- * [TodoProgressCard]；用户答完 ask_user 后它自己收起（见 `collapseRoundPlans`）。
+ * 留下的那张会随进度就地更新（见 [UiItem.Tool.livePlanItems]），逐项状态在卡上就能看到；
+ * 用户确认之后它自己收起（见 `collapseRoundPlans` / `collapseApprovedPlans`），
+ * 输入框上方的 [TodoProgressCard] 仍是最紧凑的进度入口。
  *
  * 注意这里只影响渲染：`session.items` 原样保留，[currentRoundPlan] 等
  * 仍从条目里读计划，历史恢复也不受影响。
@@ -670,6 +860,8 @@ internal fun AssistantBlock(
     project: Project,
     styling: MarkdownStyling,
     renderer: MarkdownBlockRenderer,
+    /** 是否在正文下面画操作行。回答后面紧跟提问卡时由卡片接手（见 [ItemContent]）。 */
+    showMeta: Boolean = true,
 ) {
     // 工具调用前的中间文本：排版与正文一致，但不进入最终回答的 Markdown 渲染。
     if (!item.isFinal) {
@@ -723,23 +915,38 @@ internal fun AssistantBlock(
             }
             // 底部一行：复制整段回答（Markdown 原文）+ 可选的用量/耗时信息。
             // 这里的复制常驻：最终回答是本轮最值得带走的内容，藏在悬停后容易找不到。
-            Spacer(Modifier.height(6.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CopyIconButton(item.text)
-                FavoriteStarButton(item.text)
-                if (item.tokens > 0 || item.seconds > 0) {
-                    TokenUsageChip(
-                        promptTokens = item.promptTokens,
-                        completionTokens = item.tokens,
-                        usage = item.usage,
-                    )
-                    if (item.seconds > 0) {
-                        MetaChip(icon = MetaIcons.CLOCK, label = formatDuration(item.seconds))
-                    }
-                }
+            if (showMeta) {
+                Spacer(Modifier.height(6.dp))
+                AnswerMetaRow(item)
+            }
+        }
+    }
+}
+
+/**
+ * 最终回答底部的操作行：复制 / 星标 / 用量 / 耗时。
+ *
+ * 单独抽出来是因为它不总是贴着正文：回答后面紧跟提问卡（ask_user）时，
+ * 这段回答是**连着卡片**看完的，操作行夹在中间会把「问」和「答」隔开，
+ * 于是改由卡片画在它自己下面（见 [ItemContent]）。
+ */
+@Composable
+internal fun AnswerMetaRow(item: UiItem.Assistant, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CopyIconButton(item.text)
+        FavoriteStarButton(item.text)
+        if (item.tokens > 0 || item.seconds > 0) {
+            TokenUsageChip(
+                promptTokens = item.promptTokens,
+                completionTokens = item.tokens,
+                usage = item.usage,
+            )
+            if (item.seconds > 0) {
+                MetaChip(icon = MetaIcons.CLOCK, label = formatDuration(item.seconds))
             }
         }
     }

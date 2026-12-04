@@ -60,7 +60,7 @@ private val overviewEntries = listOf(
     ),
     OverviewEntry(
         title = "联网搜索",
-        description = "配置 Tavily Key，让 AI 在对话中联网检索",
+        description = "配置 DeepSeek 搜索 Key，让 AI 在对话中联网检索",
         configurable = SearchConfigurable::class.java,
     ),
     OverviewEntry(

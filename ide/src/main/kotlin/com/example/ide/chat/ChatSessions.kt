@@ -87,8 +87,9 @@ internal fun ChatModel.closeSessionsMatching(shouldClose: (Int) -> Boolean) {
 
 /** 收起时整份留内存，空会话直接丢盘：见 [closeSession] 的注释。 */
 internal fun ChatModel.parkOrDelete(session: UiSession) {
+    // 排队提问可能还没上屏（上一轮生成中连发时），队列非空就绝不能当空会话删掉。
     val untouched = session.items.isEmpty() && session.messages.isEmpty() &&
-        session.title == ChatSessionStore.DEFAULT_TITLE
+        session.queue.isEmpty() && session.title == ChatSessionStore.DEFAULT_TITLE
     if (untouched) {
         deleteSessionFiles(session.id)
     } else {

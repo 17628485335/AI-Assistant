@@ -25,6 +25,7 @@ import com.example.core.message.Message
 import com.example.core.session.StoredFileChange
 import com.example.core.session.StoredMessage
 import com.example.core.session.StoredUsage
+import com.example.core.session.TurnRecorder
 import com.example.ide.context.TurnContextBuilder
 import com.example.ide.tools.isThrowawayProbe
 import com.intellij.openapi.progress.ProgressIndicator
@@ -84,6 +85,14 @@ internal class UiSession(val id: String) {
     var pausedForAnswer by mutableStateOf(false)
 
     /**
+     * 点「停止」后队列被保留、但不再自动接下一条的暂停态。
+     *
+     * 与 [pausedForAnswer] 分开：那个是「模型正等用户回答」，文案与解除条件都不同。
+     * 用户点排队卡片的「插队」或再发一句即可放行；重启后也从磁盘恢复这一态。
+     */
+    var queuePausedByStop by mutableStateOf(false)
+
+    /**
      * 本轮正在等用户点按钮的危险命令：请求 id → 决定的 awaited 通道。
      *
      * agent 在发完 [AgentStreamEvent.CommandApprovalRequested] 之后就挂在这里，
@@ -108,7 +117,9 @@ internal class UiSession(val id: String) {
      * plan 模式编排器当前那份计划（每行一项，带 `[ ] / [~] / [x] / [-]` 标记）。
      *
      * 为什么单独存：plan 模式的计划写在 `PlanAndExecuteState` 里，子代理拿不到
-     * `todo_write`，消息流里没有那张工具卡；计划卡只能靠 [AgentStreamEvent.PlanUpdated] 喂。
+     * `todo_write`；消息流那张卡靠 [AgentStreamEvent.PlanUpdated] 同步就地更新
+     * （见 `UiItem.Tool.livePlanItems`），这份仍是编排器进度的权威来源，
+     * 且在计划卡还没贴出来时就已经有值。
      * 空串 = 本会话还没收到过编排器计划，此时计划卡退回 `todo_write` 口径（Craft 模式）。
      */
     var planItems by mutableStateOf("")
@@ -132,6 +143,15 @@ internal class UiSession(val id: String) {
      */
     var cancelTurn: (() -> Unit)? = null
 
+    /**
+     * 当前这一轮的过程记录写入器（后台线程创建、EDT 上的停止按钮同步 flush）。
+     *
+     * 卡片上屏和落盘都在事件到达时发生，但「点停止」到 catch 补写之间仍有一个窗口；
+     * 停止按钮直接调它把剩余记录同步写完，进程立刻退出也不会丢卡片。
+     */
+    @Volatile
+    var turnRecorder: TurnRecorder? = null
+
     /** 已经点过停止、但这一轮还没收尾：状态行据此显示「正在取消」，给出即时反馈。 */
     var canceling by mutableStateOf(false)
 
@@ -148,7 +168,8 @@ internal class UiSession(val id: String) {
      * 等用户回答而暂停的队列不算活：那时没有任何请求在跑，队列只是冻结着等回答。
      * 算进去会让界面挂着一个「停止」的语义却点不到，也会连带禁掉关闭标签。
      */
-    val busy: Boolean get() = generating || (queue.isNotEmpty() && !pausedForAnswer)
+    val busy: Boolean
+        get() = generating || (queue.isNotEmpty() && !pausedForAnswer && !queuePausedByStop)
 
     /**
      * 跑完了一轮、但用户还没切过来看：标签上亮一个绿点。
@@ -306,6 +327,22 @@ internal sealed interface UiItem {
         var roundChangesExpanded by mutableStateOf(false)
 
         /**
+         * 本轮归档的子代理清单是否展开。
+         *
+         * 与 [roundChangesExpanded] 同一套：归档卡默认收成一行，
+         * 展开后看当时派了哪几类、各自结果；状态挂在提问上以扛住离屏回收与切会话。
+         */
+        var roundSubAgentsExpanded by mutableStateOf(false)
+
+        /**
+         * 本轮归档的任务进度是否展开。
+         *
+         * 与 [roundChangesExpanded] 同一套：归档卡默认收成一行（完成 N/M），
+         * 展开后逐条回看当时的进度。
+         */
+        var roundProgressExpanded by mutableStateOf(false)
+
+        /**
          * 输入框上方「子代理」卡片的展开态；默认展开。
          *
          * 与 [todosExpanded] 同理挂在提问上：胶囊通常只有一两行，收起后反而要多点一次，
@@ -378,12 +415,23 @@ internal sealed interface UiItem {
         /**
          * 计划卡（`todo_write`）的展开态；null 表示跟随默认：展开。
          *
-         * 计划卡是「当时定下的那几步」的静态快照，写出来就摊开给用户读（见 `MessagePlanCard`）；
-         * 用户答完 ask_user（确认、或就此停下）之后由 `collapseRoundPlans` 收起，
-         * 实时进度改由输入框上方那张待办卡承担。
+         * 计划写出来就摊开给用户读（见 [MessagePlanCard]），清单本身随进度就地更新
+         * （见 [livePlanItems]）；用户答完 ask_user（确认、或就此停下）之后由
+         * `collapseRoundPlans` 收起，输入框上方那张待办卡仍是最紧凑的进度入口。
          * 与 [expanded] 分开：工具卡的展开是「看入参和输出」，计划卡的展开是「读这份计划」。
          */
         var planExpanded: Boolean? by mutableStateOf(null)
+
+        /**
+         * 计划清单的最新正文（每行带 `[ ] / [~] / [x]` 状态标记）。
+         *
+         * `arguments` 是那次工具调用的入参快照，不会变；而模型每完成一步都会重发整份清单，
+         * `keepPlanCards` 又只保留本轮第一张计划卡。把后续进度写在这里，消息流里那张卡
+         * 就能原地显示最新状态，而不是永远停在「刚写出来」的 0/N。
+         *
+         * null = 没有更新过，卡片仍按 [arguments] 渲染（历史会话就是这种情况）。
+         */
+        var livePlanItems by mutableStateOf<String?>(null)
 
         /**
          * 这条 `run_command` 执行前要不要用户确认；非 null 时渲染专用的危险命令卡。

@@ -17,6 +17,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import com.example.core.agent.AgentStreamEvent
 import com.example.core.agent.CommandApprovalHandler
 import com.example.core.agent.CommandDecision
+import com.example.core.agent.PlanApproval
 import com.example.core.agent.TaskShapePolicy
 import com.example.core.llm.LlmUsage
 import com.example.core.message.HumanMessage
@@ -25,6 +26,7 @@ import com.example.core.message.Role
 import com.example.core.session.SessionSummary
 import com.example.core.session.StoredMessage
 import com.example.core.session.StoredUsage
+import com.example.core.session.TurnRecorder
 import com.example.core.session.toStored
 import com.example.ide.agent.AgentPoolService
 import com.example.ide.agent.DispatchSignals
@@ -117,13 +119,18 @@ internal fun ChatModel.send() {
     session.queue += turn
     // 用户主动发的这一条就是那张卡片的答案（[answers] 已判过）：暂停到此为止，
     // 队列里更早的排队项若还在它前面，回答就排不到最前——见下面插到队首。
-    if (answers && session.pausedForAnswer) {
+    if (answers && (session.pausedForAnswer || session.queuePausedByStop)) {
         session.pausedForAnswer = false
+        session.queuePausedByStop = false
         if (session.queue.size > 1) {
             session.queue.remove(turn)
             session.queue.add(0, turn)
         }
+    } else {
+        // 停止后暂停的队列：新发一条即视为继续，解除暂停让它接队首跑。
+        session.queuePausedByStop = false
     }
+    persistUiState(session)
     // 发送后强制把列表滚到底部，保证刚发出的提问可见。
     scrollToBottomTick++
     startNextTurn(session)
@@ -140,10 +147,11 @@ internal fun ChatModel.send() {
  */
 internal fun ChatModel.startNextTurn(session: UiSession) {
     if (session.generating) return
-    // 暂停中只有「用户回答」或显式插队能放行（见 send / promoteQueued）：
-    // 这两处会在调用前清掉标记，走到这里还挂着说明是轮末自动接队，必须忍住。
-    if (session.pausedForAnswer) return
+    // 暂停中只有「用户回答 / 再发一句 / 显式插队」能放行（见 send / promoteQueued）：
+    // 这些路径会在调用前清掉标记，走到这里还挂着说明是轮末自动接队，必须忍住。
+    if (session.pausedForAnswer || session.queuePausedByStop) return
     val turn = session.queue.removeFirstOrNull() ?: return
+    persistUiState(session)
     session.generating = true
     session.stopRequested = false
     session.phase = AgentPhase.WaitingModel
@@ -256,7 +264,12 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                     DispatchSignals.shape(text, mentionPaths, editorSnapshot, project.basePath),
                 ),
             )
-            val processRecords = mutableListOf<StoredMessage>()
+            // 过程卡片在事件到达时就落盘：点「停止」后进程可能立刻退出，不能等轮末批量写。
+            // 写失败留待下次 flush 重试，同时记日志——不再静默吞掉 IO 异常。
+            val recorder = TurnRecorder(session.id, store) { e ->
+                REQUEST_LOG.warn("persist process records failed: session=${session.id}", e)
+            }
+            session.turnRecorder = recorder
             val roundThinking = StringBuilder()
             val roundContent = StringBuilder()
             val pendingTools = mutableMapOf<String, Pair<String, String>>()
@@ -330,7 +343,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 }
                 // 请求里用的是带快照的用户消息，历史与落库也用同一条，prefix 才能保持稳定。
                 session.messages += assembled.userMessage
-                runCatching {
+                try {
                     store.appendMessages(
                         session.id,
                         listOf(
@@ -340,6 +353,8 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                             ),
                         ),
                     )
+                } catch (e: Exception) {
+                    REQUEST_LOG.warn("persist user message failed: session=${session.id}", e)
                 }
                 if (assembled.turnContext.isNotBlank()) {
                     uiLater { view.user.context = assembled.turnContext }
@@ -441,7 +456,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                     }
                                 }
                                 if (roundThinking.isNotBlank()) {
-                                    processRecords += StoredMessage.thinking(roundThinking.toString(), round)
+                                    recorder.add(StoredMessage.thinking(roundThinking.toString(), round))
                                 }
                                 // 合并上屏可能还剩最后一小段没投出去：收尾时补一次精确值。
                                 val finishedThinking = roundThinking.toString()
@@ -460,7 +475,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                         }
                                     }
                                     if (roundContent.isNotBlank()) {
-                                        processRecords += StoredMessage.processText(roundContent.toString(), round)
+                                        recorder.add(StoredMessage.processText(roundContent.toString(), round))
                                     }
                                     roundContent.setLength(0)
                                 } else {
@@ -492,13 +507,40 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                             is AgentStreamEvent.PlanStateChanged -> {
                                 // 闸门的真实状态：计划一写出就是 PENDING，界面据此立刻把卡片
                                 // 切成「计划待确认」，不必等模型下一步真去调 ask_user。
-                                uiLater { session.planApproval = event.approval }
+                                uiLater {
+                                    session.planApproval = event.approval
+                                    // plan 模式没有 ask_user 卡片可答：「用户开口」就是确认。
+                                    // 与 Craft 里回答 ask_user 之后同一口径，把那轮贴出的
+                                    // 计划卡收成一行，实时进度交给输入框上方那张。
+                                    if (event.approval == PlanApproval.APPROVED) {
+                                        collapseApprovedPlans(session.items)
+                                    }
+                                }
                             }
 
                             is AgentStreamEvent.PlanUpdated -> {
-                                // plan 模式的计划正文：消息流里没有 todo_write 卡，
-                                // 计划卡（输入框上方）只认这一份。
-                                uiLater { session.planItems = event.items }
+                                // plan 模式的计划正文：消息流里没有那次 todo_write 调用，
+                                // 这里补一条同名条目，让两种模式共用同一套计划卡生成与取舍。
+                                val planCard = planCardOf(event.items, round)
+                                uiLater {
+                                    session.planItems = event.items
+                                    // 就地更新本轮那张计划卡：每步进度都会重发整份清单，
+                                    // 追加新卡只会被 keepPlanCards 过滤掉，界面上就停在第一版。
+                                    updatePlanCard(session, round, event.items)
+                                }
+                                // 落盘同样补一条：重开会话时计划卡与 Craft 一样能贴回来。
+                                // 不带 callId，历史重建只按它查工具结果，不会多出一条工具消息。
+                                if (planCard != null) {
+                                    recorder.add(
+                                        StoredMessage.tool(
+                                            name = TODO_WRITE_TOOL,
+                                            arguments = planCard.arguments,
+                                            result = event.items,
+                                            ok = true,
+                                            round = round,
+                                        ),
+                                    )
+                                }
                             }
 
                             is AgentStreamEvent.CommandApprovalRequested -> {
@@ -550,6 +592,13 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                 tool.pendingFiles = writableFiles(project, event.name, event.arguments)
                                 uiTools[key] = tool
                                 uiLater { session.items += tool }
+                                // Craft 模式每完成一步都会重发整份 todo_write 清单：
+                                // 把进度写到保留下来的那张计划卡上，而不是只更新新卡的入参快照。
+                                if (event.name == TODO_WRITE_TOOL) {
+                                    planItemsArgument(event.arguments)?.let { items ->
+                                        uiLater { updatePlanCard(session, round, items) }
+                                    }
+                                }
                             }
 
                             is AgentStreamEvent.ToolExecuted -> {
@@ -579,14 +628,19 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                     target != null && event.ok -> computeFileChanges(project, target)
                                     else -> emptyList()
                                 }
-                                processRecords += StoredMessage.tool(
-                                    name = event.name,
-                                    arguments = event.arguments,
-                                    result = event.content,
-                                    ok = event.ok,
-                                    callId = event.callId,
-                                    round = round,
-                                    changes = changes.map { it.toStoredChange() },
+                                recorder.add(
+                                    StoredMessage.tool(
+                                        name = event.name,
+                                        arguments = event.arguments,
+                                        result = event.content,
+                                        ok = event.ok,
+                                        callId = event.callId,
+                                        round = round,
+                                        changes = changes.map { it.toStoredChange() },
+                                    ),
+                                    // 末尾那张还没回答的 ask_user 卡要排在最终回答之后；
+                                    // 先写就排不回去了，留到轮末与回答一起写。
+                                    defer = event.name == "ask_user",
                                 )
                                 uiLater {
                                     target?.result = event.content
@@ -776,7 +830,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 val roundRecords = newMessages
                     .filterNot { it === assembled.userMessage }
                     .filterNot { it is HumanMessage && it.synthetic }
-                    // 工具结果已由 processRecords 里的 kind=tool 记录落盘（内容逐字节相同），
+                    // 工具结果已由增量落盘的过程记录里的 kind=tool 条目保存（内容逐字节相同），
                     // 这里再写一份会让每条工具结果存两遍；恢复时按 toolCallId 从那份记录展开。
                     .filterNot { it.role == Role.TOOL }
                 // 最终回答挂上用量快照：回复底部的 token / 耗时 chip 重启后靠它还原。
@@ -795,34 +849,32 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 // 计划待确认的兜底卡片是模型给完结论才补上来的（见 ReActAgent 的 autoAsked），
                 // 按「过程记录在前」写盘会让重开的会话把它排回结论上面，
                 // 而且消息流末尾就查不到这张待回答的卡片（见 awaitingAnswer），打字又被当成新一轮。
-                val tailPrompt = processRecords.lastOrNull()?.takeIf {
+                val tailPrompt = recorder.lastOrNull()?.takeIf {
                     it.kind == StoredMessage.KIND_TOOL && it.toolName == "ask_user"
                 }
-                store.appendMessages(
-                    session.id,
-                    if (tailPrompt == null) {
-                        processRecords + historyRecords
-                    } else {
-                        processRecords.dropLast(1) + historyRecords + tailPrompt
-                    },
-                )
+                // 过程卡片已在事件到达时逐条落盘；这里只补写写失败重试的，以及
+                // 刻意延后的末尾提问卡。尾卡排在回答之后，顺序与界面一致。
+                val deferredTail = recorder.flushPending(skip = tailPrompt)
+                store.appendMessages(session.id, historyRecords + deferredTail)
             } catch (e: Exception) {
                 val canceled = e is com.intellij.openapi.progress.ProcessCanceledException ||
                     e is CancellationException
                 if (roundThinking.isNotBlank()) {
-                    processRecords += StoredMessage.thinking(roundThinking.toString(), round)
+                    recorder.add(StoredMessage.thinking(roundThinking.toString(), round))
                 }
                 if (roundContent.isNotBlank()) {
-                    processRecords += StoredMessage.processText(roundContent.toString(), round)
+                    recorder.add(StoredMessage.processText(roundContent.toString(), round))
                 }
                 pendingTools.forEach { (callId, tool) ->
-                    processRecords += StoredMessage.tool(
-                        name = tool.first,
-                        arguments = tool.second,
-                        result = if (canceled) "已取消" else "未执行完成",
-                        ok = false,
-                        callId = callId,
-                        round = round,
+                    recorder.add(
+                        StoredMessage.tool(
+                            name = tool.first,
+                            arguments = tool.second,
+                            result = if (canceled) "已取消" else "未执行完成",
+                            ok = false,
+                            callId = callId,
+                            round = round,
+                        ),
                     )
                 }
                 // 界面会补一条「已取消 / 调用失败」的气泡，历史里也必须落同一条：
@@ -831,10 +883,9 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 // 部分正文已经落成过程说明时，历史里仍然需要这一条：过程说明不进历史。
                 val notice = if (canceled) "已取消" else "调用失败: ${e.message ?: e.javaClass.simpleName}"
                 val noticeInHistory = Message.assistant(notice)
-                processRecords += noticeInHistory.toStored(round = round)
-                if (processRecords.isNotEmpty()) {
-                    runCatching { store.appendMessages(session.id, processRecords) }
-                }
+                recorder.add(noticeInHistory.toStored(round = round))
+                // 已到位的记录此前已逐条落盘；这里补写延后的尾卡与写失败重试。
+                recorder.flushPending()
                 uiLater { session.messages += noticeInHistory }
                 uiLater {
                     val current = view.text
@@ -855,6 +906,8 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 session.commandApprovals.values.forEach { it.complete(CommandDecision.CANCEL) }
                 session.commandApprovals.clear()
                 agent.setCommandApprovalHandler(null)
+                // 必须在 uiLater 启动下一轮之前摘掉：新一轮会挂上自己的写入器。
+                session.turnRecorder = null
                 uiLater {
                     session.items.forEach { item ->
                         if (item is UiItem.Tool && item.commandApproval?.decision == null) {
@@ -874,6 +927,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                     // 或点「插队」要求先跑某一条。
                     if (finalAwaitingInput && session.queue.isNotEmpty()) {
                         session.pausedForAnswer = true
+                        persistUiState(session)
                     } else {
                         // 队列里还有就接着跑下一条：同会话的多条提问按顺序执行，
                         // 历史在轮到它时才读，前一条的回答已经进入上下文。

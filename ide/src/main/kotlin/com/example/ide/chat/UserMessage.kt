@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -84,6 +85,13 @@ internal fun UserBubble(item: UiItem.User, project: Project) {
     // 指针落在气泡上或下方的操作区里都算停在这条消息上，两个按钮一起出现，移开就隐去。
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    // 气泡里的可见文本。只贴图片、不写字（或文字只剩引用块标签）时它是空串：
+    // 空串仍会被画出内边距，右侧就留下一颗灰色小圆角块，看着像一条「空白消息」。
+    // 这里先算出来，气泡与复制/收藏两个按钮都按它是否存在来决定画不画。
+    val bubbleText = remember(project, item.text, item.mentions, item.mentionPaths) {
+        userTextWithMentions(project, item.text, item.mentions, item.mentionPaths)
+    }
+    val hasText = bubbleText.text.isNotBlank()
     Column(
         Modifier.fillMaxWidth().hoverable(interaction),
         horizontalAlignment = Alignment.End,
@@ -95,23 +103,28 @@ internal fun UserBubble(item: UiItem.User, project: Project) {
             Spacer(Modifier.height(3.dp))
         }
         // 气泡贴右；复制按钮已经挪到下面那一行，气泡行里只放气泡。
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            UserBubbleBody(item, project, bubbleColor.value)
+        if (hasText) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                UserBubbleBody(bubbleText, item.highlighted, bubbleColor.value)
+            }
+            Spacer(Modifier.height(2.dp))
         }
-        Spacer(Modifier.height(2.dp))
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // 复制用户看得见的那份：引用块标签只给模型，粘到别处不该带着 XML。
-            CopyIconButton(splitQuotedAnswers(item.text).first, size = 12.dp, visible = hovered)
-            Spacer(Modifier.width(6.dp))
-            // 收藏同样只收用户看得见的那份：星标状态按可见文本比对，
-            // 否则同一句话在气泡里显示的内容和收藏夹里存的 XML 原文对不上。
-            FavoriteStarButton(splitQuotedAnswers(item.text).first, visible = hovered)
-            if (!item.context.isNullOrBlank()) {
+            // 复制与收藏都以文字为单位：没有文字时它们只能复制/收藏一个空串，整对不出现。
+            if (hasText) {
+                // 复制用户看得见的那份：引用块标签只给模型，粘到别处不该带着 XML。
+                CopyIconButton(splitQuotedAnswers(item.text).first, size = 12.dp, visible = hovered)
                 Spacer(Modifier.width(6.dp))
+                // 收藏同样只收用户看得见的那份：星标状态按可见文本比对，
+                // 否则同一句话在气泡里显示的内容和收藏夹里存的 XML 原文对不上。
+                FavoriteStarButton(splitQuotedAnswers(item.text).first, visible = hovered)
+            }
+            if (!item.context.isNullOrBlank()) {
+                if (hasText) Spacer(Modifier.width(6.dp))
                 UserContextButton(item, hovered)
             }
         }
@@ -119,16 +132,21 @@ internal fun UserBubble(item: UiItem.User, project: Project) {
     }
 }
 
-/** 提问气泡本体：从底部输入框发出的提问走这里（贴右，操作按钮挂在消息下方）。 */
+/**
+ * 提问气泡本体：从底部输入框发出的提问走这里（贴右，操作按钮挂在消息下方）。
+ *
+ * [text] 由调用方算好再传进来：调用方要先用它判断「有没有东西可画」，
+ * 这里再算一遍等于同一条消息在每帧里解析两次引用块。
+ */
 @Composable
-private fun UserBubbleBody(item: UiItem.User, project: Project, background: Color) {
+private fun UserBubbleBody(text: AnnotatedString, highlighted: Boolean, background: Color) {
     Box(
         Modifier
             .widthIn(max = 340.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(background)
             .then(
-                if (item.highlighted) {
+                if (highlighted) {
                     Modifier.border(1.dp, textPrimary.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
                 } else {
                     Modifier
@@ -137,9 +155,7 @@ private fun UserBubbleBody(item: UiItem.User, project: Project, background: Colo
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         BasicText(
-            text = remember(project, item.text, item.mentions, item.mentionPaths) {
-                userTextWithMentions(project, item.text, item.mentions, item.mentionPaths)
-            },
+            text = text,
             style = TextStyle(fontSize = 13.sp, color = textPrimary),
         )
     }

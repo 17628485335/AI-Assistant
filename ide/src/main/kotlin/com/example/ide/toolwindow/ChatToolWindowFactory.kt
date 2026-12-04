@@ -12,8 +12,20 @@ import javax.swing.Icon
 
 import com.example.ide.chat.ChatComposePanel
 import com.example.ide.chat.ChatPanelRegistry
+import com.example.ide.chat.ComposerIcons
+import com.example.ide.ui.SvgIcon
 
 class ChatToolWindowFactory : ToolWindowFactory {
+    /**
+     * 侧边条上的图标：实心双星芒，与插件列表里的 `pluginIcon.svg` 同一造型。
+     *
+     * 走 [SvgIcon] 而不是放一个 svg 资源：图标里的 `currentColor` 会取组件前景色，
+     * 深浅主题各用各的，不必再维护一份 `_dark` 副本。
+     */
+    override fun init(toolWindow: ToolWindow) {
+        toolWindow.setIcon(SvgIcon.of(ComposerIcons.SPARKLES_SOLID, 16))
+    }
+
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val panel = ChatComposePanel(project)
         // 编辑器右键菜单靠这张表拿到同一个面板实例，避免再开一个聊天窗口。

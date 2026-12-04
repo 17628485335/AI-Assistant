@@ -236,6 +236,8 @@ internal fun MessageList(
         itemsIndexed(units, key = { _, unit -> unit.key }) { index, unit ->
             // 折叠组之后的条目要接住组内最后一条的上下文，轮次标题与阶段分隔线才不会错位。
             val previous = units.getOrNull(index - 1)?.lastItem
+            // 下一条也要看一眼：回答后面紧跟提问卡时，操作行由那张卡接手（见 ItemContent）。
+            val next = units.getOrNull(index + 1)?.lastItem
             // 消息列统一收敛到 chatContentMaxWidth 并居中：提问气泡、回答正文、工具/变更卡片
             // 共用一条列宽，宽屏下不会出现「正文居中、气泡贴面板最右」的错位。
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
@@ -249,6 +251,7 @@ internal fun MessageList(
                             renderer,
                             askUser,
                             approvals,
+                            next,
                         )
                         is RenderUnit.Process -> ProcessGroupBlock(
                             unit,
@@ -265,6 +268,14 @@ internal fun MessageList(
                         }
                         is RenderUnit.RoundChanges -> RoundChangeBlock(unit, model.project) { expand ->
                             unit.owner.roundChangesExpanded = expand
+                            if (expand) revealAfterExpand(index)
+                        }
+                        is RenderUnit.RoundSubAgents -> RoundSubAgentsBlock(unit, model.project) { expand ->
+                            unit.owner.roundSubAgentsExpanded = expand
+                            if (expand) revealAfterExpand(index)
+                        }
+                        is RenderUnit.RoundProgress -> RoundProgressBlock(unit) { expand ->
+                            unit.owner.roundProgressExpanded = expand
                             if (expand) revealAfterExpand(index)
                         }
                     }

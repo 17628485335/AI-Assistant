@@ -76,7 +76,7 @@ class AgentPoolService(private val project: Project) : Disposable {
             LlmProtocol.fromId(profile.protocol).id,
             settings.temperature.toString(), settings.contextLengthOf(profile).toString(),
             settings.charsPerToken.toString(),
-            settings.tavilyApiKey, readOnly.toString(),
+            settings.effectiveSearchApiKey(), readOnly.toString(),
             // 模式进 key：同一个会话在 Craft 与 Plan 之间切换时要拿到不同的 agent，
             // 否则切回来还是上一模式那个实例，状态与工具表都不对。
             plan.toString(),
@@ -128,7 +128,7 @@ class AgentPoolService(private val project: Project) : Disposable {
                 // 子代理没有那些工具，给它只会得到一串做不到的指令（见 SystemPromptBuilder.buildSharedRules）。
                 sharedRules = { SystemPromptBuilder.buildSharedRules(project) },
             )
-            registry.autoRegister(IdeToolContext(project, settings.tavilyApiKey, subAgents))
+            registry.autoRegister(IdeToolContext(project, settings.effectiveSearchApiKey(), subAgents))
             // 只读模式不暴露记忆写入：否则模型看得到工具、每次必在 runTool 拦下来，
             // 既白占一条工具声明的 token，又容易诱发「换个参数再试」。
             if (readOnly) registry.unregister(MEMORY_WRITE_TOOL)

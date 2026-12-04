@@ -24,6 +24,7 @@ private const val SUMMARY_FILE_SUFFIX = ".summary.json"
 private const val USAGE_FILE_SUFFIX = ".usage.json"
 private const val CHANGE_FILE_SUFFIX = ".changes.json"
 private const val PLAN_FILE_SUFFIX = ".plan.json"
+private const val UI_STATE_FILE_SUFFIX = ".ui.json"
 
 /** 图片文件名取指纹的前 16 个十六进制字符：足够防碰撞，也短到能人眼对得上。 */
 private const val IMAGE_NAME_CHARS = 16
@@ -64,6 +65,7 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
     private val usageDir: Path = rootDir.resolve("usage")
     private val changesDir: Path = rootDir.resolve("changes")
     private val plansDir: Path = rootDir.resolve("plans")
+    private val uiStateDir: Path = rootDir.resolve("ui-state")
     private val imagesDir: Path = rootDir.resolve("images")
     private val indexFile: Path = rootDir.resolve("index.json")
     private val indexGson = GsonBuilder().setPrettyPrinting().create()
@@ -87,6 +89,7 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         Files.createDirectories(usageDir)
         Files.createDirectories(changesDir)
         Files.createDirectories(plansDir)
+        Files.createDirectories(uiStateDir)
         Files.createDirectories(imagesDir)
         index = readIndex()
         reconcile()
@@ -235,6 +238,8 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         writeJson(changesFile(sessionId), SessionChangeState())
         // 计划也是从那段历史里写出来的：历史没了，闸门只能从头再来。
         writeJson(planFile(sessionId), SessionPlan())
+        // 排队提问与折叠状态都挂在消息流的条目上：历史清空后它们也无处安放。
+        writeJson(uiStateFile(sessionId), SessionUiState())
         seenToolCalls.remove(sessionId)
         meta.messageCount = 0
         meta.updatedAt = System.currentTimeMillis()
@@ -313,6 +318,23 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         writeJson(planFile(sessionId), plan.copy(updatedAt = System.currentTimeMillis()))
     }
 
+    override fun readUiState(sessionId: String): SessionUiState? = synchronized(lock) {
+        val file = uiStateFile(sessionId)
+        if (!Files.exists(file)) return null
+        val parsed = runCatching {
+            Files.newBufferedReader(file, UTF_8).use { reader ->
+                indexGson.fromJson(reader, SessionUiState::class.java)
+            }
+        }.getOrNull()
+        // 全空快照（清空历史时留下的）等同于「从没保存过界面状态」。
+        parsed?.takeUnless { it.isEmpty }
+    }
+
+    override fun writeUiState(sessionId: String, state: SessionUiState) = synchronized(lock) {
+        if (index.sessions.none { it.id == sessionId }) return
+        writeJson(uiStateFile(sessionId), state.copy(updatedAt = System.currentTimeMillis()))
+    }
+
     override fun saveImages(sessionId: String, dataUrls: List<String>): List<String> = synchronized(lock) {
         if (dataUrls.isEmpty()) return emptyList()
         val dir = sessionImagesDir(sessionId)
@@ -356,6 +378,7 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         Files.deleteIfExists(usageFile(sessionId))
         Files.deleteIfExists(changesFile(sessionId))
         Files.deleteIfExists(planFile(sessionId))
+        Files.deleteIfExists(uiStateFile(sessionId))
         purgeImages(sessionId)
         seenToolCalls.remove(sessionId)
         writeIndex()
@@ -598,6 +621,10 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
     /** 计划状态也是一个会话一份：每次勾进度、确认或清空都整份覆写。 */
     private fun planFile(sessionId: String): Path =
         plansDir.resolve("${safeId(sessionId)}$PLAN_FILE_SUFFIX")
+
+    /** 界面快照同样是一会话一份：停止、审批、折叠变化时整份覆写。 */
+    private fun uiStateFile(sessionId: String): Path =
+        uiStateDir.resolve("${safeId(sessionId)}$UI_STATE_FILE_SUFFIX")
 
     /** 一个会话的图片目录：图片按会话分开放，删会话时整个目录一起清。 */
     private fun sessionImagesDir(sessionId: String): Path = imagesDir.resolve(safeId(sessionId))

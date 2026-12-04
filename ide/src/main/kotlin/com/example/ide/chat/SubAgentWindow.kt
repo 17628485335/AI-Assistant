@@ -708,6 +708,8 @@ private fun SubAgentMessageList(
         // 与主消息列同一口径：带稳定 key，避免按下标复用导致条目状态与 Markdown 缓存错配。
         itemsIndexed(units, key = { _, unit -> unit.key }) { index, unit ->
             val previous = units.getOrNull(index - 1)?.lastItem
+            // 与主消息列同一口径：回答后面紧跟提问卡时，操作行由那张卡接手（见 ItemContent）。
+            val next = units.getOrNull(index + 1)?.lastItem
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                 Column(Modifier.widthIn(max = chatContentMaxWidth).fillMaxWidth()) {
                     when (unit) {
@@ -719,6 +721,7 @@ private fun SubAgentMessageList(
                             renderer,
                             askUser,
                             approvals,
+                            next,
                         )
                         is RenderUnit.Process -> ProcessGroupBlock(
                             unit,
@@ -733,6 +736,12 @@ private fun SubAgentMessageList(
                         }
                         is RenderUnit.RoundChanges -> RoundChangeBlock(unit, model.project) { expand ->
                             unit.owner.roundChangesExpanded = expand
+                        }
+                        is RenderUnit.RoundSubAgents -> RoundSubAgentsBlock(unit, model.project) { expand ->
+                            unit.owner.roundSubAgentsExpanded = expand
+                        }
+                        is RenderUnit.RoundProgress -> RoundProgressBlock(unit) { expand ->
+                            unit.owner.roundProgressExpanded = expand
                         }
                     }
                 }

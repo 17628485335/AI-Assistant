@@ -56,4 +56,34 @@ class RenderUnitKeysTest {
         assertTrue(units.none { it is RenderUnit.Process })
         assertEquals(units.size, units.map { it.key }.distinct().size)
     }
+
+    @Test
+    fun `archived round units never collide`() {
+        // 子代理 / 变更 / 进度三张归档卡同属一个提问、同一条锚点：key 必须各自区分。
+        val dispatch = UiItem.Tool(SUBAGENT_TOOL, """{"type":"explorer"}""", round = 1, callId = "call_1")
+            .apply { ok = true }
+        val file = UiItem.Tool("apply_patch", """{"path":"A.kt"}""", round = 1, callId = "call_2").apply {
+            ok = true
+            changes = listOf(
+                FileChangeUi("A.kt", FileChangeKind.MODIFY, 1, 1, "@@", "a", "b"),
+            )
+        }
+        val plan = UiItem.Tool(TODO_WRITE_TOOL, """{"items":"[x] 读代码"}""", round = 1, callId = "call_3")
+            .apply { ok = true }
+        val items = listOf(
+            UiItem.User("做一下"),
+            dispatch,
+            file,
+            plan,
+            UiItem.User("继续"),
+        )
+
+        val units = buildRenderUnits(items, streaming = false)
+
+        assertTrue(units.any { it is RenderUnit.RoundSubAgents })
+        assertTrue(units.any { it is RenderUnit.RoundChanges })
+        assertTrue(units.any { it is RenderUnit.RoundProgress })
+        val keys = units.map { it.key }
+        assertEquals(keys.size, keys.distinct().size, "归档单元撞 key 会让整列渲染失败：$keys")
+    }
 }

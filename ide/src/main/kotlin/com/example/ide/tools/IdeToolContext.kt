@@ -13,7 +13,7 @@ import com.intellij.openapi.vfs.LocalFileSystem
 
 class IdeToolContext(
     val project: Project,
-    override val tavilyApiKey: String = "",
+    override val searchApiKey: String = "",
     /**
      * 子代理派发器：只有真的装配了模型客户端的 agent 才有。
      *

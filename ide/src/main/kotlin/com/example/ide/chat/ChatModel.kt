@@ -17,13 +17,17 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import com.example.core.agent.CommandApprovalRequest
 import com.example.core.agent.CommandDecision
 import com.example.core.message.Message
 import com.example.core.message.Role
 import com.example.core.session.ChatSessionStore
+import com.example.core.session.QueuedTurnDraft
 import com.example.core.session.SessionChangeState
 import com.example.core.session.SessionMeta
+import com.example.core.session.SessionUiState
 import com.example.core.session.SessionUsage
+import com.example.core.session.StoredApproval
 import com.example.core.session.StoredMessage
 import com.example.core.session.StoredUsage
 import com.example.core.session.toStored
@@ -33,8 +37,10 @@ import com.example.ide.context.ConversationContextBuilder
 import com.example.ide.context.TurnContextBuilder
 import com.example.ide.session.ChatSessionStoreService
 import com.example.ide.settings.LlmSettings
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager.getApplication
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import kotlinx.coroutines.flow.first
 import java.io.File
 import javax.swing.SwingUtilities
@@ -99,8 +105,8 @@ internal class ChatModel(val project: Project) {
     /**
      * 排队提问的自增 id。
      *
-     * 只在本进程内唯一：排队卡片按它做行 key，插队重排后按钮不会错位。
-     * 队列本身不落盘，重启后从 0 重新数也没有冲突。
+     * 排队卡片按它做行 key，插队重排后按钮不会错位；恢复队列时从磁盘上的最大 id 续上，
+     * 避免重启后新入队的 id 与旧行撞车。
      */
     internal var nextQueuedTurnId = 0L
 
@@ -401,6 +407,20 @@ internal class ChatModel(val project: Project) {
         activeIndex = sessions.indexOfFirst { it.id == activeId }.takeIf { it >= 0 } ?: 0
         store.setActiveSessionId(activeSession.id)
         persistOpenSessions()
+        // 关项目时没有「轮末」可等：把每个会话的过程记录、界面状态与标签清单同步写完。
+        Disposer.register(project, object : Disposable {
+            override fun dispose() {
+                sessions.toList().forEach { flushSession(it) }
+                parkedSessions.values.toList().forEach { flushSession(it) }
+                pendingOpenSessionIds?.let { ids ->
+                    try {
+                        store.writeOpenSessionIds(ids)
+                    } catch (e: Exception) {
+                        REQUEST_LOG.warn("flush open sessions on shutdown failed", e)
+                    }
+                }
+            }
+        })
     }
 
     val activeSession: UiSession get() = sessions[activeIndex.coerceIn(sessions.indices)]
@@ -442,6 +462,190 @@ internal class ChatModel(val project: Project) {
      */
     private fun roundIndexOf(session: UiSession): Int =
         session.items.count { it is UiItem.User }
+
+    /**
+     * 把最新一份计划写到本轮消息流里那张计划卡上。
+     *
+     * [keepPlanCards] 一个计划周期只保留第一张卡：后续每次 todo_write / PlanUpdated
+     * 追加的新卡都会被过滤掉，界面于是永远停在「刚写出来」的 0/N。这里改为原地更新
+     * 被保留的那张，卡片和折叠进度才跟着模型推进。
+     */
+    internal fun updatePlanCard(session: UiSession, round: Int, items: String) {
+        if (items.isBlank()) return
+        val start = session.items.indexOfLast { it is UiItem.User }
+        if (start < 0) return
+        // 与 keepPlanCards 同一个口径：本轮第一张 ok != false 的 todo_write 卡。
+        val kept = session.items.subList(start + 1, session.items.size)
+            .firstOrNull { it is UiItem.Tool && it.name == TODO_WRITE_TOOL && it.ok != false }
+        if (kept is UiItem.Tool) {
+            kept.livePlanItems = items
+        } else {
+            planCardOf(items, round)?.let { session.items += it }
+        }
+    }
+
+    /** 折叠状态的稳定 key：保存与恢复必须算出同一个值，否则重启后贴不回原条目。 */
+    private fun expandedKey(item: UiItem, userIndex: Int): String = when (item) {
+        is UiItem.User -> "user:$userIndex"
+        is UiItem.Thinking -> "thinking:${item.round}"
+        is UiItem.Tool -> if (item.callId.isNotBlank()) {
+            "tool:${item.callId}"
+        } else {
+            "tool:${item.round}:${item.name}"
+        }
+        else -> ""
+    }
+
+    /**
+     * 把当前会话的界面状态整份落盘：排队提问、审批结论、各类折叠状态。
+     *
+     * 在停止、审批决定、队列变动与项目关闭时调用。整份覆写而非增量追加——
+     * 队列会重排、折叠会反复切换，没有可追加的「事件」语义。
+     */
+    internal fun persistUiState(session: UiSession) {
+        val expanded = HashMap<String, Boolean>()
+        val approvals = ArrayList<StoredApproval>()
+        var userIndex = 0
+        session.items.forEach { item ->
+            val key = expandedKey(item, userIndex)
+            if (item is UiItem.User) userIndex++
+            when (item) {
+                is UiItem.User -> {
+                    expanded["$key:context"] = item.contextExpanded
+                    expanded["$key:process"] = item.processExpanded
+                    item.todosExpanded?.let { expanded["$key:todos"] = it }
+                    item.changesExpanded?.let { expanded["$key:changes"] = it }
+                    expanded["$key:roundChanges"] = item.roundChangesExpanded
+                    expanded["$key:roundSubAgents"] = item.roundSubAgentsExpanded
+                    expanded["$key:roundProgress"] = item.roundProgressExpanded
+                    expanded["$key:subAgents"] = item.subAgentsExpanded
+                }
+                is UiItem.Thinking -> expanded["$key:expanded"] = item.expanded
+                is UiItem.Tool -> {
+                    expanded["$key:expanded"] = item.expanded
+                    item.askUserExpanded?.let { expanded["$key:askUser"] = it }
+                    item.planExpanded?.let { expanded["$key:plan"] = it }
+                    expanded["$key:changes"] = item.changesExpanded
+                    item.commandApproval?.let { a ->
+                        approvals += StoredApproval(
+                            id = a.request.id,
+                            callId = a.request.callId,
+                            command = a.request.command,
+                            cwd = a.request.cwd.orEmpty(),
+                            reason = a.request.reason,
+                            decision = a.decision?.name.orEmpty(),
+                        )
+                    }
+                }
+                else -> Unit
+            }
+        }
+        // data URL 不进侧文件：沿用消息图片的指纹文件名，恢复时再换回。
+        val imageNames = session.queue.map { turn ->
+            runCatching { store.saveImages(session.id, turn.images) }.getOrDefault(emptyList())
+        }
+        val queue = session.queue.mapIndexed { index, turn ->
+            QueuedTurnDraft(
+                id = turn.id,
+                text = turn.text,
+                imageNames = imageNames[index],
+                imageLabels = turn.imageLabels,
+                mode = turn.mode,
+                answersAskUser = turn.answersAskUser,
+                mentionResolution = turn.mentionResolution,
+                mentionNames = turn.mentionNames,
+            )
+        }
+        try {
+            store.writeUiState(
+                session.id,
+                SessionUiState(
+                    queue = queue,
+                    queuePaused = session.pausedForAnswer || session.queuePausedByStop,
+                    approvals = approvals,
+                    expanded = expanded,
+                ),
+            )
+        } catch (e: Exception) {
+            REQUEST_LOG.warn("persist ui state failed: session=${session.id}", e)
+        }
+    }
+
+    /** 把界面快照贴回刚恢复的会话；调用时 items 已由 [restore] 重建完。 */
+    internal fun applyRestoredUiState(session: UiSession, state: SessionUiState?) {
+        if (state == null) return
+        var userIndex = 0
+        session.items.forEach { item ->
+            val key = expandedKey(item, userIndex)
+            if (item is UiItem.User) userIndex++
+            when (item) {
+                is UiItem.User -> {
+                    state.expanded["$key:context"]?.let { item.contextExpanded = it }
+                    state.expanded["$key:process"]?.let { item.processExpanded = it }
+                    state.expanded["$key:todos"]?.let { item.todosExpanded = it }
+                    state.expanded["$key:changes"]?.let { item.changesExpanded = it }
+                    state.expanded["$key:roundChanges"]?.let { item.roundChangesExpanded = it }
+                    state.expanded["$key:roundSubAgents"]?.let { item.roundSubAgentsExpanded = it }
+                    state.expanded["$key:roundProgress"]?.let { item.roundProgressExpanded = it }
+                    state.expanded["$key:subAgents"]?.let { item.subAgentsExpanded = it }
+                }
+                is UiItem.Thinking -> state.expanded["$key:expanded"]?.let { item.expanded = it }
+                is UiItem.Tool -> {
+                    state.expanded["$key:expanded"]?.let { item.expanded = it }
+                    state.expanded["$key:askUser"]?.let { item.askUserExpanded = it }
+                    state.expanded["$key:plan"]?.let { item.planExpanded = it }
+                    state.expanded["$key:changes"]?.let { item.changesExpanded = it }
+                }
+                else -> Unit
+            }
+        }
+        // 已决的审批卡恢复成只读形态：decision 非空，按钮区自动隐藏（见 CommandApprovalCard）。
+        val approvals = state.approvals.associateBy { it.callId }
+        session.items.forEach { item ->
+            if (item !is UiItem.Tool) return@forEach
+            val saved = approvals[item.callId] ?: return@forEach
+            // 没写下决定就重启（进程被强杀）时按取消处理：进程里已经没有等这个 deferred 的 agent，
+            // 留成「待决定」会让卡片永远可点却点不动。
+            val decision = runCatching { CommandDecision.valueOf(saved.decision) }.getOrNull()
+                ?: CommandDecision.CANCEL
+            item.commandApproval = CommandApprovalUi(
+                CommandApprovalRequest(
+                    id = saved.id,
+                    callId = saved.callId,
+                    command = saved.command,
+                    cwd = saved.cwd.ifBlank { null },
+                    reason = saved.reason,
+                ),
+            ).also { it.decision = decision }
+        }
+        state.queue.forEach { draft ->
+            session.queue += QueuedTurn(
+                id = draft.id,
+                text = draft.text,
+                images = runCatching { store.loadImages(session.id, draft.imageNames) }.getOrDefault(emptyList()),
+                imageLabels = draft.imageLabels,
+                mode = draft.mode,
+                answersAskUser = draft.answersAskUser,
+                mentionResolution = draft.mentionResolution,
+                mentionNames = draft.mentionNames,
+                // 编辑器现场是发送那一刻的快照，重启后已过时，不落盘。
+                editorSnapshot = null,
+            )
+        }
+        // 恢复出来的队列一律不自动跑：点「插队」或再发一句才放行。
+        session.queuePausedByStop = state.queuePaused || session.queue.isNotEmpty()
+        nextQueuedTurnId = maxOf(nextQueuedTurnId, session.queue.maxOfOrNull { it.id + 1 } ?: 0)
+    }
+
+    /** 项目关闭前把这一轮尚未落盘的过程记录和界面状态都写完。 */
+    private fun flushSession(session: UiSession) {
+        try {
+            session.turnRecorder?.flushPending()
+            persistUiState(session)
+        } catch (e: Exception) {
+            REQUEST_LOG.warn("flush session on shutdown failed: session=${session.id}", e)
+        }
+    }
 
     internal fun restore(session: UiSession, stored: List<StoredMessage>) {
         // 图片只落文件名，字节另存：这里统一读回 data URL，供气泡上的文件名块与下一轮请求共用。
@@ -569,6 +773,22 @@ internal class ChatModel(val project: Project) {
         // 把每条 ask_user 与它的下一条用户消息对上：重新打开会话时，
         // 已选项依然高亮、其余选项依然禁用，而不是又变回一张待回答的卡片。
         restoreAskUserAnswers(session.items)
+        // 消息流里保留的那张计划卡：每次进度更新都落了一条新的 todo_write，
+        // 恢复后把本轮最后一份进度贴回去，否则重启又退回「刚写出来」的 0/N。
+        val lastUserIndex = stored.indexOfLast {
+            it.kind == StoredMessage.KIND_MESSAGE && it.role == Role.USER
+        }
+        val lastPlanIndex = stored.indexOfLast {
+            it.kind == StoredMessage.KIND_TOOL && it.toolName == TODO_WRITE_TOOL
+        }
+        if (lastPlanIndex >= 0 && lastPlanIndex > lastUserIndex) {
+            val record = stored[lastPlanIndex]
+            planItemsArgument(record.toolArgs.orEmpty())?.let { items ->
+                updatePlanCard(session, record.round, items)
+            }
+        }
+        // 界面快照在条目重建之后贴回：折叠态、审批结论、排队提问都按稳定 key 对号入座。
+        applyRestoredUiState(session, runCatching { store.readUiState(session.id) }.getOrNull())
         // 完整历史（含 assistant/tool 消息）单独维护，供下一轮请求使用。
         session.messages += rebuildHistory(stored, imageUrls)
     }
@@ -618,23 +838,25 @@ internal class ChatModel(val project: Project) {
         internal set
 
     /**
-     * 停止当前会话的生成。
+     * 停止当前会话的生成；排队中的提问原样保留，但暂停不再自动接下一条。
      *
-     * 停止也意味着「排队的也不要了」：只取消当前一轮、把队列留着的话，
-     * 取消后立刻又发下一条，看起来就是停不住。排队中的提问还没上屏
-     * （见 [startNextTurn]），丢掉它们不会在消息流里留下无人回答的气泡。
+     * 直接放队列继续跑会出现「点了停止却接着发下一条」；清空又会丢掉用户
+     * 已经写好、只是还没轮到的提问。这里保留队列并置暂停态，排队卡片仍在，
+     * 点「插队」或再发一句即可放行；状态整份落盘，重启后也还在。
      */
     fun stop() {
         val session = activeSession
         if (!session.busy) return
         cancelCurrentTurn(session)
-        val dropped = session.queue.size
-        session.queue.clear()
-        // 队列清空后暂停也就没有意义了：下次发送必须能正常开跑。
-        session.pausedForAnswer = false
+        // 卡片已经上屏但还在等 catch 收尾：这里同步把剩余过程记录写完，
+        // 用户点完停止立刻关掉 IDE 也不会丢掉刚出现的卡片。
+        session.turnRecorder?.flushPending()
+        val queued = session.queue.size
+        if (queued > 0) session.queuePausedByStop = true
         // 取消意味着不再重试：那句「N 秒后重试」立刻收回，不跟下一轮混淆。
         session.retryNotice = null
-        if (dropped > 0) notify("已取消当前轮次，并清掉 $dropped 条排队消息")
+        persistUiState(session)
+        if (queued > 0) notify("已停止，$queued 条排队消息已保留；点「插队」可继续发送")
     }
 
     /**
@@ -673,14 +895,16 @@ internal class ChatModel(val project: Project) {
     fun promoteQueued(index: Int) {
         val session = activeSession
         val turn = session.queue.getOrNull(index) ?: return
-        // 队首本来就是下一条，除非正在等回答：那时点它等于「不回答这张卡片，先跑这条」。
-        if (index == 0 && !session.pausedForAnswer) return
+        // 队首本来就是下一条，除非暂停中：那时点它等于「不回答这张卡片（或停止后继续），先跑这条」。
+        if (index == 0 && !session.pausedForAnswer && !session.queuePausedByStop) return
         if (index != 0) {
             session.queue.removeAt(index)
             session.queue.add(0, turn)
         }
-        // 用户明确要求先跑这一条：暂停到此为止，否则它会一直卡在队首等回答。
+        // 用户明确要求先跑这一条：两种暂停到此为止，否则它会一直卡在队首。
         session.pausedForAnswer = false
+        session.queuePausedByStop = false
+        persistUiState(session)
         startNextTurn(session)
     }
 
@@ -697,14 +921,15 @@ internal class ChatModel(val project: Project) {
             session.queue.removeAt(index)
             session.queue.add(0, turn)
         }
+        // 用户点这一下就是要它先跑：两种暂停都到此为止。
+        session.queuePausedByStop = false
         if (session.generating) {
             cancelCurrentTurn(session)
         } else {
-            // 没有在跑的一轮：插队本身就等于「立刻执行」，不必再取消什么。
-            // 暂停中同理——用户点这一下就是要它先跑。
             session.pausedForAnswer = false
             startNextTurn(session)
         }
+        persistUiState(session)
     }
 
     /**
@@ -718,7 +943,11 @@ internal class ChatModel(val project: Project) {
         if (index !in session.queue.indices) return
         session.queue.removeAt(index)
         // 暂停期间把队列删空：没有待跑的条目了，标记留着只会让下一次发送卡住。
-        if (session.queue.isEmpty()) session.pausedForAnswer = false
+        if (session.queue.isEmpty()) {
+            session.pausedForAnswer = false
+            session.queuePausedByStop = false
+        }
+        persistUiState(session)
     }
 
     // -----------------------------------------------------------------------
@@ -891,6 +1120,8 @@ internal class ChatModel(val project: Project) {
         val deferred = session.commandApprovals[approval.request.id] ?: return false
         if (!deferred.complete(decision)) return false
         approval.decision = decision
+        // 决定必须落盘：重启后这张卡恢复成「已决、只读」，不会再挂一次。
+        persistUiState(session)
         uiLater {
             if (session === activeSession && session.generating) {
                 session.phase = AgentPhase.RunningTool

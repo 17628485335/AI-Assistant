@@ -141,33 +141,34 @@ internal val markdownHeadingAccentColor: Color get() = textPrimary
 // ---------------------------------------------------------------------------
 
 /**
- * 文件/符号引用的 chip：直接用输入框里文件块（`@Foo.kt`）那一套视觉——
- * 强调色文字 + 12% 强调色底 + Medium。同一个「文件引用」概念在两处长得一样，
- * 用户不必再分辨「哪种蓝色能点」。
+ * 文件/符号引用：强调色文字 + Medium，不铺底色。
  *
- * 不设字族与字号：chip 跟着正文走（与输入框里的文件块同理），
+ * 正文里的可点击文件名靠颜色区分就够了；12% 强调色底会变成一块明显的长方形，
+ * 把本来连续的句子切碎（见 [FilePathLinks] 的改写）。不设字族与字号，跟着正文走，
  * 不会比周围的代码名词更高或更宽。
  */
 internal val referenceChipStyle: SpanStyle get() =
-    // 引用 chip 常常包在链接里（见 FilePathLinks）；
-    // 显式关掉下划线，否则会变成「带下划线的文件名」。
-    mentionSpanStyle().copy(textDecoration = TextDecoration.None)
+    // 引用常常包在链接里（见 FilePathLinks）；默认关掉下划线，靠颜色提示可点。
+    mentionSpanStyle().copy(background = Color.Transparent, textDecoration = TextDecoration.None)
 
 /**
- * 引用 chip 的三个状态：默认 / 悬停 / 按下只差底色深浅，颜色与字重始终不变。
+ * 引用链接的交互态：不恢复底色，改用下划线 / 降低颜色表示悬停与按下。
  *
  * 这套样式同时供两处使用：
- * - `InlineCodeChipRenderer` 把自家 scheme 的链接渲染成 chip；
+ * - `InlineCodeChipRenderer` 把自家 scheme 的链接渲染成引用文字；
  * - `buildMarkdownStyling()` 直接把它填进 InlinesStyling 的链接样式。
  * 后者是必须的：Compose 渲染链接时会把整段链接的 SpanStyle 换成 LinkAnnotation 里那套
  * （`TextAnnotatorScope.replaceStyle`），所以链接样式本身才是最终生效的那一层；
  * 只改渲染器里 push 的 SpanStyle，遇到模型自己写的 `[xxx](url)` 仍会是下划线。
  */
 internal val referenceChipHoveredStyle: SpanStyle get() =
-    referenceChipStyle.copy(background = accentColor.copy(alpha = 0.20f))
+    referenceChipStyle.copy(textDecoration = TextDecoration.Underline)
 
 internal val referenceChipPressedStyle: SpanStyle get() =
-    referenceChipStyle.copy(background = accentColor.copy(alpha = 0.26f))
+    referenceChipStyle.copy(
+        color = accentColor.copy(alpha = 0.7f),
+        textDecoration = TextDecoration.Underline,
+    )
 
 internal val referenceChipLinkStyles: TextLinkStyles get() = TextLinkStyles(
     style = referenceChipStyle,

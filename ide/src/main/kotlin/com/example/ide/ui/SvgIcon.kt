@@ -1,5 +1,6 @@
 package com.example.ide.ui
 
+import com.intellij.openapi.util.ScalableIcon
 import java.awt.BasicStroke
 import java.awt.Color
 import java.awt.Component
@@ -23,6 +24,7 @@ import kotlin.math.acos
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tan
@@ -34,7 +36,10 @@ import kotlin.math.tan
  * 支持 `fill`、`stroke`、`stroke-width`、`stroke-linecap`、`stroke-linejoin`、`transform`。
  * 颜色写成 `currentColor` 时跟随组件前景色，便于适配浅色/深色主题。
  */
-class SvgIcon private constructor(markup: String, private val size: Int) : Icon {
+class SvgIcon private constructor(
+    private val markup: String,
+    private val size: Int,
+) : ScalableIcon {
 
     private val viewBox: Rectangle2D.Double
     private val shapes: List<ShapeNode>
@@ -49,6 +54,20 @@ class SvgIcon private constructor(markup: String, private val size: Int) : Icon 
     override fun getIconWidth(): Int = size
 
     override fun getIconHeight(): Int = size
+
+    /** 当前实例对应的缩放比例（1x，即 [size] 就是逻辑像素尺寸）。 */
+    override fun getScale(): Float = 1f
+
+    /**
+     * 供 HiDPI 与工具窗口侧边条使用：按比例重新生成一份位图尺寸更大的矢量图标。
+     *
+     * 工具窗口侧边条（`SquareStripeButton`）会把图标强制转成 [ScalableIcon] 再缩放，
+     * 只实现 [Icon] 会在注册工具窗口时抛 ClassCastException，导致侧边条显示占位图标且点不开。
+     */
+    override fun scale(scaleFactor: Float): Icon {
+        if (scaleFactor <= 0f || scaleFactor == 1f) return this
+        return of(markup, max(1, (size * scaleFactor).roundToInt()))
+    }
 
     override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
         if (shapes.isEmpty()) return

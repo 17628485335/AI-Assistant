@@ -126,10 +126,27 @@ internal fun restoreAskUserAnswers(items: List<UiItem>) {
 }
 
 /**
+ * plan 模式的「回答」：计划已批准，把之前那轮贴出的计划卡收起来。
+ *
+ * plan 模式没有 ask_user 卡片，用户的下一条消息就是确认（见 `PlanAndExecuteState.approvePending`），
+ * 界面收到 [com.example.core.agent.AgentStreamEvent.PlanStateChanged] 的 APPROVED 时才知道。
+ * 收起口径与 Craft 里回答 ask_user 之后一致（见 [collapseRoundPlans]）：
+ * 静态卡只留当时定下的那几步，实时进度交给输入框上方那张待办卡。
+ */
+internal fun collapseApprovedPlans(items: List<UiItem>) {
+    val start = items.indexOfLast { it is UiItem.User }
+    if (start <= 0) return
+    for (index in 0 until start) {
+        val item = items[index]
+        if (item is UiItem.Tool && item.name == TODO_WRITE_TOOL) item.planExpanded = false
+    }
+}
+
+/**
  * 回答之后把这一轮贴出的计划卡收起来。
  *
- * 消息流里的计划卡（见 `MessagePlanCard`）是「当时定下的那几步」的静态快照：
- * 用户一回答，它就成了背景资料，实时进度改由输入框上方那张待办卡承担。
+ * 消息流里的计划卡（见 `MessagePlanCard`）虽会随进度就地更新，但用户一回答，
+ * 它就是「当时据以确认的那份依据」，摊开着占位置；实时进度改由输入框上方那张待办卡承担。
  * 同一轮里答完任何一张提问都算——计划卡本来就是这次提问要确认的内容。
  *
  * 实时回答（`ChatModel.settlePendingAskUser`）与历史恢复共用这一份口径。

@@ -320,6 +320,8 @@ private class SubAgentChatModel(
             is AgentStreamEvent.LlmCallFinished -> {
                 // 有工具调用：这段文字只是过程说明；没有：它就是最终返回。
                 textItem?.isFinal = !event.hasToolCalls
+                // 与主对话同一手感：这段思考的流结束就把用户展开的卡片收起（只可能是在流式期间展开的）。
+                thinkingItem?.expanded = false
                 if (event.hasToolCalls) textBuffer.setLength(0)
                 // 实测值到达：服务已把「估算 + 这次实测」写进快照（估算与偏差都只有在
                 // 那次请求发出前算出来的值才可比，见 SubAgentSessionService.persistMeasuredUsage），

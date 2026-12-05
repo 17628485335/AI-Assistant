@@ -568,9 +568,15 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                     recorder.add(StoredMessage.thinking(roundThinking.toString(), round))
                                 }
                                 // 合并上屏可能还剩最后一小段没投出去：收尾时补一次精确值。
+                                // 这段思考的流到此结束：用户为了看过程展开的卡片自动收起，把位置让给
+                                // 紧随其后的工具卡与正文。此刻仍是展开的，只可能是在流式期间展开的
+                                // （块创建时默认折叠，之后不会再收到这一轮的事件）。
                                 val finishedThinking = roundThinking.toString()
-                                if (finishedThinking.isNotEmpty()) {
-                                    view.thinking?.let { item -> uiLater { item.text = finishedThinking } }
+                                view.thinking?.let { item ->
+                                    uiLater {
+                                        if (finishedThinking.isNotEmpty()) item.text = finishedThinking
+                                        item.expanded = false
+                                    }
                                 }
                                 val finishedContent = roundContent.toString()
                                 // 末轮带工具调用时下面会把 roundContent 清空，先把这一轮的正文留下来。

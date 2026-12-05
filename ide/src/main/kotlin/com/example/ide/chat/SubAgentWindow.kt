@@ -343,6 +343,10 @@ private class SubAgentChatModel(
             }
             is AgentStreamEvent.Complete -> {
                 running = false
+                // 窗口可能是正文已经流完之后才打开（或中途才订阅上）的：那几段 Token 不会再重放，
+                // 落盘的 assistant 记录又是这次收尾才写出来。先用收尾结果把正文补齐，
+                // 否则窗口会一直缺最后那段回复——只有关掉重开（按落盘记录重建）才看得见。
+                settleAnswer(event.result.answer)
                 // 回复底部的 token / 耗时 chip：与主对话一致，报的是整轮消耗。
                 // 数字由服务在同一轮里累加并随回答落盘，这里只负责挂到刚流式写完的那条回答上。
                 val answer = textItem
@@ -375,6 +379,31 @@ private class SubAgentChatModel(
     /** 把服务端那份用量快照搬上界面；还没有快照时保持原样（绝不把已有的数字抹掉）。 */
     private fun refreshUsage() {
         service.usage(id)?.toContextUsage()?.let { usage = it }
+    }
+
+    /**
+     * 用收尾结果补齐没走到本窗口的正文。
+     *
+     * 窗口的正文只来自流式 `Token`，而落盘的那条 assistant 记录要等收尾才写出来：
+     * 窗口若是在正文已经流完之后才订阅上的（点开详情时那一轮快写完了），那几段 Token
+     * 不会再重放，视图就永远缺最后那段回复——只有关掉重开（按落盘记录重建）才看得见。
+     *
+     * 判据是「已收到的部分是完整文本的后缀」：流式正文只会连续追加，中途订阅上的话
+     * 拿到的正是后几个 token（缓存里只有尾巴）。后缀对上就说明收到过，用完整文本收口；
+     * 对不上说明这段结论根本没进过这个窗口，另起一条。
+     */
+    private fun settleAnswer(full: String) {
+        val expected = full.trim()
+        if (expected.isEmpty()) return
+        val current = textItem
+        val received = current?.text?.trim().orEmpty()
+        if (current != null && received.isNotEmpty() && expected.endsWith(received)) {
+            if (received.length < expected.length) current.text = full
+            return
+        }
+        val item = UiItem.Assistant(full, round).also { it.isFinal = true }
+        textItem = item
+        items += item
     }
 
     private fun keyOf(callId: String, name: String): String = callId.ifBlank { "$name#$round" }

@@ -711,7 +711,9 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                 // 不开窗就只能看着胶囊转圈猜进度。并行派发各自一个标签页。
                                 if (event.name == SUBAGENT_TOOL) {
                                     val type = subAgentTypeOf(event.arguments)
-                                    uiLater { SubAgentTranscriptOpener.open(project, event.callId, type) }
+                                    // auto = true：这一页是替用户开的，跑完由服务收走；
+                                    // 用户自己点开的页面则留着（见 SubAgentTranscriptOpener.userOpened）。
+                                    uiLater { SubAgentTranscriptOpener.open(project, event.callId, type, auto = true) }
                                 }
                                 val key = event.callId.ifBlank { "${event.name}#$round" }
                                 pendingTools[key] = event.name to event.arguments

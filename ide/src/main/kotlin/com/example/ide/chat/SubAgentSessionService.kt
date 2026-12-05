@@ -176,7 +176,8 @@ class SubAgentSessionService(private val project: Project) : Disposable {
         notifyFinished(session.id, null)
         // 跑完就收走编辑区那一页：窗口是「看它现在在干什么」的，结论已经回到主对话的胶囊上，
         // 再占着一个标签页只会越积越多。会话本身不删，点胶囊随时能重新打开。
-        // 窗口只读：用户可能正开着它回看过程，收走这一页不算打断（要看随时能从胶囊重新打开）。
+        // 只收「替用户自动打开」的那一页：用户自己点开过的不会在这里被抽走——他多半正读着结论
+        // （见 SubAgentTranscriptOpener.userOpened）。
         ApplicationManager.getApplication().invokeLater {
             SubAgentTranscriptOpener.close(project, session.id)
         }

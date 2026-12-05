@@ -111,8 +111,20 @@ object SubAgentTranscriptOpener {
 
     private val files = ConcurrentHashMap<String, SubAgentVirtualFile>()
 
-    fun open(project: Project, transcriptId: String, type: String? = null) {
+    /**
+     * 用户自己点开过的会话：这些页面不再由「派发结束」替他收走。
+     *
+     * 派发开始时窗口是替用户自动开的（见 `ChatTurns` 的 ToolCallStarted），跑完就该让位给
+     * 主对话的胶囊。但用户主动点胶囊/卡片打开的那一页，他是为了读过程与结论——
+     * 结论正好在收尾那一刻落下来，此时把标签页抽走等于让他再看一遍。标记一旦落下就长期有效：
+     * 同一次会话的后续派发也不会再自动收走它。
+     */
+    private val userOpened = ConcurrentHashMap.newKeySet<String>()
+
+    fun open(project: Project, transcriptId: String, type: String? = null, auto: Boolean = false) {
         if (transcriptId.isBlank()) return
+        // 手动打开（卡片、胶囊、历史）一律记账；只有自动打开的那一页才允许被 close 收走。
+        if (!auto) userOpened += transcriptId
         // 关过一次再打开要拿回同一页：虚拟文件在关闭时可能已被 IDE 作废，
         // 那种情况只能同 id 重建一个——文件名一样，用户看到的还是那一页。
         val cached = files[transcriptId]
@@ -128,10 +140,12 @@ object SubAgentTranscriptOpener {
     /**
      * 收走某个子代理的标签页：派发结束时自动调用（窗口只在跑的时候占着编辑区）。
      *
-     * 只关编辑器，不摘缓存里的虚拟文件：胶囊、工具卡再点一次要回到同一个会话页，
+     * 只关「替用户自动打开」的那一页：用户自己点开过的会话不在这里收，他多半正读着那段过程与结论
+     * （见 [userOpened]）。只关编辑器，不摘缓存里的虚拟文件：胶囊、工具卡再点一次要回到同一个会话页，
      * 而不是新开一个空窗口。必须从 EDT 调——关标签页是纯 UI 动作。
      */
     fun close(project: Project, transcriptId: String) {
+        if (transcriptId in userOpened) return
         val file = files[transcriptId] ?: return
         val manager = FileEditorManager.getInstance(project)
         if (!manager.isFileOpen(file)) return

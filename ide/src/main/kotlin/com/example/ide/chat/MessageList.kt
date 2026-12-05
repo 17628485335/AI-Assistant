@@ -16,9 +16,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -108,7 +110,12 @@ internal fun MessageList(
     val scope = rememberCoroutineScope()
     // 提问卡片的两种回答入口（点选项 / 卡片里自由输入）共用一份实例：
     // 每次重组都新建会让卡片无条件重组，正在写的回答会被打断。
-    val askUser = remember(model) { AskUserActions(model::answerQuestion, model::submitAnswer) }
+    val askUser = remember(model) {
+        AskUserActions(
+            choose = { option, callId -> model.answerQuestion(option, callId) },
+            submit = { text, callId -> model.submitAnswer(text, callId) },
+        )
+    }
     // 危险命令的决定不经过输入框：点按钮就把结果送回正在挂起的 agent。
     val approvals = remember(model) { CommandApprovalActions(model::decideCommandApproval) }
     val scrollToBottom: suspend () -> Unit = { listState.scrollToTrueBottom(lastUnitIndex) }
@@ -252,7 +259,15 @@ internal fun MessageList(
                             askUser,
                             approvals,
                             next,
+                            // 归档卡插在正文与操作行之间时，操作行由后面的 AnswerMeta 单元画。
+                            showMeta = unit.showMeta,
                         )
+                        is RenderUnit.AnswerMeta -> AnswerMetaRow(
+                            unit.item,
+                            Modifier.padding(start = 8.dp),
+                        )
+                        // 回答气泡不画时，用它把上一轮与新一 round 拉开。
+                        is RenderUnit.TurnGap -> Spacer(Modifier.height(12.dp))
                         is RenderUnit.Process -> ProcessGroupBlock(
                             unit,
                             previous,
@@ -266,9 +281,25 @@ internal fun MessageList(
                             unit.owner.processExpanded = expand
                             if (expand) revealAfterExpand(index)
                         }
-                        is RenderUnit.RoundChanges -> RoundChangeBlock(unit, model.project) { expand ->
-                            unit.owner.roundChangesExpanded = expand
-                            if (expand) revealAfterExpand(index)
+                        is RenderUnit.RoundChanges -> {
+                            // 只有当前轮（刚结束的这一轮）的归档还带着待确认文件：
+                            // 保留/撤销的动作随卡片一起搬进消息流，输入框上方那张才敢整块撤掉。
+                            val session = model.activeSession
+                            val current = unit.owner === roundOwner(session.items)
+                            RoundChangeBlock(
+                                unit,
+                                model.project,
+                                model,
+                                pending = if (current) {
+                                    session.pendingChanges.mapTo(HashSet()) { it.absolutePath }
+                                } else {
+                                    emptySet()
+                                },
+                                settled = if (current) session.settledChanges.toMap() else emptyMap(),
+                            ) { expand ->
+                                unit.owner.roundChangesExpanded = expand
+                                if (expand) revealAfterExpand(index)
+                            }
                         }
                         is RenderUnit.RoundSubAgents -> RoundSubAgentsBlock(unit, model.project) { expand ->
                             unit.owner.roundSubAgentsExpanded = expand

@@ -34,6 +34,8 @@ data class StoredMessage(
     var createdAt: Long = 0L,
     var kind: String = KIND_MESSAGE,
     var ok: Boolean? = null,
+    /** false = 闸门拦下、工具没跑；旧会话没有这一列，按「跑过」处理。 */
+    var executed: Boolean = true,
     var toolName: String? = null,
     var toolArgs: String? = null,
     var round: Int = 0,
@@ -44,6 +46,23 @@ data class StoredMessage(
      * 独立成字段而不是塞进 [content]：拼提示词时逐字取 content，混进来会污染前缀缓存。
      */
     var usage: StoredUsage? = null,
+    /**
+     * 这条助手记录是不是模型给出的最终回复。
+     *
+     * 只挂在每轮最后那条回答上：true = 用户收到的是模型的结论；false = 被取消 / 调用失败后
+     * 补的收尾提示（那不是模型回复，这一轮不算「完整对话」）。null 表示旧数据没有这一列，
+     * 计数时退回内容判断（见 [ConversationCounter]）。
+     * 与 [round] 分开：[round] 只说明「属于第几次模型调用」，过程说明也带它。
+     */
+    var finalReply: Boolean? = null,
+    /**
+     * 这条用户消息回答的是哪一张 ask_user 卡片（callId）。
+     *
+     * 同一批里模型可能问了不止一句：界面按相邻关系恢复会把答案配到最后一张卡上，
+     * 与用户实际点的那张不一致。落盘时记下 callId，恢复时按 id 精确配对。
+     * null = 普通提问，或旧数据（退回「前一张未答卡」）。
+     */
+    var answersCallId: String? = null,
 ) {
     companion object {
         const val KIND_MESSAGE = "message"
@@ -86,6 +105,7 @@ data class StoredMessage(
             round: Int = 0,
             createdAt: Long = System.currentTimeMillis(),
             changes: List<StoredFileChange> = emptyList(),
+            executed: Boolean = true,
         ): StoredMessage = StoredMessage(
             id = UUID.randomUUID().toString(),
             role = Role.TOOL,
@@ -94,6 +114,7 @@ data class StoredMessage(
             createdAt = createdAt,
             kind = KIND_TOOL,
             ok = ok,
+            executed = executed,
             toolName = name,
             toolArgs = arguments,
             round = round,

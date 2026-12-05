@@ -203,6 +203,7 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                   - For long-running servers use `start_process` + `read_log` + `stop_process` instead of `nohup ... &` + `sleep` + `curl` loops.
 - Never execute destructive shell commands (e.g., `rm -rf`, `git reset --hard`) or leak sensitive credentials.
                 $BATCH_CALLS_RULE
+                $BATCH_EDITS_RULE
                 - **Error Recovery**: If a tool call or build/test command fails, analyze the error output and iterate to fix it rather than stopping immediately.
                 - **Converge, Do Not Spin**: Stop retrying once the environment stops giving new information. If two consecutive tool calls return essentially the same output (same 404, same compile error, same log lines), the approach is wrong - change strategy, inspect the real cause (log tail, route mapping, classpath), or report the blocker. Never kill and restart a process with the same command and expect a different result.
                 - **Throwaway Verification**: Temporary probes, scripts, and repro apps belong in `/tmp` or the build-output directory (e.g. `target/`), never in source directories. Keep exactly one repro file and edit it in place - never spawn `Probe2`, `Probe3`, ... variants. Prefer a unit or framework test (e.g. `MockMvc`) over starting a real server and curling it, and delete the probe when it is no longer needed.
@@ -569,6 +570,21 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
             private const val BATCH_CALLS_ANCHOR: String = "**Batch Independent Calls**"
 
             /**
+             * 同一文件的多处独立改动合成一轮。
+             *
+             * 实测 profiler.py 在第 4～9 轮各改一两次：每轮都发一个 apply_edit，
+             * 历史被整份重发六遍，界面上也像是反复返工。工具本身支持一次多 hunk，
+             * 缺的只是让模型知道“没必要一轮只改一处”。
+             */
+            private const val BATCH_EDITS_ANCHOR: String = "**Batch Same-File Edits**"
+
+            private const val BATCH_EDITS_RULE: String =
+                "- **Batch Same-File Edits**: When one file needs several independent changes, make them " +
+                    "in the same model response: prefer one `apply_patch` with multiple hunks, or send " +
+                    "several `apply_edit` calls together in one tool batch. Do not spend one round per " +
+                    "small edit; only split when a later edit must use the result of an earlier one."
+
+            /**
              * 编排规则新增「探索结果必须先变成计划、再让用户确认」：旧版只说了「先探索、再按已确认计划
              * 逐步执行」，模型会把探索报告直接当成可以开干的许可，用户看到计划时文件已经改完。
              * 以旧版结尾为锚点追加，用户自己改写过的段落不动。
@@ -903,6 +919,17 @@ class LlmSettings : PersistentStateComponent<LlmSettings.State> {
                 promptCodingAndToolRules = promptCodingAndToolRules.replace(
                     MEMORY_RULE,
                     BATCH_CALLS_RULE + "\n" + MEMORY_RULE,
+                )
+            }
+
+            // 编码规则新增「同一文件多处改动合到一轮」：只向仍保留默认批量规则原文的配置追加，
+            // 用户改写过那段的不动；已经升级过的不重复插。
+            if (promptCodingAndToolRules.contains(BATCH_CALLS_RULE) &&
+                !promptCodingAndToolRules.contains(BATCH_EDITS_ANCHOR)
+            ) {
+                promptCodingAndToolRules = promptCodingAndToolRules.replace(
+                    BATCH_CALLS_RULE,
+                    BATCH_CALLS_RULE + "\n" + BATCH_EDITS_RULE,
                 )
             }
 

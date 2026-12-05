@@ -417,15 +417,21 @@ internal fun AgentStatusRow(label: String) {
 }
 
 /**
- * 标签标题前的状态图标：进行中转圈，其余显示星芒。
+ * 标签标题前的状态图标：agent 跑着转圈，跑完还没看过的会话显示星芒。
  *
  * 与输入区「润色」按钮同一套语言——请求中转圈、空闲时星芒——所以直接复用
  * [PolishingSpinner] 与 [ComposerIcons.SPARKLES]，不另造动画和图标。
+ * 判据取 [UiSession.busy] 与 [UiSession.unseenCompletion]：整段对话（含排队的下一条）
+ * 彻底结束才落回星芒，中途不闪；星芒只报「有结果等着你看」，看过就消失——
+ * 新建的空标签、只留了一条提问的会话、跑完已经看过的会话都没有这一格，
+ * 标题直接顶到左边，不凭空留一段空白。
  * 星芒用弱化文字色，当前页提亮到强调色；进行中的转圈用强调色，扫一行就知道谁在跑。
- * 「已完成但没看」的绿点缩成星芒右上角的小徽标，不再挤占标签宽度。
  */
 @Composable
-private fun SessionTabStatusIcon(busy: Boolean, unseen: Boolean, selected: Boolean) {
+private fun SessionTabStatusIcon(
+    busy: Boolean,
+    selected: Boolean,
+) {
     Box(Modifier.size(14.dp)) {
         if (busy) {
             PolishingSpinner(accentColor, 14.dp)
@@ -435,15 +441,6 @@ private fun SessionTabStatusIcon(busy: Boolean, unseen: Boolean, selected: Boole
                 size = 14.dp,
                 tint = if (selected) accentColor else textMuted,
             )
-            if (unseen) {
-                Box(
-                    Modifier
-                        .size(5.dp)
-                        .clip(RoundedCornerShape(percent = 50))
-                        .background(doneDotColor)
-                        .align(Alignment.TopEnd),
-                )
-            }
         }
     }
 }
@@ -570,12 +567,15 @@ internal fun SessionTabs(model: ChatModel) {
                             .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        SessionTabStatusIcon(
-                            busy = session.busy,
-                            unseen = session.unseenCompletion,
-                            selected = selected,
-                        )
-                        Spacer(Modifier.width(6.dp))
+                        // 只有进行中、或跑完还没看过的标签才有状态位：前者转圈，后者星芒。
+                        // 其余标签（空标签、已看过的）不占这一格，标题直接顶左边。
+                        if (session.busy || session.unseenCompletion) {
+                            SessionTabStatusIcon(
+                                busy = session.busy,
+                                selected = selected,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
                         BasicText(
                             text = tabTitle(session.title),
                             style = TextStyle(

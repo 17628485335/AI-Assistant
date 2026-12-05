@@ -295,6 +295,27 @@ class SubAgentDispatcherTest {
     }
 
     /**
+     * 实测形态：模型漏传 `type`（同一轮里它自以为传了），整次派发直接失败，
+     * 白烧一轮后它才原样重试。缺省必须按只读 explorer 走，并在报告里留痕——
+     * 否则编排器会以为派的是 executor，把「没有改动」读成「改动失败」。
+     */
+    @Test
+    fun `missing type dispatches a read only explorer instead of failing`() {
+        val client = ScriptedClient(explorerRounds("## 摘要\n没传 type 也跑完了"))
+        val tool = DispatchSubAgentTool.tool(SubAgentDispatcher(client, BUDGET, { tools() }))
+
+        val result = tool.execute("""{"task":"看看 A.kt 的关键路径","files":"core/A.kt"}""")
+
+        assertTrue(result.ok)
+        assertTrue(result.content.contains("没传 type 也跑完了"))
+        assertTrue(result.content.contains("未指定 type"))
+        // 兜底只能是只读探索：没传 type 时绝不能下发写工具。
+        val names = client.requestedTools.first().map { it.name }
+        assertTrue("read_file" in names)
+        assertFalse("apply_edit" in names)
+    }
+
+    /**
      * 共享规则接在角色段之后，而不是插进交付格式里。
      *
      * 子代理看不到主对话的 system：语气、安全边界、引用格式、项目文档全靠这一段补。

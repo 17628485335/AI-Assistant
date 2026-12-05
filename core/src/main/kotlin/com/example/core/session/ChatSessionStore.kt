@@ -100,6 +100,8 @@ data class QueuedTurnDraft(
     val imageLabels: List<String> = emptyList(),
     val mode: String = "",
     val answersAskUser: Boolean = false,
+    /** 回答的是哪一张提问卡（callId）；重启后按 id 找回同一张卡。 */
+    val answerCallId: String? = null,
     val mentionResolution: Map<String, String> = emptyMap(),
     val mentionNames: List<String> = emptyList(),
 )
@@ -125,12 +127,20 @@ data class SessionUiState(
     /** 队列被停止或等待回答而暂停；恢复后不自动跑，等用户手动放行。 */
     val queuePaused: Boolean = false,
     val approvals: List<StoredApproval> = emptyList(),
+    /**
+     * 被跳过的提问卡 callId。
+     *
+     * 同一批里模型问了不止一句、用户只答了其中一张时，其余卡在界面上锁成「已跳过」。
+     * 这是一条界面结论，不产生新的对话消息；但重启后必须原样恢复，不能靠「同批未答」再猜一次。
+     */
+    val skippedAsks: List<String> = emptyList(),
     /** 折叠状态：key 由界面按「记录种类 + 稳定标识」生成，value = 是否展开。 */
     val expanded: Map<String, Boolean> = emptyMap(),
     val updatedAt: Long = 0L,
 ) {
     val isEmpty: Boolean
-        get() = queue.isEmpty() && !queuePaused && approvals.isEmpty() && expanded.isEmpty()
+        get() = queue.isEmpty() && !queuePaused && approvals.isEmpty() &&
+            skippedAsks.isEmpty() && expanded.isEmpty()
 }
 
 /** 会话存储：消息历史、摘要、用量与界面侧结论各一份，生命周期跟会话走。 */

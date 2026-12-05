@@ -32,6 +32,30 @@ class LlmSettingsMigrationTest {
     }
 
     @Test
+    fun `default rules batch same file edits`() {
+        assertTrue(
+            LlmSettings.State().promptCodingAndToolRules.contains("**Batch Same-File Edits**"),
+        )
+    }
+
+    /** 已有配置也要补上合批规则；旧默认里没有这条，不能只改新用户默认值。 */
+    @Test
+    fun `migrates previous defaults with batch same file edits`() {
+        val state = LlmSettings.State()
+        val marker = "- **Batch Same-File Edits**:"
+        val text = state.promptCodingAndToolRules
+        val start = text.indexOf(marker)
+        assertTrue(start >= 0)
+        val end = text.indexOf('\n', start).let { if (it < 0) text.length else it + 1 }
+        state.promptCodingAndToolRules = text.removeRange(start, end)
+        assertFalse(state.promptCodingAndToolRules.contains(marker))
+
+        state.migrateLegacy()
+
+        assertTrue(state.promptCodingAndToolRules.contains(marker))
+    }
+
+    @Test
     fun `upgrades the changes only trigger`() {
         val state = LlmSettings.State().apply {
             promptCodingAndToolRules = promptCodingAndToolRules.replace(broadSweep, changesOnly)

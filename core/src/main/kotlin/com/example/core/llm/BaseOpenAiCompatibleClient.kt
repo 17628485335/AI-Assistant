@@ -21,6 +21,8 @@ import java.time.Duration
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 abstract class BaseOpenAiCompatibleClient(
     protected val config: LlmConfig,
@@ -45,9 +47,9 @@ abstract class BaseOpenAiCompatibleClient(
      * 一份 client 同一时刻只服务一轮请求，单槽就够；改由 [setRetryListener] 管理。
      */
     @Volatile
-    private var retryListener: ((LlmRetryNotice) -> Unit)? = null
+    private var retryListener: ((LlmRetryNotice?) -> Unit)? = null
 
-    override fun setRetryListener(listener: ((LlmRetryNotice) -> Unit)?) {
+    override fun setRetryListener(listener: ((LlmRetryNotice?) -> Unit)?) {
         retryListener = listener
     }
 
@@ -225,15 +227,29 @@ abstract class BaseOpenAiCompatibleClient(
      *
      * 读到 IOException 也可能是取消而不是网络故障，按 [canceled] 区分：
      * 不区分的话，停止会在界面上显示成「调用失败: closed」。
+     * 服务端连上后沉默则由 [StreamIdleTimeout] 关流，转成明确的超时提示。
      */
     private inline fun readStream(stream: InputStream, block: (Sequence<String>) -> Unit) {
         activeBody = stream
+        val timedOut = AtomicBoolean(false)
+        val lastProgress = AtomicLong(System.nanoTime())
+        val watchdog = StreamIdleTimeout.watch(stream, config.streamIdleTimeoutSeconds, lastProgress) {
+            if (activeBody === stream && timedOut.compareAndSet(false, true)) {
+                runCatching { stream.close() }
+            }
+        }
         try {
-            stream.bufferedReader(Charsets.UTF_8).useLines(block)
+            stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                block(generateSequence { reader.readLine()?.also { lastProgress.set(System.nanoTime()) } })
+            }
         } catch (e: IOException) {
-            if (canceled) throw CancellationException(CANCELED_MESSAGE)
-            throw e
+            when {
+                canceled -> throw CancellationException(CANCELED_MESSAGE)
+                timedOut.get() -> throw LlmStreamTimeoutException(config.streamIdleTimeoutSeconds)
+                else -> throw e
+            }
         } finally {
+            watchdog.cancel(false)
             // 只有自己关掉的才是自己登记的；并发流时不能把后来那条的句柄抹掉。
             if (activeBody === stream) activeBody = null
         }
@@ -338,6 +354,7 @@ abstract class BaseOpenAiCompatibleClient(
         return LlmHttp.send(
             request,
             onRetry = { notice -> listener?.invoke(notice) },
+            onRetryFinished = { listener?.invoke(null) },
             isCanceled = { canceled },
             onRequest = { future ->
                 activeRequests += future

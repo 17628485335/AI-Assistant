@@ -13,9 +13,10 @@ interface Agent {
      * 安装模型请求重试的通知器；null = 移除。
      *
      * 默认空实现：不关心进度的 Agent（测试替身、旁路 agent）直接忽略。
+     * 回调收到通知表示即将退避等待，收到 null 表示等待结束、准备重发。
      * 回调跑在请求线程上，实现必须自行切到 UI 线程。
      */
-    fun setRetryListener(listener: ((LlmRetryNotice) -> Unit)?) {}
+    fun setRetryListener(listener: ((LlmRetryNotice?) -> Unit)?) {}
 
     /**
      * 设置本轮是否授予 `dispatch_subagent`（取值见 [DispatchPolicy]）。

@@ -617,4 +617,86 @@ class JsonlChatSessionStoreTest {
         store.deleteSession(second.id)
         assertFalse(Files.exists(dir.resolve("images").resolve(second.id)))
     }
+
+    @Test
+    fun `conversation count follows appended records`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        fun count() = store.listSessions().single { it.id == meta.id }.conversationCount
+
+        store.appendMessages(meta.id, listOf(StoredMessage(role = Role.USER, content = "查一下构建失败")))
+        // 只有提问还没有回复：不算完整对话。
+        assertEquals(0, count())
+        // ask_user 停下来问一句：模型这一轮还没给结论，同样不算。
+        store.appendMessages(meta.id, listOf(StoredMessage.tool("ask_user", "{}", "看哪一段日志？", true, "ask-1")))
+        assertEquals(0, count())
+        // 用户回答卡片属于同一次对话，不开启新的一次。
+        store.appendMessages(meta.id, listOf(StoredMessage(role = Role.USER, content = "第二段")))
+        assertEquals(0, count())
+        store.appendMessages(
+            meta.id,
+            listOf(StoredMessage(role = Role.ASSISTANT, content = "是依赖版本冲突").also { it.finalReply = true }),
+        )
+        assertEquals(1, count())
+
+        // 取消补的收尾提示不是模型回复：这一轮不计入。
+        store.appendMessages(
+            meta.id,
+            listOf(
+                StoredMessage(role = Role.USER, content = "再试一次"),
+                StoredMessage(role = Role.ASSISTANT, content = "已取消").also { it.finalReply = false },
+            ),
+        )
+        assertEquals(1, count())
+    }
+
+    @Test
+    fun `conversation count is rebuilt from session files`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        store.appendMessages(
+            meta.id,
+            listOf(
+                StoredMessage(role = Role.USER, content = "一问"),
+                StoredMessage(role = Role.ASSISTANT, content = "一答").also { it.finalReply = true },
+                StoredMessage(role = Role.USER, content = "二问"),
+                StoredMessage(role = Role.ASSISTANT, content = "二答").also { it.finalReply = true },
+            ),
+        )
+        assertEquals(2, store.listSessions().single().conversationCount)
+        store.close()
+
+        // 索引丢失：按会话文件重建时，完整对话数同样要算出来。
+        Files.delete(dir.resolve("index.json"))
+        val rebuilt = JsonlChatSessionStore(dir)
+        assertEquals(2, rebuilt.listSessions().single().conversationCount)
+    }
+
+    @Test
+    fun `conversation count follows replace and clear`(@TempDir dir: Path) {
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        store.appendMessages(
+            meta.id,
+            listOf(
+                StoredMessage(role = Role.USER, content = "一问"),
+                StoredMessage(role = Role.ASSISTANT, content = "一答").also { it.finalReply = true },
+            ),
+        )
+        assertEquals(1, store.listSessions().single().conversationCount)
+
+        store.replaceMessages(
+            meta.id,
+            listOf(
+                StoredMessage(role = Role.USER, content = "重写后的一问"),
+                StoredMessage(role = Role.ASSISTANT, content = "重写后的一答").also { it.finalReply = true },
+                StoredMessage(role = Role.USER, content = "重写后的二问"),
+                StoredMessage(role = Role.ASSISTANT, content = "重写后的二答").also { it.finalReply = true },
+            ),
+        )
+        assertEquals(2, store.listSessions().single().conversationCount)
+
+        store.clearMessages(meta.id)
+        assertEquals(0, store.listSessions().single().conversationCount)
+    }
 }

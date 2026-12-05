@@ -218,13 +218,13 @@ class ReActAgentStreamTest {
     }
 
     /**
-     * 计划写出来了、模型却把确认问题写进了正文：框架自己补一张确认卡片。
+     * 计划一写出就收尾：框架自己补一张确认卡片，不再给模型继续跑的机会。
      *
      * 正文里的问题没有可点的选项，用户只能打字，而打字在界面上会被当成新一轮任务，
      * 刚写好的计划与变更当场被切开。卡片必须与真正的 ask_user 同形，界面才不用区分两者。
      */
     @Test
-    fun `asks for plan approval when the model ends with prose`() = runBlocking {
+    fun `plan write ends the turn with a synthetic approval card`() = runBlocking {
         val registry = ToolRegistry()
         registry.register(
             ToolSpec("todo_write", "Plan", mapOf("items" to ToolSpec.ParameterSpec())),
@@ -245,6 +245,8 @@ class ReActAgentStreamTest {
         val prompted = events.filterIsInstance<AgentStreamEvent.ToolExecuted>().filter { it.name == "ask_user" }
         assertEquals(1, prompted.size)
         assertEquals("plan-approval", prompted.single().callId)
+        // 计划落地即收尾：第二次请求（哪怕已经备好）不该被发出。
+        assertEquals(1, client.callCount)
         assertTrue(prompted.single().arguments.contains("开始执行|先调整计划"))
         // 兜底卡片不替模型表态：框架合成的提问没有依据给某一项打「推荐」。
         assertFalse(
@@ -263,10 +265,11 @@ class ReActAgentStreamTest {
     }
 
     /**
-     * 计划一落地就把审批状态报给界面，不等模型下一步真去调 ask_user。
+     * 计划一落地就把审批状态报给界面：状态事件、计划卡、确认卡按这个顺序一次发完。
      *
-     * 界面靠这条事件把输入框上方的卡片切成「计划待确认」。没有它就只能看 ask_user 卡片到了没有，
-     * 而模型常常先写计划、再读几份文件、最后才提问——那几步里卡片会误报「任务进度 0/N」。
+     * 界面靠这条事件把输入框上方的卡片切成「计划待确认」。旧版只能等模型下一步真去调
+     * ask_user（它常先再读几份文件），那几步里卡片会误报「任务进度 0/N」；
+     * 现在计划落地就收尾，这一段窗口整个消失了。
      */
     @Test
     fun `reports plan approval as soon as the plan lands`() = runBlocking {
@@ -274,16 +277,17 @@ class ReActAgentStreamTest {
         registry.register(
             ToolSpec("todo_write", "Plan", mapOf("items" to ToolSpec.ParameterSpec())),
         ) { "计划已保存" }
+        var reads = 0
         registry.register(
             ToolSpec("read_file", "Read", mapOf("path" to ToolSpec.ParameterSpec())),
-        ) { "content" }
+        ) { reads++; "content" }
         val client = StreamingClient(
             listOf(
                 emptyList<String>() to LlmResponse(
                     "",
                     listOf(ToolCall("1", "todo_write", """{"items":"[ ] a\n[ ] b"}""")),
                 ),
-                // 写完计划先读一份文件：提问还没到，界面这段时间必须已经知道「待确认」。
+                // 模型本来还想再读一份文件：计划已待确认，这一轮必须就此收尾。
                 emptyList<String>() to LlmResponse(
                     "",
                     listOf(ToolCall("2", "read_file", """{"path":"A.kt"}""")),
@@ -303,6 +307,94 @@ class ReActAgentStreamTest {
             it is AgentStreamEvent.ToolCallStarted && it.name == "ask_user"
         }
         assertTrue(stateIndex in 0 until askIndex, "状态事件应排在提问卡片之前")
+        assertEquals(0, reads, "计划待确认时不该再开下一批只读调用")
+        assertEquals(1, client.callCount)
+    }
+
+    /**
+     * 执行中途把计划改大：事件要标成「重写版」，确认卡也要直说这是新计划。
+     *
+     * 否则界面只能看到又冒出一张计划卡，用户不知道它跟自己刚确认的那份是不是一回事。
+     */
+    @Test
+    fun `rewritten plan is reported as a new plan`() = runBlocking {
+        val registry = ToolRegistry()
+        registry.register(
+            ToolSpec("todo_write", "Plan", mapOf("items" to ToolSpec.ParameterSpec())),
+        ) { "计划已保存" }
+        val client = StreamingClient(
+            listOf(
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("1", "todo_write", """{"items":"[ ] a\n[ ] b"}""")),
+                ),
+                // 用户确认后执行到中途，模型把清单改大（多一条）。
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("2", "todo_write", """{"items":"[ ] a\n[ ] b\n[ ] c"}""")),
+                ),
+            ),
+        )
+        val agent = ReActAgent(client, registry)
+
+        val first = agent.runStream("重构").toList()
+        val firstState = first.filterIsInstance<AgentStreamEvent.PlanStateChanged>().single()
+        assertEquals(PlanApproval.PENDING, firstState.approval)
+        assertFalse(firstState.rewritten, "第一次写出的计划不是重写版")
+
+        val second = agent.runStream("开始执行").toList()
+        val states = second.filterIsInstance<AgentStreamEvent.PlanStateChanged>()
+        assertEquals(listOf(PlanApproval.APPROVED, PlanApproval.PENDING), states.map { it.approval })
+        assertTrue(states.last().rewritten, "执行中途扩充计划要标成重写版")
+        val ask = second.filterIsInstance<AgentStreamEvent.ToolExecuted>().single { it.name == "ask_user" }
+        assertTrue(
+            ask.arguments.contains("计划已重写"),
+            "确认卡要直说是新计划，而不是「按这个计划执行吗」：${ask.arguments}",
+        )
+        assertEquals(PlanApproval.PENDING, states.last().approval)
+    }
+
+    @Test
+    fun `审批闸门拦下的调用标记为未执行`() = runBlocking {
+        val registry = ToolRegistry()
+        registry.register(
+            ToolSpec(
+                "dispatch_subagent",
+                "Sub agent",
+                mapOf("type" to ToolSpec.ParameterSpec(), "task" to ToolSpec.ParameterSpec()),
+            ),
+        ) { "探索结论" }
+        var edits = 0
+        registry.register(
+            ToolSpec("apply_edit", "Edit", mapOf("path" to ToolSpec.ParameterSpec())),
+        ) { edits++; "done" }
+        val client = StreamingClient(
+            listOf(
+                // explorer 刚回来、计划还没写：exploredSincePlan 让审批闸门生效。
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("1", "dispatch_subagent", """{"type":"explorer","task":"查入口"}""")),
+                ),
+                emptyList<String>() to LlmResponse(
+                    "",
+                    listOf(ToolCall("2", "apply_edit", """{"path":"A.kt"}""")),
+                ),
+                listOf("收尾") to LlmResponse("收尾"),
+            ),
+        )
+        val agent = ReActAgent(client, registry)
+
+        val events = agent.runStream("改一下").toList()
+        val blocked = events.filterIsInstance<AgentStreamEvent.ToolExecuted>().single { it.name == "apply_edit" }
+
+        assertFalse(blocked.ok)
+        assertFalse(blocked.executed, "闸门回执只是说明，工具根本没跑")
+        assertTrue(blocked.content.contains("本轮不执行"))
+        assertEquals(0, edits)
+        assertTrue(
+            events.filterIsInstance<AgentStreamEvent.ToolExecuted>()
+                .single { it.name == "dispatch_subagent" }.executed,
+        )
     }
 
     /** 模型自己调了 ask_user：它那张就是入口，不能再补一张。 */
@@ -317,13 +409,13 @@ class ReActAgentStreamTest {
         ) { ToolOutput("按这个计划执行吗？", stop = true) }
         val client = StreamingClient(
             listOf(
+                // 计划与提问在同一批：模型自己交出了选择权，框架不再补卡。
                 emptyList<String>() to LlmResponse(
                     "",
-                    listOf(ToolCall("1", "todo_write", """{"items":"[ ] a\n[ ] b"}""")),
-                ),
-                emptyList<String>() to LlmResponse(
-                    "",
-                    listOf(ToolCall("2", "ask_user", """{"question":"按这个计划执行吗？"}""")),
+                    listOf(
+                        ToolCall("1", "todo_write", """{"items":"[ ] a\n[ ] b"}"""),
+                        ToolCall("2", "ask_user", """{"question":"按这个计划执行吗？"}"""),
+                    ),
                 ),
             ),
         )
@@ -334,7 +426,7 @@ class ReActAgentStreamTest {
         val prompted = events.filterIsInstance<AgentStreamEvent.ToolExecuted>().filter { it.name == "ask_user" }
         assertEquals(1, prompted.size)
         assertEquals("2", prompted.single().callId)
-        assertEquals(2, client.callCount)
+        assertEquals(1, client.callCount)
     }
 
     /**

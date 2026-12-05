@@ -476,7 +476,7 @@ class ChatComposePanel(private val project: Project) {
     }
     }
 
-    val component: JComponent = JewelComposePanel {
+    val component: JComponent = JewelComposePanel(focusOnClickInside = true) {
         // Jewel 的 Markdown 组件要求上层提供 MarkdownStyling（桥接 IDE 主题），
         // 不提供会在首帧渲染时抛 "No MarkdownStyling defined"。
         val styling = remember { buildMarkdownStyling() }
@@ -500,7 +500,18 @@ class ChatComposePanel(private val project: Project) {
                 ChatScreen(this@ChatComposePanel, model, styling, blockRenderer)
             }
         }
+    }.apply {
+        background = JBColor.PanelBackground
+        isOpaque = true
+        // Jewel 默认不把点击转成 AWT 焦点：点输入框时 Compose 自己拿到焦点、编辑器仍持有键盘焦点，
+        // 于是两处同时闪光标，敲字全进编辑器。这里让内部 ComposePanel 可聚焦，
+        // focusOnClickInside 的 requestFocus 与 Compose 的 FocusRequester 才都能真正生效。
+        firstComposePanel(this)?.isFocusable = true
     }
+
+    /** ToolWindow 激活时的焦点落点：交给内部 Compose 面板，而不是留在编辑器。 */
+    val focusTarget: JComponent
+        get() = firstComposePanel(component) ?: component
 
     fun newSession() = model.newSession()
 

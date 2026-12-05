@@ -5,7 +5,14 @@ data class LlmConfig(
     val apiKey: String,
     val model: String,
     val temperature: Double = 0.7,
-    val timeoutSeconds: Long = 120,
+    /** 等响应头的超时；拿到响应体后由 [streamIdleTimeoutSeconds] 接管。 */
+    val timeoutSeconds: Long = 30,
+    /**
+     * 流式响应空闲超时：连续这么多秒没收到任何 SSE 数据就主动断流。
+     *
+     * 不限制整轮总时长——模型连续吐 token 时不会被掐断，只针对“连上后沉默”的挂起。
+     */
+    val streamIdleTimeoutSeconds: Long = 30,
     /**
      * 输出 token 上限；null 表示不传，交给服务端默认值。
      *

@@ -58,4 +58,15 @@ class InputGuardTest {
     fun `no note for clear request`() {
         assertNull(InputGuard.noteIfAmbiguous("解释一下 ReActAgent 的循环退出条件"))
     }
+
+    @Test
+    fun `plan resume note carries original plan and forbids rewriting`() {
+        val plan = "[x] 读 information_schema\n[~] profiler.py 建 Table\n[ ] 跑测试"
+        val note = InputGuard.noteForPlanResume(plan)
+        assertTrue(note.startsWith(InputGuard.NOTE_OPEN))
+        assertTrue(note.endsWith(InputGuard.NOTE_CLOSE))
+        assertTrue(note.contains(plan))
+        assertTrue(note.contains("不是新任务"))
+        assertTrue(note.contains("不要重新规划"))
+    }
 }

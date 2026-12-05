@@ -31,6 +31,9 @@ class ChatToolWindowFactory : ToolWindowFactory {
         // 编辑器右键菜单靠这张表拿到同一个面板实例，避免再开一个聊天窗口。
         ChatPanelRegistry.register(project, panel)
         val content = ContentFactory.getInstance().createContent(panel.component, "", false)
+        // 激活工具窗时把键盘焦点交给聊天面板：默认会留在编辑器，
+        // 于是输入框和编辑器同时有光标、敲字全进编辑器。
+        content.setPreferredFocusedComponent { panel.focusTarget }
         toolWindow.contentManager.addContent(content)
 
         toolWindow.setTitleActions(listOf(

@@ -28,7 +28,7 @@ abstract class BaseAgent(
     override fun toolSpecs(): List<ToolSpec> = tools.map { it.spec }
 
     /** 转给模型客户端：子代理与父 agent 共用同一份 client，所以两边都能收到。 */
-    override fun setRetryListener(listener: ((LlmRetryNotice) -> Unit)?) {
+    override fun setRetryListener(listener: ((LlmRetryNotice?) -> Unit)?) {
         client.setRetryListener(listener)
     }
 

@@ -43,6 +43,8 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import kotlinx.coroutines.flow.first
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.swing.SwingUtilities
 
 
@@ -57,6 +59,14 @@ internal class ChatModel(val project: Project) {
     var input by mutableStateOf(TextFieldValue(""))
     /** 输入框的纯文本，供发送/润色/占位符判断使用。 */
     val inputText: String get() = input.text
+
+    /**
+     * 输入框里这句回答针对哪一张提问卡（ask_user 的 callId）。
+     *
+     * 点选项回填草稿、或在卡片里直接提交时记下；[ChatModel.send] 用它把答案绑回
+     * 用户操作的那一张，而不是「当前最后一张未答卡」。发送时消费、随后清空。
+     */
+    internal var pendingAnswerCallId: String? = null
 
     /**
      * 待发送的图片：输入框里的图片块名字 → data URL。
@@ -109,6 +119,19 @@ internal class ChatModel(val project: Project) {
      * 避免重启后新入队的 id 与旧行撞车。
      */
     internal var nextQueuedTurnId = 0L
+
+    /**
+     * 休眠检测用的单线程心跳。
+     *
+     * JDK 没有跨平台的系统休眠事件；机器挂起时这个线程也不会跑，
+     * 唤醒后第一次 tick 用墙钟间隔判断经历过休眠，再补救性地取消在飞对话。
+     */
+    private val sleepWatcher = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "praxis-sleep-watcher").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var lastHeartbeatMillis: Long = System.currentTimeMillis()
 
     /** 当前会话可用的候选；切走标签页后旧结果一律不显示。 */
     private val currentSuggestions: List<String>
@@ -378,6 +401,17 @@ internal class ChatModel(val project: Project) {
          * 少了这几条就会出现「复制了图片但粘贴没反应」。
          */
         val IMAGE_CLIPBOARD_MIMES = listOf("image/png", "image/jpeg")
+
+        /** 心跳间隔：足够密以尽快发现唤醒，又不至于让空 IDE 频繁唤醒。 */
+        private const val SLEEP_WATCH_INTERVAL_SECONDS = 5L
+
+        /**
+         * 墙钟跳变超过这个值就认为经历过休眠。
+         *
+         * 30 秒是为了避开普通 GC / 短暂停顿；合盖不到 30 秒就打开时请求通常还没断，
+         * 不必误杀。
+         */
+        private const val SLEEP_GAP_THRESHOLD_MS = 30_000L
     }
 
     /** 正在进行中的标题请求（自动 + 手动共用），防止同一会话并发请求。 */
@@ -410,6 +444,7 @@ internal class ChatModel(val project: Project) {
         // 关项目时没有「轮末」可等：把每个会话的过程记录、界面状态与标签清单同步写完。
         Disposer.register(project, object : Disposable {
             override fun dispose() {
+                sleepWatcher.shutdownNow()
                 sessions.toList().forEach { flushSession(it) }
                 parkedSessions.values.toList().forEach { flushSession(it) }
                 pendingOpenSessionIds?.let { ids ->
@@ -421,9 +456,59 @@ internal class ChatModel(val project: Project) {
                 }
             }
         })
+        sleepWatcher.scheduleWithFixedDelay(
+            { watchForSleep() },
+            SLEEP_WATCH_INTERVAL_SECONDS,
+            SLEEP_WATCH_INTERVAL_SECONDS,
+            TimeUnit.SECONDS,
+        )
     }
 
     val activeSession: UiSession get() = sessions[activeIndex.coerceIn(sessions.indices)]
+
+    /**
+     * 休眠心跳：机器挂起时这个 tick 不会跑，唤醒后的第一次 tick 会看到墙钟跳变。
+     *
+     * 只做补救性取消，不试图在休眠前拦截：合盖时系统随时可能立刻冻结进程，
+     * “睡前回调”在 macOS / Windows 上都不保证来得及执行。
+     */
+    private fun watchForSleep() {
+        val now = System.currentTimeMillis()
+        val gap = now - lastHeartbeatMillis
+        lastHeartbeatMillis = now
+        if (project.isDisposed || gap < SLEEP_GAP_THRESHOLD_MS) return
+        uiLater { cancelActiveTurnsForSleep() }
+    }
+
+    /** 取消各会话当前轮、保留队列并落盘；只处理唤醒后仍未收尾的活动会话。 */
+    private fun cancelActiveTurnsForSleep() {
+        if (project.isDisposed) return
+        var canceled = 0
+        var queued = 0
+        (sessions.toList() + parkedSessions.values.toList()).forEach { session ->
+            if (!session.generating && !session.busy) return@forEach
+            if (session.generating && !session.canceling && !session.stopRequested) {
+                // 让轮末气泡说「电脑休眠」而不是普通「已取消」；这个标记不落盘。
+                session.canceledBySleep = true
+                cancelCurrentTurn(session)
+                canceled++
+            }
+            val pending = session.queue.size
+            if (pending > 0) session.queuePausedByStop = true
+            queued += pending
+            runCatching { session.turnRecorder?.flushPending() }
+            session.retryNotice = null
+            persistUiState(session)
+        }
+        if (canceled == 0 && queued == 0) return
+        notify(buildString {
+            append(
+                if (canceled > 0) "电脑休眠，已取消 $canceled 个正在进行的对话"
+                else "电脑休眠，对话队列已暂停"
+            )
+            if (queued > 0) append("；$queued 条排队消息已保留，点「插队」或重新发送可继续")
+        })
+    }
 
     /**
      * 恢复上一轮的变更处理结论。
@@ -455,34 +540,13 @@ internal class ChatModel(val project: Project) {
     }
 
     /**
-     * 轮次序号（1-based），与卡片上「本轮」的口径一致：最后一条提问排在前面时取的是它的序号。
+     * 轮次序号（1-based），与卡片上「本轮」的口径一致。
      *
-     * 一轮 = 用户发一次请求到模型给出最终回复。ask_user 的回答也是一次发送，
-     * 因而同样是一轮的开头，一起计数（见 [UiItem.User.answering]：那里只影响这条消息画不画气泡）。
+     * 一轮 = 用户发一次请求 → 模型给出最终回复。ask_user 的回答只是同一轮里的继续，
+     * 不再单独计数（见 [UiItem.User.startsRound]）。
      */
     private fun roundIndexOf(session: UiSession): Int =
-        session.items.count { it is UiItem.User }
-
-    /**
-     * 把最新一份计划写到本轮消息流里那张计划卡上。
-     *
-     * [keepPlanCards] 一个计划周期只保留第一张卡：后续每次 todo_write / PlanUpdated
-     * 追加的新卡都会被过滤掉，界面于是永远停在「刚写出来」的 0/N。这里改为原地更新
-     * 被保留的那张，卡片和折叠进度才跟着模型推进。
-     */
-    internal fun updatePlanCard(session: UiSession, round: Int, items: String) {
-        if (items.isBlank()) return
-        val start = session.items.indexOfLast { it is UiItem.User }
-        if (start < 0) return
-        // 与 keepPlanCards 同一个口径：本轮第一张 ok != false 的 todo_write 卡。
-        val kept = session.items.subList(start + 1, session.items.size)
-            .firstOrNull { it is UiItem.Tool && it.name == TODO_WRITE_TOOL && it.ok != false }
-        if (kept is UiItem.Tool) {
-            kept.livePlanItems = items
-        } else {
-            planCardOf(items, round)?.let { session.items += it }
-        }
-    }
+        session.items.count { it is UiItem.User && it.startsRound() }
 
     /** 折叠状态的稳定 key：保存与恢复必须算出同一个值，否则重启后贴不回原条目。 */
     private fun expandedKey(item: UiItem, userIndex: Int): String = when (item) {
@@ -552,6 +616,7 @@ internal class ChatModel(val project: Project) {
                 imageLabels = turn.imageLabels,
                 mode = turn.mode,
                 answersAskUser = turn.answersAskUser,
+                answerCallId = turn.answerCallId,
                 mentionResolution = turn.mentionResolution,
                 mentionNames = turn.mentionNames,
             )
@@ -563,6 +628,10 @@ internal class ChatModel(val project: Project) {
                     queue = queue,
                     queuePaused = session.pausedForAnswer || session.queuePausedByStop,
                     approvals = approvals,
+                    // 「已跳过」是界面结论：单独落盘，重启后不再靠同批未答去猜。
+                    skippedAsks = session.items.mapNotNull {
+                        if (it is UiItem.Tool && it.answer == ASK_USER_SKIPPED_ANSWER) it.callId else null
+                    },
                     expanded = expanded,
                 ),
             )
@@ -599,6 +668,18 @@ internal class ChatModel(val project: Project) {
                 else -> Unit
             }
         }
+        // 「已跳过」的提问卡按落盘的 callId 锁回去。老界面状态没有这一列时，
+        // restoreAskUserAnswers 已按同批未答推过一遍，这里只是把当时的事实固化。
+        if (state.skippedAsks.isNotEmpty()) {
+            val skippedIds = state.skippedAsks.toHashSet()
+            session.items.forEach { item ->
+                if (item is UiItem.Tool && item.name == ConversationTurn.ASK_USER_TOOL &&
+                    item.callId in skippedIds && item.answer == null
+                ) {
+                    item.answer = ASK_USER_SKIPPED_ANSWER
+                }
+            }
+        }
         // 已决的审批卡恢复成只读形态：decision 非空，按钮区自动隐藏（见 CommandApprovalCard）。
         val approvals = state.approvals.associateBy { it.callId }
         session.items.forEach { item ->
@@ -626,6 +707,8 @@ internal class ChatModel(val project: Project) {
                 imageLabels = draft.imageLabels,
                 mode = draft.mode,
                 answersAskUser = draft.answersAskUser,
+                // 旧界面状态没有这个字段：为 null 时按当前待答卡片兜底。
+                answerCallId = draft.answerCallId,
                 mentionResolution = draft.mentionResolution,
                 mentionNames = draft.mentionNames,
                 // 编辑器现场是发送那一刻的快照，重启后已过时，不落盘。
@@ -704,6 +787,7 @@ internal class ChatModel(val project: Project) {
                     ).also {
                         it.result = item.content
                         it.ok = item.ok
+                        it.executed = item.executed
                         // 恢复落盘的变更摘要：历史轮次的折叠块与 Diff 都靠它重建。
                         it.changes = item.changes.mapNotNull { change -> change.toUi() }
                     }
@@ -731,6 +815,8 @@ internal class ChatModel(val project: Project) {
                             imageLabels = pairs.map { it.second.orEmpty() },
                         ).also {
                             it.context = ConversationContextBuilder.extractTurnContext(content).ifBlank { null }
+                            // 回答卡片：把目标卡片的 callId 带回来，恢复时按 id 精确配对（见 restoreAskUserAnswers）。
+                            it.answersCallId = item.answersCallId
                         }
                     }
                     Role.ASSISTANT -> {
@@ -748,6 +834,8 @@ internal class ChatModel(val project: Project) {
                                 val assistant = UiItem.Assistant(content, item.round).also {
                                     // 落过用量的回答：把 chip 的数字原样恢复，否则重启后只剩一个光秃秃的「复制」按钮。
                                     item.usage?.let { saved -> applyUsage(it, saved) }
+                                    // 收尾提示（取消 / 失败）不是模型回复：标记留着，重建对话状态时据此回到 Stopped。
+                                    it.finalReply = item.finalReply
                                 }
                                 renderedTexts[textKey(item.round, content)] = assistant
                                 session.items += assistant
@@ -759,6 +847,7 @@ internal class ChatModel(val project: Project) {
                                 // 而 settleTurn 也不会再提升它——界面上就是「最终回答消失、只剩摘要行」。
                                 already.isFinal = true
                                 item.usage?.let { saved -> applyUsage(already, saved) }
+                                item.finalReply?.let { already.finalReply = it }
                                 lastTextItem = already
                                 turnHasAnswer = true
                             }
@@ -773,20 +862,13 @@ internal class ChatModel(val project: Project) {
         // 把每条 ask_user 与它的下一条用户消息对上：重新打开会话时，
         // 已选项依然高亮、其余选项依然禁用，而不是又变回一张待回答的卡片。
         restoreAskUserAnswers(session.items)
-        // 消息流里保留的那张计划卡：每次进度更新都落了一条新的 todo_write，
-        // 恢复后把本轮最后一份进度贴回去，否则重启又退回「刚写出来」的 0/N。
-        val lastUserIndex = stored.indexOfLast {
-            it.kind == StoredMessage.KIND_MESSAGE && it.role == Role.USER
-        }
-        val lastPlanIndex = stored.indexOfLast {
-            it.kind == StoredMessage.KIND_TOOL && it.toolName == TODO_WRITE_TOOL
-        }
-        if (lastPlanIndex >= 0 && lastPlanIndex > lastUserIndex) {
-            val record = stored[lastPlanIndex]
-            planItemsArgument(record.toolArgs.orEmpty())?.let { items ->
-                updatePlanCard(session, record.round, items)
-            }
-        }
+        // 同一次对话只回放一份用量：旧数据里每一段执行各挂过一份 chip，恢复后不该摆出两处。
+        keepOneUsagePerTurn(session.items)
+        // 显式对话状态按落盘条目重建：阶段、待回答卡片、轮次序号与整轮用量都回到重启前。
+        session.activeTurn = ConversationTurn.restore(session.items)
+        // 进度卡不用单独落盘：每次 todo_write / PlanUpdated 都写成一条工具记录，
+        // 恢复后 `currentRoundPlan` 从这些记录里取最新一份，重启后卡片照旧显示在输入框上方。
+        // 计划卡本身是只读快照，恢复时按各自的入参快照重建即可，不需要回填进度。
         // 界面快照在条目重建之后贴回：折叠态、审批结论、排队提问都按稳定 key 对号入座。
         applyRestoredUiState(session, runCatching { store.readUiState(session.id) }.getOrNull())
         // 完整历史（含 assistant/tool 消息）单独维护，供下一轮请求使用。
@@ -1030,18 +1112,19 @@ internal class ChatModel(val project: Project) {
      * @return true 表示选项已被采纳（已发出或已回填）；false 表示这次点击什么也没发生，
      *         卡片不应进入「已选择」状态。
      */
-    fun answerQuestion(option: String): Boolean {
+    fun answerQuestion(option: String, callId: String? = null): Boolean {
         if (inputText.isNotBlank()) {
             val text = input.text
             val prefix = if (text.isNotEmpty() && !text.last().isWhitespace()) " " else ""
             val merged = text + prefix + option
             input = TextFieldValue(merged, TextRange(merged.length))
-            // 用户选了选项但想在主输入框里再补一句：发出去时仍算对卡片的回答
-            // （判据只看「末尾还挂着待回答的卡片」，见 [awaitingAnswer]），只是气泡按回答样式显示。
+            // 用户选了选项但想在主输入框里再补一句：发出去时仍算对这张卡的回答。
+            // 记下 callId，send() 才知道要落回哪一张（同一批可能有多张提问卡）。
+            pendingAnswerCallId = callId
             inputFocusTick++
             return true
         }
-        return submitAnswer(option)
+        return submitAnswer(option, callId)
     }
 
     /**
@@ -1050,7 +1133,7 @@ internal class ChatModel(val project: Project) {
      * 与点选项的区别是「用户已经明确这是一句要发的话」：不再走「有草稿就先回填」那层保护，
      * 否则主输入框里残留的半句话会把刚写好的答案挡在外面。
      */
-    fun submitAnswer(text: String): Boolean {
+    fun submitAnswer(text: String, callId: String? = null): Boolean {
         val answer = text.trim()
         if (answer.isEmpty()) return false
         // 与 send() 同一道门栏：缺 Key 时什么也没发生，卡片不能因此锁死。
@@ -1064,8 +1147,8 @@ internal class ChatModel(val project: Project) {
         val draftMentions = HashMap(mentionResolution)
         val draftImages = HashMap(imageChips)
         input = TextFieldValue(answer, TextRange(answer.length))
-        // 这张卡片里写的就是对上一条 ask_user 的回答（由 [awaitingAnswer] 判定）：
-        // 只影响卡片是否标为已回答与气泡样式；轮次上它和普通提问一样开新的一轮。
+        // 这句回答针对用户操作的那张卡；send() 会把它写进 QueuedTurn，轮末按 id 找回同一张。
+        pendingAnswerCallId = callId
         send()
         if (inputText.isBlank() && draft.text.isNotBlank()) {
             input = draft
@@ -1076,20 +1159,48 @@ internal class ChatModel(val project: Project) {
     }
 
     /**
-     * 把上一条待回答的 ask_user 标记为已回答。
+     * 当前可回答的提问卡。
      *
-     * 与历史恢复同一套匹配（见 `restoreAskUserAnswers`）：ask_user 结束本轮，
-     * 用户接下来发的那句就是答案。只在内存里生效，落盘后重启时靠下一句回填。
+     * 顺序：用户点的那一张（[preferredCallId]）→ 显式对话状态记着的待答卡 → 轮次最大的一张未答卡。
+     * 最后一步用轮次而不是「条目顺序最后一张」：更早执行段遗留的卡片不能被当成现在在等的那个。
      */
-    internal fun settlePendingAskUser(session: UiSession, answer: String, answeredBy: UiItem.User) {
-        val tool = session.items.lastOrNull {
-            it is UiItem.Tool && it.name == "ask_user" && it.answer == null
-        } as? UiItem.Tool ?: return
+    internal fun pendingAskCard(session: UiSession, preferredCallId: String? = null): UiItem.Tool? {
+        val unanswered = session.items.filterIsInstance<UiItem.Tool>()
+            .filter { it.name == ConversationTurn.ASK_USER_TOOL && it.answer == null }
+        if (unanswered.isEmpty()) return null
+        preferredCallId?.let { id -> unanswered.firstOrNull { it.callId == id }?.let { return it } }
+        session.activeTurn?.pendingAnswer?.takeIf { it.answer == null }?.let { card ->
+            unanswered.firstOrNull { it === card }?.let { return it }
+        }
+        return unanswered.maxByOrNull { it.round }
+    }
+
+    /**
+     * 把用户回答的那张 ask_user 标记为已回答。
+     *
+     * 与历史恢复同一套匹配（见 `restoreAskUserAnswers`）：ask_user 结束当前执行段，
+     * 用户接下来发的那句就是答案（下一段，仍属同一轮对话）。只在内存里生效，重启后靠下一句回填。
+     *
+     * @param target 用户明确操作的那张卡（按 callId 找回）；null = 按当前待答卡兜底。
+     */
+    internal fun settlePendingAskUser(
+        session: UiSession,
+        answer: String,
+        answeredBy: UiItem.User,
+        /** 续做卡（plan-resume）的回答仍属于同一份计划，不能收起它的进度卡。 */
+        collapsePlan: Boolean = true,
+        target: UiItem.Tool? = null,
+    ) {
+        val tool = target?.takeIf { it.answer == null } ?: pendingAskCard(session) ?: return
         tool.answer = askUserAnswerOf(tool, answer.trim())
         // 这句回答带着这一轮的现场快照：卡片要能展开它（答案不画气泡，别处没有入口）。
         tool.answerUser = answeredBy
+        // 同一批里模型问了不止一句时，其余没答的锁成「已跳过」：一次回答只有一句 user 消息。
+        skipSiblingAskCards(session.items, tool)
+        // 「已跳过」是界面结论，不在消息记录里：立刻写进界面快照，重启后不靠再猜。
+        persistUiState(session)
         // 计划已经交到用户手里：那一轮贴出的静态计划卡收起来，进度改由输入框上方那张卡接着报。
-        collapseRoundPlans(session.items, tool)
+        if (collapsePlan) collapseRoundPlans(session.items, tool)
     }
 
     /**
@@ -1099,11 +1210,15 @@ internal class ChatModel(val project: Project) {
      * 都是这张卡片的答案——从底部输入框打字也一样。与历史恢复同一口径
      * （见 `restoreAskUserAnswers`：「ask_user 之后的第一句」就是答案）。
      *
-     * 它不决定轮次：一轮 = 用户发一次请求到模型给出最终回复，回答也是新的一轮的开头。
+     * 它决定「这句算不算回答」，而回答不开启新一轮对话：
+     * 一轮 = 用户发起 → 模型最终回复，答案属于这同一轮（见 [UiItem.User.startsRound]）。
      */
     internal fun awaitingAnswer(session: UiSession): Boolean {
+        // 以显式对话状态为准：它记着「这一轮停在哪张卡片上」。
+        session.activeTurn?.pendingAnswer?.takeIf { it.answer == null }?.let { return true }
+        // 恢复途中显式状态还没建好时退回条目判断（口径相同：末条是未回答的提问卡）。
         val last = session.items.lastOrNull() as? UiItem.Tool ?: return false
-        return last.name == "ask_user" && last.answer == null
+        return last.name == ConversationTurn.ASK_USER_TOOL && last.answer == null
     }
 
     /**
@@ -1143,7 +1258,7 @@ internal class ChatModel(val project: Project) {
         images: List<String> = emptyList(),
         names: List<String> = mentionNames,
         paths: Map<String, String> = HashMap(mentionResolution),
-        /** true = 这是 ask_user 的回答：只影响气泡样式，轮次上它和其他提问一样是新的一轮。 */
+        /** true = 这是 ask_user 的回答：气泡按回答样式显示，且不开启新一轮（轮次接着上一段数）。 */
         answering: Boolean = false,
         /** 图片块的显示名，与 [images] 一一对应；气泡只列名字，点开才看原图。 */
         imageLabels: List<String> = emptyList(),
@@ -1166,3 +1281,7 @@ internal class ChatModel(val project: Project) {
 
     fun notify(message: String) = notifyUser(project, message)
 }
+
+
+
+

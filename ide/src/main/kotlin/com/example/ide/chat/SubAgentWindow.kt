@@ -151,7 +151,7 @@ internal class SubAgentChatPanel(
 }
 
 /** 找面板里的 Compose 面板：Jewel 的外层是普通 JPanel，真正接键盘的是它挂上去的那一层。 */
-private fun firstComposePanel(root: JComponent): JComponent? {
+internal fun firstComposePanel(root: JComponent): JComponent? {
     val queue = ArrayDeque<java.awt.Component>()
     queue.add(root)
     while (queue.isNotEmpty()) {
@@ -691,7 +691,7 @@ private fun SubAgentMessageList(
         listState.animateScrollToItem(0)
     }
     // 子代理没有 ask_user（见 SubAgentType 的工具名单）：两个入口都给“发不出去”，卡片保持只读。
-    val askUser = remember { AskUserActions({ false }, { false }) }
+    val askUser = remember { AskUserActions({ _, _ -> false }, { _, _ -> false }) }
     // 子代理不会弹危险命令卡（审批通道只在主对话安装）：保留一个不可点的动作，接口与主列表一致。
     val approvals = remember { CommandApprovalActions { _, _ -> false } }
     LazyColumn(
@@ -722,7 +722,14 @@ private fun SubAgentMessageList(
                             askUser,
                             approvals,
                             next,
+                            showMeta = unit.showMeta,
                         )
+                        // 子代理窗口的条目全是 Single（没有归档卡），这里只为穷尽分支。
+                        is RenderUnit.AnswerMeta -> AnswerMetaRow(
+                            unit.item,
+                            Modifier.padding(start = 8.dp),
+                        )
+                        is RenderUnit.TurnGap -> Spacer(Modifier.height(12.dp))
                         is RenderUnit.Process -> ProcessGroupBlock(
                             unit,
                             previous,
@@ -734,6 +741,7 @@ private fun SubAgentMessageList(
                         ) {
                             unit.owner.processExpanded = !unit.owner.processExpanded
                         }
+                        // 子代理的改动不走主对话的待确认列表：这里只回看，不给保留/撤销。
                         is RenderUnit.RoundChanges -> RoundChangeBlock(unit, model.project) { expand ->
                             unit.owner.roundChangesExpanded = expand
                         }

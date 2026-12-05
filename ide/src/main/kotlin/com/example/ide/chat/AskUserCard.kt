@@ -56,6 +56,7 @@ import com.example.ide.tools.AskUserTool
 // 并把回答写回消息。收起状态挂在消息条目上（见 UiItem.Tool.askUserExpanded）。
 // ---------------------------------------------------------------------------
 import androidx.compose.ui.unit.sp
+import com.example.core.agent.ReActAgent
 /** ask_user 的结构化内容：问题与可选项；[recommendedIndex] 是模型推荐项的下标，-1 表示没有。 */
 internal class AskUserPrompt(
     val question: String,
@@ -94,6 +95,44 @@ internal fun askUserCopyText(prompt: AskUserPrompt): String = buildString {
     }
 }
 
+/** 同一批里被跳过的提问卡的占位答案：只用于锁住卡片，不会再发出去。 */
+internal const val ASK_USER_SKIPPED_ANSWER = "（已跳过）"
+
+/**
+ * 同一批里模型问了不止一句时，用户只答了其中一张，其余的就标成「已跳过」。
+ *
+ * 一次回答只能对应一个 user 消息，剩下的卡片如果继续可点，点下去会被当成新消息，
+ * 卡片却永远不锁——看起来像没点中。这里把它们就地锁住，并明确告诉用户没答。
+ *
+ * 只处理**本轮**里与 [answered] 同一次模型调用（round 相同）的卡片：
+ * 更早轮次的卡片可能恰好用了相同的 round 序号，不能被波及。
+ */
+internal fun skipSiblingAskCards(items: List<UiItem>, answered: UiItem.Tool) {
+    val turnStart = items.indexOfLast { it is UiItem.User && it.startsRound() }
+    items.subList(turnStart + 1, items.size).forEach { item ->
+        if (item is UiItem.Tool && item !== answered &&
+            item.name == "ask_user" && item.answer == null &&
+            item.round == answered.round
+        ) {
+            item.answer = ASK_USER_SKIPPED_ANSWER
+        }
+    }
+}
+
+/**
+ * 同一批里除 [answered] 之外、**本轮**同 round 的提问原文。
+ *
+ * 用于告诉模型「这几句没有被回答」；轮次边界必须限定在本轮内：
+ * 更早轮次的 round 序号会从 1 重新数，不能把它们当成同一批。
+ */
+internal fun siblingAskQuestions(items: List<UiItem>, answered: UiItem.Tool): List<String> {
+    val turnStart = items.indexOfLast { it is UiItem.User && it.startsRound() }
+    return items.subList(turnStart + 1, items.size)
+        .filterIsInstance<UiItem.Tool>()
+        .filter { it !== answered && it.name == "ask_user" && it.round == answered.round }
+        .mapNotNull { askUserPrompt(it)?.question }
+}
+
 /**
  * 把历史里的 ask_user 与它的下一条用户消息对上，回填「已回答」状态。
  *
@@ -101,7 +140,7 @@ internal fun askUserCopyText(prompt: AskUserPrompt): String = buildString {
  * 每条用户消息只回答它前面的最后一个提问（连发两次提问时不会串到同一句上）。
  *
  * 顺带把那条消息标成 [UiItem.User.answering]：答案不再画气泡（已写在卡片里）；
- * 轮次不受影响——它同样是新一轮的开头。
+ * 它不开启新一轮——同一轮（用户发起 → 模型最终回复）在回答之后继续。
  */
 internal fun restoreAskUserAnswers(items: List<UiItem>) {
     var pending: UiItem.Tool? = null
@@ -109,15 +148,30 @@ internal fun restoreAskUserAnswers(items: List<UiItem>) {
         when (item) {
             is UiItem.Tool -> if (item.name == "ask_user") pending = item
             is UiItem.User -> {
-                val tool = pending
+                // 优先按落盘的 callId 精确配对（同一批问了两句时，答案只属于用户点的那张）；
+                // 旧数据没有这个字段，退回「前一张未答卡」的相邻关系。
+                val tool = if (item.answersCallId != null) {
+                    // 有明确目标就只认这张卡：找不到宁可先不配，也不能退回到别的卡上。
+                    items.firstOrNull {
+                        it is UiItem.Tool && it.name == "ask_user" && it.callId == item.answersCallId
+                    } as? UiItem.Tool
+                } else {
+                    pending
+                }
                 pending = null
-                if (tool != null) {
+                // 已经答过 / 被跳过的卡不再覆盖：同一批里的第二句没有第二个回答。
+                if (tool != null && tool.answer == null) {
                     tool.answer = askUserAnswerOf(tool, item.text.trim())
                     // 这一轮的现场快照就挂在这条消息上：卡片要能把它展开给用户看。
                     tool.answerUser = item
                     item.answering = true
-                    // 恢复出来的会话同样要收掉那一轮的计划卡，与实时回答后一致。
-                    collapseRoundPlans(items, tool)
+                    // 同批里剩下的提问卡锁成「已跳过」，与实时回答的口径一致。
+                    skipSiblingAskCards(items, tool)
+                    // 恢复出来的会话同样要收掉那一轮的计划卡，与实时回答后一致；
+                    // 选了「继续执行」的续做卡例外：那仍属于同一份计划，进度卡要留着。
+                    if (tool.callId != ReActAgent.RESUME_CALL_ID ||
+                        tool.answer != ReActAgent.RESUME_OPTION
+                    ) collapseRoundPlans(items, tool)
                 }
             }
             else -> Unit
@@ -145,8 +199,8 @@ internal fun collapseApprovedPlans(items: List<UiItem>) {
 /**
  * 回答之后把这一轮贴出的计划卡收起来。
  *
- * 消息流里的计划卡（见 `MessagePlanCard`）虽会随进度就地更新，但用户一回答，
- * 它就是「当时据以确认的那份依据」，摊开着占位置；实时进度改由输入框上方那张待办卡承担。
+ * 消息流里的计划卡（见 `MessagePlanCard`）是只读的确认依据，用户一回答它就收起，
+ * 摊开着占位置；实时进度改由输入框上方的进度卡承担。
  * 同一轮里答完任何一张提问都算——计划卡本来就是这次提问要确认的内容。
  *
  * 实时回答（`ChatModel.settlePendingAskUser`）与历史恢复共用这一份口径。
@@ -181,11 +235,12 @@ internal fun askUserAnswerOf(item: UiItem.Tool, answer: String): String? {
  *
  * [choose] 点选项：主输入框有草稿时先回填，否则直接发出；
  * [submit] 卡片自带输入框里写成一句回答：直接发出。
+ * 两个都带上卡片的 `callId`：同一批里模型可能问了不止一句，答案必须落回用户点的这一张。
  * 两者都只在真正发出去后返回 true；false（正在生成、缺 Key、空文本）时卡片保持可操作。
  */
 internal class AskUserActions(
-    val choose: (String) -> Boolean,
-    val submit: (String) -> Boolean,
+    val choose: (option: String, callId: String) -> Boolean,
+    val submit: (text: String, callId: String) -> Boolean,
 )
 
 /**
@@ -284,7 +339,7 @@ private fun AskUserBody(
                     chosen = answer != null && answer == option,
                     dimmed = answer != null && answer != option,
                     onClick = {
-                        if (answer == null && actions.choose(option)) item.answer = option
+                        if (answer == null && actions.choose(option, item.callId)) item.answer = option
                     },
                 )
             }
@@ -300,7 +355,7 @@ private fun AskUserBody(
                 onSubmit = { text ->
                     val reply = text.trim()
                     // 发出去了才锁卡片：正在生成或缺 Key 时输入框还在，写好的内容不丢。
-                    if (reply.isEmpty() || !actions.submit(reply)) {
+                    if (reply.isEmpty() || !actions.submit(reply, item.callId)) {
                         false
                     } else {
                         // send() 里的 settlePendingAskUser 已按「选项 / 序号 / 自由回答」

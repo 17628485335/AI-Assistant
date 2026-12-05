@@ -129,9 +129,11 @@ internal fun Composer(panel: ChatComposePanel, model: ChatModel, listState: Lazy
                 }
                 if (historyOpen) {
                     HistoryQuestionPopup(
-                        // 与消息列表同一套排序规则，序号即显示顺序；每条提问都是一轮，回答也上榜。
+                        // 与消息列表同一套排序规则，序号即显示顺序；只有真正开启新一轮的提问才算一条，
+                        // ask_user 的回答属于上一轮（答案也写在卡片里），不再占一条「历史提问」。
                         questions = orderedItems(model.activeSession.items)
-                            .filterIsInstance<UiItem.User>(),
+                            .filterIsInstance<UiItem.User>()
+                            .filterNot { it.answering },
                         selected = model.selectedHistoryQuestion,
                         onDismiss = { historyOpen = false },
                         onPick = { question ->

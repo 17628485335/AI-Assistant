@@ -1,6 +1,7 @@
 package com.example.core.agent.orchestrator
 
 import com.example.core.agent.AgentStreamEvent
+import com.example.core.agent.PlanApproval
 import com.example.core.agent.subagent.ExecutorSubAgent
 import com.example.core.agent.subagent.SubAgentContext
 import com.example.core.agent.subagent.SubAgentRequest
@@ -105,7 +106,13 @@ class PlanNode(
             // 更新输入框上方的计划卡（正文 + 审批状态）。必须在写完之后立刻发，
             // 否则暂停节点结束时界面还停在上一条计划或空卡。
             sink(AgentStreamEvent.PlanUpdated(items))
-            sink(AgentStreamEvent.PlanStateChanged(state.approval))
+            sink(
+                AgentStreamEvent.PlanStateChanged(
+                    state.approval,
+                    // 正文改写过 = 这是新一版计划，界面据此标「已重写」。
+                    rewritten = state.approval == PlanApproval.PENDING && state.lastPlanRewritten,
+                ),
+            )
         }
         state.advance()
         return NodeResult.Continue(session.answer)
@@ -374,6 +381,7 @@ class ExecuteNode(
             - 范围就是任务里那一步：不要顺手重构别的文件，也不要补做后面步骤的事。
             - 改之前必须先读：用 read_file 带 range 确认当前内容，不要凭签名、记忆或行号猜。
               改动用 apply_edit（要求唯一匹配）或 edit_lines（按行号），新建用 write_file，搬动用 move_path。
+              同一文件有多处独立改动时，优先用 apply_patch 一次提交多个 hunk，或在同一批里发多个 apply_edit，不要一轮只改一处。
             - 改完必须验证：优先 run_tests 并指定具体测试类或方法；没有对应测试就用 run_command
               跑该模块的编译（如 `./gradlew :core:compileKotlin`）。验证失败最多自查修复两轮，
               仍失败就停下并写清报错。

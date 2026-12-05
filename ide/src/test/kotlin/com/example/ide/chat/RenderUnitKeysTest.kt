@@ -58,6 +58,61 @@ class RenderUnitKeysTest {
     }
 
     @Test
+    fun `one round with three ask_user answers never collides`() {
+        // 一轮里模型可以停多次（确认计划 → 确认下一步 → 再确认收尾），这些回答都不开启新一轮：
+        // 归属还是同一条提问，每段的过程组都要有各自的 key，否则整列渲染失败。
+        val items = listOf(
+            UiItem.User("做一下这个功能"),
+            UiItem.Tool("ask_user", """{"question":"按这个计划执行吗？"}""", 1, "call_1")
+                .apply { ok = true; answer = "开始执行" },
+            UiItem.User("开始执行", answering = true),
+            UiItem.Thinking("先读代码", round = 2),
+            UiItem.Tool("read_file", """{"path":"A.kt"}""", 2, "call_2").apply { ok = true },
+            UiItem.Tool("ask_user", """{"question":"要继续吗？"}""", 2, "call_3")
+                .apply { ok = true; answer = "继续" },
+            UiItem.User("继续", answering = true),
+            UiItem.Thinking("再改一处", round = 3),
+            UiItem.Tool("read_file", """{"path":"B.kt"}""", 3, "call_4").apply { ok = true },
+            UiItem.Tool("ask_user", """{"question":"收尾吗？"}""", 3, "call_5")
+                .apply { ok = true; answer = "收尾" },
+            UiItem.User("收尾", answering = true),
+            UiItem.Thinking("收尾", round = 4),
+            UiItem.Assistant("做完了", 4),
+        )
+
+        val units = buildRenderUnits(items, streaming = false)
+
+        assertTrue(units.count { it is RenderUnit.Process } >= 3, "三次停顿之间各有一段过程内容")
+        val keys = units.map { it.key }
+        assertEquals(keys.size, keys.distinct().size, "同一轮里多次回答，unit key 不能撞：$keys")
+    }
+
+    @Test
+    fun `a round that stops to ask keeps one process group per segment`() {
+        // 真实会话里一轮最多停三次：分段归档 / 过程组都必须按段各自成单元，
+        // 不能因为「同一轮的归属提问只有一个」就把它们粘成一个 key。
+        val items = listOf(
+            UiItem.User("跑一下"),
+            UiItem.Thinking("思考一", round = 1),
+            UiItem.Tool("ask_user", """{"question":"继续？"}""", 1, "ask_1").apply { ok = true },
+            UiItem.User("继续", answering = true),
+            UiItem.Thinking("思考二", round = 2),
+            UiItem.Assistant("好了", 2),
+        )
+
+        val units = buildRenderUnits(items, streaming = false)
+        val processes = units.filterIsInstance<RenderUnit.Process>()
+
+        assertEquals(2, processes.size)
+        assertEquals(
+            processes.size,
+            processes.map { it.key }.distinct().size,
+            "同一轮的两段过程组必须能区分：${processes.map { it.key }}",
+        )
+        assertTrue(units.any { it is RenderUnit.TurnGap }, "回答不画气泡，用一段间距分隔")
+    }
+
+    @Test
     fun `archived round units never collide`() {
         // 子代理 / 变更 / 进度三张归档卡同属一个提问、同一条锚点：key 必须各自区分。
         val dispatch = UiItem.Tool(SUBAGENT_TOOL, """{"type":"explorer"}""", round = 1, callId = "call_1")

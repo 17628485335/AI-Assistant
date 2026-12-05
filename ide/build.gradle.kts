@@ -52,6 +52,16 @@ tasks.named("buildSearchableOptions") {
     enabled = false
 }
 
+// 搜索项索引的构建被关掉了，这条 jar 只剩一个空壳；安装包里不需要它。
+// 同时用插件名作为归档名：安装包解出来的顶层目录与 IDE 里的插件名一致，不再是模块名 ide。
+tasks.named<org.jetbrains.intellij.platform.gradle.tasks.BuildPluginTask>("buildPlugin") {
+    exclude("**/*-searchableOptions.jar")
+    // gson 传递进来的编译期注解依赖（CLASS retention，运行时不会被加载）：
+    // 它只服务于编译检查，装到 IDE 里只多一个空壳 jar。
+    exclude("**/error_prone_annotations-*.jar")
+    archiveBaseName.set("praxis")
+}
+
 tasks.test {
     useJUnitPlatform()
 }

@@ -13,7 +13,11 @@ import java.time.Duration
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
+import java.util.logging.Level
+import java.util.logging.Logger
 import kotlin.random.Random
+
+private val LOG = Logger.getLogger("Praxis.Core")
 
 /**
  * 所有 LLM 请求的统一出口：负责发送，并对「等一会儿也许就好了」的失败做指数退避重试。
@@ -61,6 +65,8 @@ internal object LlmHttp {
      *
      * @param onRetry 每次退避等待**开始前**回调一次（跑在当前请求线程上，实现需自行切 UI 线程）。
      *   界面靠它把状态行从「等待模型响应」变成「连接失败，2 秒后重试（2/4）」。
+     * @param onRetryFinished 每次退避等待**结束后**回调一次，界面据此撤掉过期提示；
+     *   等待期间取消时不回调，取消路径自己清提示。
      * @param isCanceled 用户是否已点过停止。退避等待按片轮询它：一次退避可能长达 8 秒，
      *   睡完才发现取消会让停止按钮在这段时间里完全没反应。
      * @param onRequest 每次发出请求时把 future 交给调用方登记。等响应头阶段还没有响应体可关，
@@ -69,6 +75,7 @@ internal object LlmHttp {
     fun send(
         request: HttpRequest,
         onRetry: (LlmRetryNotice) -> Unit = {},
+        onRetryFinished: () -> Unit = {},
         isCanceled: () -> Boolean = { false },
         onRequest: (CompletableFuture<HttpResponse<InputStream>>) -> Unit = {},
     ): HttpResponse<InputStream> {
@@ -90,6 +97,8 @@ internal object LlmHttp {
                     // 重发不会产生重复内容。
                     if (attempt >= maxRetries) throw networkFailure(attempt, cause)
                     pause(attempt++, null, networkReason(cause), onRetry, isCanceled)
+                    runCatching { onRetryFinished() }
+                        .onFailure { LOG.log(Level.WARNING, "retry notice cleanup failed", it) }
                     continue
                 }
                 throw cause ?: e
@@ -102,6 +111,8 @@ internal object LlmHttp {
             if (attempt >= maxRetries) return response
             runCatching { response.body().close() }
             pause(attempt++, retryAfterMillis(response), statusReason(response.statusCode()), onRetry, isCanceled)
+            runCatching { onRetryFinished() }
+                .onFailure { LOG.log(Level.WARNING, "retry notice cleanup failed", it) }
         }
     }
 

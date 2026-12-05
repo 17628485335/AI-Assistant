@@ -34,6 +34,10 @@ import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.util.logging.Level
+import java.util.logging.Logger
+
+private val LOG = Logger.getLogger("Praxis.Core")
 
 class ReActAgent(
     client: LlmClient,
@@ -207,6 +211,14 @@ class ReActAgent(
     private var lastPlanBody = ""
 
     /**
+     * 当前这份「待确认」计划是不是重写版（正文与用户确认过的那份不同）。
+     *
+     * 只在闸门刚合上时置位：界面据此把计划卡标成「已重写」，兜底确认卡也改用
+     * 「按这份新计划执行吗」。用户回应后清零，下一次重写重新计算。
+     */
+    private var planReapprovalRewritten = false
+
+    /**
      * explorer 返回后还没有据此重新写计划。
      *
      * 探索的结论是「规划」的输入，不是「可以动手」的许可：探索完直接派 executor，
@@ -252,6 +264,7 @@ class ReActAgent(
 
     /** 直接消费完整消息序列，不再追加任何消息；最后一条由调用方保证是 user。 */
     override fun runStream(messages: List<Message>): Flow<AgentStreamEvent> = flow {
+        try {
         // 上一轮点过停止不影响这一轮。
         resetCancellation()
         // 上一轮以「计划待确认」收尾时，用户这条消息就是对计划的回应：解锁写操作。
@@ -259,6 +272,8 @@ class ReActAgent(
         // 不同意时用户的话会作为新输入被模型读到，它据此改写计划，状态又回到待确认。
         if (planApproval == PlanApproval.PENDING) {
             planApproval = PlanApproval.APPROVED
+            // 重写标记只描述「当前这份待确认的计划」：用户已经回应，下一次重写重新计算。
+            planReapprovalRewritten = false
             // 解锁同样要落盘：否则下一轮重启又退回「待确认」，用户已经回应过的事实丢了。
             publishPlan()
             // 界面同样要知道：上一轮那张「计划待确认」的卡片从这一轮起就是「任务进度」。
@@ -374,7 +389,11 @@ class ReActAgent(
                     is LlmStreamEvent.Complete -> response = event.response
                 }
             }
-            val current = response ?: break
+            val current = response ?: run {
+                // 流正常结束却没给 Complete：旧代码直接 break，界面只看到空回答，这里至少留痕。
+                LOG.warning("LLM stream ended without Complete at round ${steps + 1}")
+                break
+            }
             val toolCalls = current.toolCalls
             // 收尾轮即使模型还在要工具也不会执行，因此对外表现为「没有工具调用」，
             // 界面据此把它当成最终回答，而不是又一段过程说明。
@@ -563,12 +582,25 @@ class ReActAgent(
 
             // 计划、探索的状态在这里统一推进：结果回来了才知道它们是否真的落地。
             // 审批状态一变就报给界面：计划卡要立刻从「任务进度」切成「计划待确认」，
-            // 不能等模型下一步真去调 ask_user（它可能先读几份文件，那几步里卡片会误报 0/N）。
+            // 由写计划的那一刻直接报出来，不等下面的确认卡片——卡片是本轮最后两条事件，
+            // 而计划卡是它们的前提，界面不必再猜。
             val approvalBefore = planApproval
             advanceOrchestration(toolCalls, results)
             if (planApproval != approvalBefore) {
-                emit(AgentStreamEvent.PlanStateChanged(planApproval))
+                emit(
+                    AgentStreamEvent.PlanStateChanged(
+                        planApproval,
+                        // 只有「待确认」才谈得上重写：批准 / 收尾时这个标记没有意义。
+                        rewritten = planApproval == PlanApproval.PENDING && planReapprovalRewritten,
+                    ),
+                )
             }
+            // 这一批写出了「要用户点头」的新计划：结果上屏后就收尾，把确认权交回用户。
+            // 提示词只是要求「先确认再动手」，模型却常常接着用只读工具再多调研几轮——
+            // 写操作虽然已被审批闸门拦住，用户看到计划卡后界面仍停在「生成中」，
+            // 既白付几次完整请求，也让人以为确认这一步被跳过了。
+            val planNeedsConfirmation =
+                approvalBefore != PlanApproval.PENDING && planApproval == PlanApproval.PENDING
 
             // 解禁信号：派发只要真的执行过就解禁，失败也算——explorer 步数耗尽时已经把读到的线索
             // 带回来了，主对话必须能接着自己读；只认成功会把整轮锁死（实测派发失败后连验证调用都被拦，
@@ -700,6 +732,8 @@ class ReActAgent(
                         ok = toolResult.ok,
                         arguments = call.arguments,
                         callId = call.id,
+                        // 闸门拦下的调用不在 executed 里：界面要显示「未执行」，不能当成失败。
+                        executed = index in executed,
                         // 改动前后全文只往界面上走：子代理的写操作也靠这里汇回主对话的变更卡片。
                         changes = toolResult.changes,
                     ),
@@ -708,7 +742,9 @@ class ReActAgent(
                     answer = FAILURE_PREFIX + toolResult.content.take(ANSWER_FAILURE_CHARS)
                 }
             }
-            // ask_user 这类工具要求暂停：把问题本身当成本轮回答，等用户下一条消息再继续。
+            // ask_user 这类工具要求暂停：把问题本身当成本轮回答，结束这一段执行。
+            // 回答会作为下一条用户消息开启下一段（同一 Turn），边界由宿主在段末统一落盘：
+            // assistant 的 tool_call、工具结果（问题）与这段历史都写进会话文件，重启后可原样恢复。
             if (stopWith != null) {
                 // 失败占位不带进提问：与 ask_user 同一批的调用可能被计划闸门或重复检测拦下，
                 // 把「工具执行失败」接在问题前面，用户会以为整个任务炸了。
@@ -717,6 +753,9 @@ class ReActAgent(
                     .joinToString("\n\n")
                 break
             }
+            // 计划刚写出：收尾，等用户确认。收尾段的 autoAsked 会补上那张「开始执行 / 先调整计划」卡片。
+            if (planNeedsConfirmation) break
+
             // 判定死循环后不立刻掐断：再给模型一轮，用已有结果写结论（对用户比「已取消」有用）。
             if (stalled != null) {
                 forceSummary = true
@@ -724,20 +763,24 @@ class ReActAgent(
             }
         }
 
-        // 计划写出来了、用户还没点头，但这一轮收尾没有把选择交出去（模型把「A 还是 B」写进了正文）：
-        // 由框架补一张确认卡片。正文里的问题在界面上没有可点的选项，用户只能打字，
-        // 而打字会被当成新一轮任务——同一轮的计划与变更当场被切成两半。
+        // 计划写出来了、用户还没点头：由框架补一张确认卡片。计划一落地这一轮就收尾
+        // （见上面的 planNeedsConfirmation），所以这张卡就是确认入口；模型自己没来得及
+        // 在这一批里 ask_user 也没关系——正文里的问题在界面上没有可点的选项，用户只能打字，
+        // 而打字会被当成新一轮任务，同一轮的计划与变更当场被切成两半。
         // 事件形状与真正的 ask_user 完全一致，界面按同一条路径渲染、按同一条路径回答；
         // 唯一的区别是不写进 conversation：历史里凭空多一条 tool 消息而没有对应的 tool_calls，
         // 网关会直接判 400（工具结果只能来自模型自己那次调用）。
         val autoAsked = planApproval == PlanApproval.PENDING && stopWith == null && !askedUser
         if (autoAsked) {
-            val arguments = approvalArguments()
+            // 执行中途重写过来的计划：确认卡要直说是「新计划」，不能还问「按这个计划执行吗」——
+            // 用户眼里那是又冒出来的一张卡，不知道跟自己刚才确认的那份是不是一回事。
+            val rewritten = planReapprovalRewritten
+            val arguments = approvalArguments(rewritten)
             emit(AgentStreamEvent.ToolCallStarted(ASK_USER_TOOL, arguments, APPROVAL_CALL_ID))
             emit(
                 AgentStreamEvent.ToolExecuted(
                     name = ASK_USER_TOOL,
-                    content = approvalPrompt(),
+                    content = approvalPrompt(rewritten),
                     ok = true,
                     arguments = arguments,
                     callId = APPROVAL_CALL_ID,
@@ -789,6 +832,14 @@ class ReActAgent(
                 ),
             ),
         )
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            // 取消仍走宿主原来的「已取消」收尾，不报成失败。
+            throw cancel
+        } catch (t: Exception) {
+            LOG.log(Level.WARNING, "ReAct 执行失败", t)
+            // 异常可能在任何工具/上下文步骤中抛出，不能指望 Complete 还能到达。
+            emit(AgentStreamEvent.Error(t.message ?: t.javaClass.simpleName))
+        }
     }.flowOn(Dispatchers.IO)
 
     /**
@@ -1058,7 +1109,9 @@ class ReActAgent(
      */
     private fun delegatesWrites(call: ToolCall): Boolean {
         if (call.name != DISPATCH_SUBAGENT_TOOL) return false
-        return SubAgentType.fromId(argString(call.arguments, "type"))?.readOnly == false
+        // 用 resolve（缺省 = explorer）：闸门认定的类型必须与工具真正执行的类型一致，
+        // 否则漏传 type 的调用会被当成「只读」放行，却按 executor 去改文件。
+        return SubAgentType.resolve(argString(call.arguments, "type"))?.readOnly == false
     }
 
     /**
@@ -1343,14 +1396,19 @@ class ReActAgent(
             plannedItemCount = 0
             lastPlanBody = ""
             planItems = ""
+            planReapprovalRewritten = false
         } else if (needsReapproval(summary)) {
             // 条目变多，或换成了另一片地（见 [planRewritten]）：用户确认的是具体内容。
             // 只勾状态、只润色措辞不触发——那属于同一份已确认计划内的推进，否则每执行一步都要问一次。
+            // 正文与上一份不同 = 这次是重写版：事件与确认卡都要说清楚。
+            // 第一份计划没有「上一份」可言（lastPlanBody 为空），那是初次确认，不是重写。
+            planReapprovalRewritten = lastPlanBody.isNotEmpty() && summary.body != lastPlanBody
             planApproval = if (selfApproving(summary)) PlanApproval.APPROVED else PlanApproval.PENDING
             plannedItemCount = summary.count
             lastPlanBody = summary.body
             planItems = summary.raw
         } else {
+            planReapprovalRewritten = false
             plannedItemCount = summary.count
             planItems = summary.raw
         }
@@ -1385,10 +1443,10 @@ class ReActAgent(
         runCatching { onPlanChanged(snapshot) }
     }
 
-    /** 这次派发是不是只读探索。 */
+    /** 这次派发是不是只读探索（与工具同一口径：缺省 type 也算 explorer）。 */
     private fun isExplorerDispatch(call: ToolCall): Boolean =
         call.name == DISPATCH_SUBAGENT_TOOL &&
-            SubAgentType.fromId(argString(call.arguments, "type")) == SubAgentType.EXPLORER
+            SubAgentType.resolve(argString(call.arguments, "type")) == SubAgentType.EXPLORER
 
     /** 一份计划的摘要。 */
     private data class PlanSummary(
@@ -2101,6 +2159,15 @@ class ReActAgent(
          * 而这两个选项是闸门的语义（点头 = 解锁写操作），不能随措辞漂移。
          */
         private const val APPROVAL_QUESTION = "按这个计划执行吗？"
+
+        /**
+         * 重写版的确认问法。
+         *
+         * 用词与 [AgentStreamEvent.PlanStateChanged.rewritten] 对齐：界面把那张计划卡标成
+         * 「已重写」时，确认卡也要说「新计划」，两处指向同一件事。
+         */
+        private const val APPROVAL_QUESTION_REWRITTEN = "计划已重写，按这份新计划执行吗？"
+
         private const val APPROVAL_OPTIONS = "开始执行|先调整计划"
 
         /**
@@ -2117,8 +2184,9 @@ class ReActAgent(
          * 不带 `recommended`：推荐徽标只表示「模型认为哪一项更优」，而这张卡是框架在模型
          * 没开口时补的，替它表态只会给用户一个没有依据的偏向；选项本身已经说明了两个方向。
          */
-        private fun approvalArguments(): String =
-            """{"question":"$APPROVAL_QUESTION","options":"$APPROVAL_OPTIONS"}"""
+        private fun approvalArguments(rewritten: Boolean = false): String =
+            """{"question":"${if (rewritten) APPROVAL_QUESTION_REWRITTEN else APPROVAL_QUESTION}",""" +
+                """"options":"$APPROVAL_OPTIONS"}"""
 
 /**
          * 兜底确认卡片的工具结果正文。
@@ -2126,19 +2194,26 @@ class ReActAgent(
          * 卡片本身只用参数渲染，这段是「复制卡片」与历史回看时能看懂的那个版本，
          * 因此与 ask_user 的真实输出排成同一个形状（一句问题 + 编号选项 + 回复方式）。
          */
-        private fun approvalPrompt(): String =
-            numberedPrompt(APPROVAL_QUESTION, APPROVAL_OPTIONS)
+        private fun approvalPrompt(rewritten: Boolean = false): String =
+            numberedPrompt(
+                if (rewritten) APPROVAL_QUESTION_REWRITTEN else APPROVAL_QUESTION,
+                APPROVAL_OPTIONS,
+            )
 
         /**
          * 「计划还没走完」卡片的调用 id：与确认卡片分开，界面上是两张语义不同的卡。
          *
          * 同 [APPROVAL_CALL_ID] 一样固定：它不进历史，也不需要与模型的 tool_call 配对。
+         * 界面靠这个 id 认出「继续执行」的回答——它不是新任务，而是同一份计划的续做
+         * （见 `ChatTurns.runTurn` / `InputGuard.noteForPlanResume`）。
          */
-        private const val RESUME_CALL_ID = "plan-resume"
+        const val RESUME_CALL_ID = "plan-resume"
 
         /** 「计划还没走完」卡片的问题与选项。 */
         private const val RESUME_QUESTION = "这份计划的步骤还没走完，继续吗？"
-        private const val RESUME_OPTIONS = "继续执行|先停一下"
+        /** 续做选项：界面据此区分「继续执行」与「先停一下」，别在两处各写一份中文。 */
+        const val RESUME_OPTION = "继续执行"
+        private const val RESUME_OPTIONS = "$RESUME_OPTION|先停一下"
 
         /**
          * 「计划还没走完」卡片的参数：与 `AskUserTool` 收到的 JSON 同形（不带推荐项）。

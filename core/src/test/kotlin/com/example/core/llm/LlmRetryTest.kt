@@ -118,6 +118,7 @@ class LlmRetryTest {
     @Test
     fun `retry progress is reported before each backoff`() = withFastRetry {
         val notices = CopyOnWriteArrayList<LlmRetryNotice>()
+        val cleared = AtomicInteger()
         val hits = AtomicInteger()
         withServer { server ->
             server.createContext("/v1/chat/completions") { exchange ->
@@ -130,13 +131,16 @@ class LlmRetryTest {
                 }
             }
             val client = clientFor(server)
-            client.setRetryListener { notices += it }
+            client.setRetryListener { notice ->
+                if (notice == null) cleared.incrementAndGet() else notices += notice
+            }
 
             assertEquals("ok", client.chat(listOf(Message.user("hi"))).content)
         }
 
         // 每次退避前一条：界面靠它把状态行换成「N 秒后重试」。
         assertEquals(listOf(1, 2), notices.map { it.attempt })
+        assertEquals(2, cleared.get())
         assertTrue(
             notices.all { it.maxAttempts == 4 && it.reason.contains("503") && it.delayMillis > 0 },
             notices.toString(),
@@ -178,6 +182,42 @@ class LlmRetryTest {
         } finally {
             release.countDown()
             worker.interrupt()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `silent stream times out instead of hanging forever`() = withFastRetry {
+        val release = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress(0), 0)
+        // 服务端连上后一条数据都不发，模拟网关挂起；handler 不能占住默认单线程 executor。
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/v1/chat/completions") { exchange ->
+            exchange.requestBody.close()
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, 0)
+            try {
+                release.await(5, TimeUnit.SECONDS)
+            } finally {
+                runCatching { exchange.close() }
+            }
+        }
+        server.start()
+        try {
+            val client = OpenAiLlmClient(
+                LlmConfig(
+                    "http://localhost:${server.address.port}/v1",
+                    "k",
+                    "m",
+                    streamIdleTimeoutSeconds = 1,
+                ),
+            )
+            val failure = assertThrows<LlmStreamTimeoutException> {
+                client.chat(listOf(Message.user("hi")))
+            }
+            assertEquals("模型响应超时（1 秒未收到数据）", failure.message)
+        } finally {
+            release.countDown()
             server.stop(0)
         }
     }

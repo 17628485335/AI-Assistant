@@ -72,9 +72,40 @@ internal sealed interface RenderUnit {
      */
     val key: Any
 
-    class Single(val item: UiItem) : RenderUnit {
+    /**
+     * 单个条目。
+     *
+     * [showMeta] 为 false 时正文块不画底部操作行（复制 / 收藏 / 用量 / 耗时）：
+     * 那一行会被拆成独立的 [AnswerMeta] 单元，排在本轮的归档卡之后
+     * （见 [buildRenderUnits]，归档位置是「最终回复后、消耗时间前」）。
+     */
+    class Single(val item: UiItem, val showMeta: Boolean = true) : RenderUnit {
         override val lastItem: UiItem get() = item
         override val key: Any get() = item
+    }
+
+    /**
+     * 最终回答底部的操作行（复制 / 收藏 / 用量 / 耗时）。
+     *
+     * 单独成单元是为了让「子代理 / 本轮变更 / 任务进度」三张归档卡插进
+     * 正文与它之间，而不是被它挡在下面。
+     */
+    class AnswerMeta(val item: UiItem.Assistant, val owner: UiItem.User) : RenderUnit {
+        override val lastItem: UiItem get() = item
+        // 与这条回答自己的 Single 单元必须区分：两者同时在列里。
+        override val key: Any get() = AnswerMetaKey(item)
+    }
+
+    /**
+     * 回答 ask_user 之后那一段的间距。
+     *
+     * 回答本身不画气泡（答案已经在提问卡里），「停下来问」与「回答后继续」之间就少了一道
+     * 可见的分隔，下一段内容会紧贴着提问卡的操作行。这里补一段空单元把两者拉开。
+     * 它不表示新一轮——回答不开启新一轮（见 [UiItem.User.startsRound]）。
+     */
+    class TurnGap(val owner: UiItem.User) : RenderUnit {
+        override val lastItem: UiItem get() = owner
+        override val key: Any get() = TurnGapKey(owner)
     }
 
     /** 本轮的全部过程内容：思考、过程说明、工具调用，合并为一个折叠组。 */
@@ -84,16 +115,19 @@ internal sealed interface RenderUnit {
         val summary: String,
     ) : RenderUnit {
         override val lastItem: UiItem get() = items.last()
-        // 归属提问在一轮内唯一：用它当 key，组内条目增减不会让整组重建。
-        // 必须再包一层：这条提问自己也是一个 Single 单元、key 就是它本身，
+        // 一轮里模型可以停下来提问多次，回答不开启新一轮（见 startsRound），
+        // 于是同一轮会切出好几段过程组：只用 owner 当 key 会让它们撞在一起。
+        // 补上本段第一条：段内条目增减不改它，跨段必然不同。
+        // 再包一层：这条提问自己也是一个 Single 单元、key 就是它本身，
         // 两个单元同时可见时裸用 owner 会撞 key（LazyColumn 抛异常，整列空白）。
-        override val key: Any get() = ProcessKey(owner)
+        override val key: Any get() = ProcessKey(owner, items.first())
     }
 
     /**
      * 一轮结束时归档的文件变更：默认折叠成一行，展开后逐文件查看 Diff。
      *
-     * 只在已结束的轮次上出现：当前轮由输入框上方的汇总卡片负责。
+     * 会话一结束（生成停止）就并入消息流，不再等下一轮；当前轮生成中仍由输入框上方的卡片负责。
+     * 刚结束的这一轮里还没确认的文件，在这张卡上仍可保留 / 撤销。
      */
     class RoundChanges(
         val owner: UiItem.User,
@@ -101,14 +135,15 @@ internal sealed interface RenderUnit {
         private val anchor: UiItem,
     ) : RenderUnit {
         override val lastItem: UiItem get() = anchor
-        // 一轮只有一条归档：用归属提问当 key，与同轮的 Process 单元天然区分（类型不同）。
-        override val key: Any get() = RoundChangesKey(owner)
+        // 一轮只有一条归档：用归属提问 + 锚点当 key，与同轮的 Process 单元天然区分（类型不同）。
+        // 带上锚点是因为同一轮可能被切段多次（中途停下来提问），每段各有自己的归档。
+        override val key: Any get() = RoundChangesKey(owner, anchor)
     }
 
     /**
      * 一轮结束时归档的子代理：默认折叠成一行，展开后看当时派了哪几类、各自结果。
      *
-     * 与 [RoundChanges] 同一时机（下一轮开启时归档）：当前轮由输入框上方的卡片负责。
+     * 与 [RoundChanges] 同一时机（会话结束即归档）：生成中仍由输入框上方的卡片负责。
      */
     class RoundSubAgents(
         val owner: UiItem.User,
@@ -116,14 +151,16 @@ internal sealed interface RenderUnit {
         private val anchor: UiItem,
     ) : RenderUnit {
         override val lastItem: UiItem get() = anchor
-        override val key: Any get() = RoundSubAgentsKey(owner)
+        // 同样带上锚点：中途停下来提问会让同一轮切出多段，每段各有一条归档。
+        override val key: Any get() = RoundSubAgentsKey(owner, anchor)
     }
 
     /**
      * 一轮结束时归档的任务进度：默认折叠成一行（完成 N/M），展开后逐条回看。
      *
-     * 计划原文留在该轮的计划卡上，这里只记「当时推到哪一步」——所以一步都没推进
-     * 的轮次不产出这个单元（见 [buildRenderUnits]，判据是 `started()`）。
+     * 计划原文留在该轮的计划卡上，这里只记「当时推到哪一步」。
+     * 只归档收尾的计划：没走完的计划还挂在输入框上方，归档就是重复
+     * （见 [buildRenderUnits]，判据是 `allSettled()`）。
      */
     class RoundProgress(
         val owner: UiItem.User,
@@ -131,32 +168,40 @@ internal sealed interface RenderUnit {
         private val anchor: UiItem,
     ) : RenderUnit {
         override val lastItem: UiItem get() = anchor
-        override val key: Any get() = RoundProgressKey(owner)
+        override val key: Any get() = RoundProgressKey(owner, anchor)
     }
 
     /** Process 的 key 包装：同一轮的提问气泡是 Single、key 为这条 User，两者必须能区分。 */
-    private data class ProcessKey(val owner: UiItem.User)
+    private data class ProcessKey(val owner: UiItem.User, val first: UiItem)
 
     /** RoundChanges 的 key 包装：同一轮的提问气泡与 Process 也以归属提问为身份，必须能区分。 */
-    private data class RoundChangesKey(val owner: UiItem.User)
+    private data class RoundChangesKey(val owner: UiItem.User, val anchor: UiItem)
 
-    /** 同上的归档单元 key：类型不同即可，一轮最多各一条。 */
-    private data class RoundSubAgentsKey(val owner: UiItem.User)
+    /** 同上的归档单元 key：类型不同即可，一轮最多各一条（同一轮多段时再按锚点区分）。 */
+    private data class RoundSubAgentsKey(val owner: UiItem.User, val anchor: UiItem)
 
-    private data class RoundProgressKey(val owner: UiItem.User)
+    private data class RoundProgressKey(val owner: UiItem.User, val anchor: UiItem)
+
+    private data class AnswerMetaKey(val item: UiItem.Assistant)
+
+    private data class TurnGapKey(val owner: UiItem.User)
 }
 
 /**
  * 把条目流切成「提问 / 过程折叠组 / 最终回复」三类单元。
  *
- * 判定边界：一条用户提问之后、下一条提问之前为一轮；轮内 isFinal 的助手正文是最终回复，
- * 保持可见，其余（思考、过程说明、工具调用、步骤提示）全部进同一个组，不拆成多块。
- * streaming 为 true 时最后一轮不折叠——生成过程中必须实时可见。
+ * 判定边界：一条**开启新一轮**的用户提问之后、下一条同样性质的提问之前为一轮；
+ * 轮内 isFinal 的助手正文是最终回复，保持可见，其余（思考、过程说明、工具调用、步骤提示）
+ * 全部进同一个组，不拆成多块。streaming 为 true 时最后一轮不折叠——生成过程中必须实时可见。
  *
- * 一轮 = 用户发一次请求到模型给出最终回复：ask_user 的回答同样是一轮的开头，
- * 因此它和普通提问一样夺走归属，上一段的变更/子代理/进度也随之归档。
+ * 一轮 = 用户发一次请求 → 模型给出最终回复。ask_user 的回答不算新一轮
+ * （见 [UiItem.User.startsRound]）：那一轮还没给出最终回复，归档要等真正的收尾。
  * 计划卡只在写出来的那一轮露一次面（见 [keepPlanCards]），之后的实时进度
- * 由输入框上方的待办卡承担；轮次结束后进度归档成一张折叠卡。
+ * 由输入框上方的待办卡承担；计划收尾后同样归档成一张折叠卡。
+ *
+ * 归档时机：**会话一结束（生成停止）就并入消息流**，不等下一轮；正在生成的那一轮
+ * 仍由输入框上方的三张卡负责。三张归档卡的位置固定在「最终回复之后、操作行之前」
+ * （见 [RenderUnit.AnswerMeta]）；以提问卡收尾的轮次没有可锚定的最终回复，归档追加在段末。
  *
  * @param archiveSource 归档采集用的完整条目流（未经 [keepPlanCards] 过滤）。进度归档必须
  *   看到那些被滤掉的进度更新，只靠 [items] 只能拿到「刚写出来」的那一份。
@@ -174,8 +219,8 @@ internal fun buildRenderUnits(
     /**
      * 产出一段内容。
      *
-     * @param roundOver true = 这一段确实是一轮的结尾（下一条是新的提问）：除折叠组外
-     *   再把变更归档成常驻块；false = 正在跑的当前轮，或轮中间的 ask_user 停顿。
+     * @param roundOver true = 这一段确实是一轮的结尾（下一条是新的提问）；false = 正在跑的当前轮。
+     *   两种都会在「生成已停」时归档，区别只是归档锚点：轮末那段一定已结束。
      * @param live true = 正在生成的那一段：不折叠，过程要实时可见。
      */
     fun flush(roundOver: Boolean, live: Boolean) {
@@ -227,45 +272,69 @@ internal fun buildRenderUnits(
                 process.forEach { result += RenderUnit.Single(it) }
             }
         }
-        visible.forEach { result += RenderUnit.Single(it) }
-        // 已结束的轮次把「子代理 / 变更 / 进度」归档成折叠块，按输入框上方的卡片顺序排列：
-        // 保留/撤销不影响归档结果；最后一段（当前轮）不归档，交给输入框上方的卡片。
+        // 本轮的三张汇总卡（子代理 / 本轮变更 / 任务进度）先算出来，再决定插在哪：
+        // 一轮结束（模型给出最终回复）就并入消息流，位置固定在「最终回复之后、操作行之前」。
+        // 只是停下来提问不算收尾——那一轮会在用户回答后继续，归档要等真正的最终回复，
+        // 否则进度 / 变更会挂在半轮上（用户看到的就是「刚回答完就冒出上一轮的归档」）。
         // 数据从 archiveSource 里按归属提问切出完整一轮：显示用的 buffer 已经被
         // [keepPlanCards] 滤掉了进度更新，只看它会把「做到哪一步」归档成「刚写出来」。
         // 子代理的改动不进来：它在自己的卡片里单独回看，混进来会被当成「本轮变更」。
-        if (roundOver && user != null) {
-            val roundItems = roundItemsOf(user, archiveSource)
+        val archiveUnits = ArrayList<RenderUnit>(3)
+        val roundItems = user?.let { roundItemsOf(it, archiveSource) }
+        // 判「这一轮结束了没有」只看这一段自己的结尾：buffer 的最后一条是模型的最终回复。
+        // 不能拿正轮切片（archiveSource）的最后一条判——重算时那个切片里已经有后面轮到的条目，
+        // 会在回答处提前把整轮归档掉。
+        val finished = roundOver ||
+            (!streaming && buffer.lastOrNull()?.let { it is UiItem.Assistant && it.isFinal } == true)
+        if (user != null && roundItems != null && finished) {
+            val anchor = buffer.last()
+            val agents = archivedSubAgentsOf(roundItems)
             val archived = ArrayList<FileChangeUi>()
             roundItems.filterIsInstance<UiItem.Tool>()
                 .filter { it.name != SUBAGENT_TOOL }
                 .forEach { mergeChanges(archived, it.changes) }
-            val agents = archivedSubAgentsOf(roundItems)
-            val plan = archivedPlanOf(roundItems)
-            val anchor = buffer.last()
-            if (agents.isNotEmpty()) {
-                result += RenderUnit.RoundSubAgents(user, agents, anchor)
-            }
-            if (archived.isNotEmpty()) {
-                result += RenderUnit.RoundChanges(user, archived, anchor)
-            }
-            // 一步都没推进的轮次不归档：清单本身就在该轮的计划卡上，再贴一行
-            // 「任务进度 · 0/N · <第一条>」只是把同一份清单说第二遍。模型写完计划
-            // 就弹确认的那一轮最容易踩到——计划写完、用户还没答，进度自然是 0/N。
-            if (plan.started()) {
-                result += RenderUnit.RoundProgress(user, plan, anchor)
+            // 只有收尾的计划才归档：还没走完的那份正是输入框上方进度卡展示的东西，
+            // 再贴一行「任务进度 · 0/N · <第一条>」就是同一份清单的第二份拷贝（见 allSettled）。
+            val plan = archivedPlanOf(roundItems).takeIf { it.allSettled() }
+            if (agents.isNotEmpty()) archiveUnits += RenderUnit.RoundSubAgents(user, agents, anchor)
+            if (archived.isNotEmpty()) archiveUnits += RenderUnit.RoundChanges(user, archived, anchor)
+            if (plan != null) archiveUnits += RenderUnit.RoundProgress(user, plan, anchor)
+        }
+        // 最终回复是这一段最后一条可视条目时，归档卡插在它与底部操作行之间：
+        // 正文 → 子代理 / 变更 / 进度 → 复制·收藏·用量·耗时。回答后面紧跟提问卡时不动，
+        // 由提问卡继续接管操作行（「问」和「答」不被拆开）。
+        val trailingAnswer = visible.lastOrNull()?.takeIf { it.isFinalAnswer() } as? UiItem.Assistant
+        val mergeArchives = archiveUnits.isNotEmpty() && trailingAnswer != null && user != null
+        visible.forEach { item ->
+            val cutMeta = mergeArchives && item === trailingAnswer
+            result += RenderUnit.Single(item, showMeta = !cutMeta)
+            if (cutMeta && trailingAnswer != null && user != null) {
+                result += archiveUnits
+                result += RenderUnit.AnswerMeta(trailingAnswer, user)
             }
         }
+        // 这一轮没有可锚定的最终回复（例如以提问卡收尾）：归档照旧追加在段末。
+        if (archiveUnits.isNotEmpty() && !mergeArchives) result += archiveUnits
         buffer.clear()
     }
 
     items.forEachIndexed { _, item ->
-        if (item is UiItem.User) {
-            // 每条提问都是一轮的开头（ask_user 的回答也是）：先把上一段归档，再换归属。
+        if (item is UiItem.User && item.startsRound()) {
+            // 真正的新一轮：先把上一轮归档掉，再换归属。
             flush(roundOver = true, live = false)
-            // 答完 ask_user 的那条消息不画气泡（答案、快照都在卡片上）：没带图片时
-            // 整条不占位置——留一个空单元只会在两轮之间多出一道缝。
-            if (!item.answering || item.images.isNotEmpty()) result += RenderUnit.Single(item)
+            result += RenderUnit.Single(item)
             owner = item
+        } else if (item is UiItem.User) {
+            // 回答 ask_user 不是新一轮（这一轮还没有最终回复）：先把已到的内容就地收一段，
+            // 但**不归档、不换归属**——进度与变更仍属于这一轮。
+            flush(roundOver = false, live = false)
+            // 答案本身不画气泡（快照在提问卡上）：没带图片时留一段间距，
+            // 让「停下来问」与「回答后继续」看得出分界。
+            if (item.images.isNotEmpty()) {
+                result += RenderUnit.Single(item)
+            } else {
+                result += RenderUnit.TurnGap(item)
+            }
         } else {
             buffer += item
         }
@@ -277,13 +346,16 @@ internal fun buildRenderUnits(
 /**
  * 归属 [owner] 的这一轮在完整条目流里的全部条目（不含提问本身）。
  *
- * 与 [buildRenderUnits] 里的分段同一口径：下一条用户提问就是这一轮的终点。
+ * 与 [buildRenderUnits] 里的分段同一口径：下一条**开启新一轮**的提问才是这一轮的终点；
+ * 回答 ask_user 的那条消息仍属于同一轮（见 [UiItem.User.startsRound]）。
  * 找不到归属（历史数据与显示列表不同源）时返回空表，归档卡索性不出现。
  */
 private fun roundItemsOf(owner: UiItem.User, source: List<UiItem>): List<UiItem> {
     val start = source.indexOfFirst { it === owner }
     if (start < 0) return emptyList()
-    val end = (start + 1 until source.size).firstOrNull { source[it] is UiItem.User } ?: source.size
+    val end = (start + 1 until source.size).firstOrNull {
+        source[it] is UiItem.User && (source[it] as UiItem.User).startsRound()
+    } ?: source.size
     return source.subList(start + 1, end).toList()
 }
 
@@ -339,6 +411,8 @@ internal fun ItemContent(
     approvals: CommandApprovalActions,
     /** 同一条消息流里的下一条：判断这段回答后面是否还有一张收尾的提问卡。 */
     next: UiItem? = null,
+    /** 是否画正文底部的操作行；false 表示由排在本轮归档卡之后的 AnswerMeta 单元接手。 */
+    showMeta: Boolean = true,
 ) {
     val previousStage = previous?.let { stageOf(it) }
     val previousRound = previous?.round ?: 0
@@ -391,8 +465,9 @@ internal fun ItemContent(
                     project,
                     styling,
                     renderer,
-                    // 后面紧跟提问卡时，操作行交给那张卡画在它自己下面。
-                    showMeta = !(item.isFinal && next.isAskUserCard()),
+                    // 后面紧跟提问卡时，操作行交给那张卡画在它自己下面；
+                    // 本轮有归档卡时由 AnswerMeta 单元画在归档卡之后。
+                    showMeta = showMeta && !(item.isFinal && next.isAskUserCard()),
                 )
                 is UiItem.Thinking -> ThinkingBlock(item)
                 is UiItem.Tool -> {
@@ -470,8 +545,10 @@ internal fun ProcessGroupBlock(
 /**
  * 一轮结束后归档的变更清单：默认折叠成一行，点开逐文件查看 Diff。
  *
- * 与输入框上方的汇总卡片同源（都来自工具卡片记录的真实变更），区别是不提供保留/撤销：
- * 那时文件早已落盘，这里只用于回看。展开状态挂在提问上，离屏回收后依然能保持。
+ * 这一轮刚结束时，还没处理的文件仍给「保留 / 撤销」（整理在头条与行内），
+ * 所以输入框上方那张卡可以整块并入消息流，不会把撤销入口一起藏掉；
+ * 处理过的文件只留结论，更早的轮次两者都不给，只用于回看。
+ * 展开状态挂在提问上，离屏回收后依然能保持。
  *
  * 折叠行的点击交给调用方：展开后新增的文件行在下方，需要由消息列表把它们带进视野。
  */
@@ -479,6 +556,15 @@ internal fun ProcessGroupBlock(
 internal fun RoundChangeBlock(
     unit: RenderUnit.RoundChanges,
     project: Project,
+    /**
+     * 提供保留/撤销的会话模型；null = 只回看（子代理窗口、更早的轮次）。
+     * 只有 [pending] 非空时才会用到它。
+     */
+    model: ChatModel? = null,
+    /** 仍在等确认的文件（只有当前轮会有）。 */
+    pending: Set<String> = emptySet(),
+    /** 已处理的结论：true 保留、false 撤销。 */
+    settled: Map<String, Boolean> = emptyMap(),
     onToggle: (Boolean) -> Unit,
 ) {
     val expanded = unit.owner.roundChangesExpanded
@@ -500,6 +586,28 @@ internal fun RoundChangeBlock(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            // 待确认的文件才给批量动作；都处理过之后头条只剩标题。
+            if (pending.isNotEmpty() && model != null) {
+                Spacer(Modifier.width(6.dp))
+                SummaryActionButton(
+                    "保留",
+                    background = textPrimary,
+                    contentColor = panelBackground,
+                    tooltip = "保留本轮的全部文件变更",
+                ) {
+                    model.keepAllChanges()
+                }
+                Spacer(Modifier.width(4.dp))
+                SummaryActionButton(
+                    "撤销",
+                    background = revertButtonColor,
+                    contentColor = Color.White,
+                    tooltip = "撤销本轮的全部文件变更",
+                ) {
+                    model.revertAllChanges()
+                }
+                Spacer(Modifier.width(4.dp))
+            }
         }
         if (expanded) {
             Spacer(Modifier.height(4.dp))
@@ -512,7 +620,19 @@ internal fun RoundChangeBlock(
                     .heightIn(max = 200.dp)
                     .verticalScroll(listScroll),
             ) {
-                unit.changes.forEach { change -> RoundChangeRow(change, project, listScroll) }
+                unit.changes.forEach { change ->
+                    val path = change.absolutePath
+                    if (model != null && (path in pending || path in settled)) {
+                        FileChangeSummaryRow(
+                            change = change,
+                            model = model,
+                            pending = path in pending,
+                            kept = settled[path],
+                        )
+                    } else {
+                        RoundChangeRow(change, project, listScroll)
+                    }
+                }
             }
         }
     }
@@ -574,8 +694,8 @@ internal fun RoundProgressBlock(
     val expanded = unit.owner.roundProgressExpanded
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val done = unit.plan.count { it.state.settled() }
-    // 折叠行尾部报「当时停在哪」：第一条还没落定的；全部落定就是「全部完成」。
+    val done = unit.plan.doneCount()
+    // 折叠行尾部报「当时停在哪」：第一条还没落定的；全部落定后按有无取消项报「全部完成 / 已取消」。
     val current = unit.plan.firstOrNull { !it.state.settled() }?.text?.replace("**", "")
     Column(Modifier.fillMaxWidth()) {
         ChatCardHeader(
@@ -593,7 +713,7 @@ internal fun RoundProgressBlock(
             )
             Spacer(Modifier.width(4.dp))
             BasicText(
-                text = "· ${current ?: "全部完成"}",
+                text = "· ${current ?: unit.plan.finishedLabel()}",
                 style = TextStyle(fontSize = 12.sp, color = textMuted),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -782,9 +902,9 @@ internal fun orderedItems(items: List<UiItem>): List<UiItem> {
  * 全留下就是同一份计划反复叠出好几张。所以按「计划周期」取一轮里的第一张：
  * - 计划还没走完（上一份还有 `[ ]` / `[~]`）时，后续轮次的写入都只是它的进度更新，一张都不留；
  * - 计划全部勾完（或清空）即为收尾，下一个任务重新出一张。
- * 留下的那张会随进度就地更新（见 [UiItem.Tool.livePlanItems]），逐项状态在卡上就能看到；
- * 用户确认之后它自己收起（见 `collapseRoundPlans` / `collapseApprovedPlans`），
- * 输入框上方的 [TodoProgressCard] 仍是最紧凑的进度入口。
+ * 留下的那张是只读快照：后续进度不改写它（见 [todoItemsOf]），逐项状态停在写下的那一刻；
+ * 实时进度在输入框上方的 [TodoProgressCard]，收尾后并入消息流的归档卡。
+ * 用户确认之后它自己收起（见 `collapseRoundPlans` / `collapseApprovedPlans`），点开仍可回看。
  *
  * 注意这里只影响渲染：`session.items` 原样保留，[currentRoundPlan] 等
  * 仍从条目里读计划，历史恢复也不受影响。
@@ -802,6 +922,10 @@ internal fun keepPlanCards(items: List<UiItem>): List<UiItem> {
  *
  * 纯函数、只看当前条目状态：工具还在跑（`ok == null`）时先按「计划已写出」算，
  * 执行失败（`ok == false`）则整条不计——同一轮里模型重试写出的那份仍会被当成第一张。
+ *
+ * 被闸门标成 [UiItem.Tool.planAwaitingApproval] 的那张是新一轮计划的起点：
+ * 哪怕上一份还有没勾完的条目，也照常留一张，让用户先看清单、再回答提问卡；
+ * 否则提问卡前面空无一物，输入框上方却先冒出「任务进度 / 计划待确认」。
  */
 internal fun planCardIndexes(items: List<UiItem>): Set<Int> {
     val kept = HashSet<Int>()
@@ -823,10 +947,17 @@ internal fun planCardIndexes(items: List<UiItem>): Set<Int> {
 
     items.forEachIndexed { index, item ->
         when {
-            item is UiItem.User -> closeRound()
+            // 只有真正的新一轮才结束一个计划周期：回答 ask_user 仍在同一轮里推进计划。
+            item is UiItem.User -> if (item.startsRound()) closeRound()
             item is UiItem.Tool && item.name == TODO_WRITE_TOOL && item.ok != false -> {
                 val plan = todoItemsOf(item)
                 if (plan.isEmpty()) return@forEachIndexed
+                // 这份是重新提交确认的计划：上一份的周期到此为止，本卡另起一张。
+                // 标记来自闸门的 PENDING 事件，只认它，避免把措辞变化误判成新计划。
+                if (item.planAwaitingApproval) {
+                    openPlan = false
+                    firstOfRound = -1
+                }
                 if (firstOfRound < 0) {
                     firstOfRound = index
                     if (!openPlan) {
@@ -842,6 +973,16 @@ internal fun planCardIndexes(items: List<UiItem>): Set<Int> {
     closeRound()
     return kept
 }
+
+/**
+ * 当前计划周期里唯一会被 [keepPlanCards] 留下来显示的那张卡。
+ *
+ * `todo_write` 每推进一步都会重发整份清单，但这些后续调用不该各贴一张卡；真正显示的
+ * 是写计划那一轮的第一张。它是只读的确认依据：后续进度只落成新的记录，不会写回它
+ * （进度由 [currentRoundPlan] 从最新一条读取）。
+ */
+internal fun livePlanCardOf(items: List<UiItem>): UiItem.Tool? =
+    planCardIndexes(items).lastOrNull()?.let { items.getOrNull(it) as? UiItem.Tool }
 
 /** 阶段之间的细分隔线：比普通间距更明确，又不抢内容。 */
 @Composable

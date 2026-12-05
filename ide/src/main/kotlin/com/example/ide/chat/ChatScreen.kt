@@ -92,7 +92,8 @@ internal fun ChatScreen(
     }
     // 一轮结束后把过程内容（思考 / 过程说明 / 工具调用）收成一个折叠组，最终回复仍单独展示。
     // 正在流式的会话保持展开：生成过程中反复折叠既打断阅读，也会让新 token 看不见。
-    // 子代理 / 变更 / 进度在下一轮开启时归档成折叠卡附在这一轮末尾（见 [buildRenderUnits]）；
+    // 子代理 / 变更在下一轮开启时归档成折叠卡附在这一轮末尾；进度只在计划收尾后归档——
+    // 没走完的计划正是输入框上方那张待办卡在展示的那份，再归档就是重复（见 [buildRenderUnits]）。
     // 当前轮仍由输入框上方那几张卡片负责。归档要读完整条目流：
     // display 已被 [keepPlanCards] 滤掉进度更新，进度会归档成「刚写出来」的那一份。
     val units by remember(session.id) {
@@ -118,6 +119,7 @@ internal fun ChatScreen(
             val retry = active.retryNotice
             // 排队数量不再拼进状态行：输入框上方的 QueuedMessageCard 是队列的唯一展示处，
             // 两处同时报数只会让同一件事在一屏里出现两次。
+            // 也不报秒数和「可点停止」：停止按钮就在输入框上，同一件事说两遍，越看越像卡住。
             val statusLabel = when {
                 // 正在取消：优先于阶段显示。点击到收尾之间可能还有几秒（工具无法中断，只能等它返回），
                 // 不给这句反馈，用户会以为按钮没生效而反复点。
@@ -136,11 +138,13 @@ internal fun ChatScreen(
                     .padding(horizontal = chatContentPadding),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                // 三张汇总卡只在这一轮还在生成时出现：会话一结束就并入消息流
+                // （最终回复之后、操作行之前），不在输入框上方重复。
                 // 本轮派发的子代理：谁在跑、谁已经交回结论。
                 SubAgentSummaryCard(model)
                 // 工具调用改过文件时，汇总本轮改动（带保留/撤销）。
                 FileChangeSummaryCard(model)
-                // 本轮的任务进度：紧贴输入框常驻，做到哪一步不用往下翻。
+                // 还没收尾的任务进度：紧贴输入框常驻，做到哪一步不用往下翻。
                 TodoProgressCard(model)
                 // 排队中的提问：有就常驻在输入框正上方，没有整张卡片消失。
                 QueuedMessageCard(model)

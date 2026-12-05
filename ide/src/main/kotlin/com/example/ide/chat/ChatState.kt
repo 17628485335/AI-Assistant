@@ -72,6 +72,15 @@ internal class UiSession(val id: String) {
     /** 本会话是否有一轮正在执行（流式输出中）。 */
     var generating by mutableStateOf(false)
 
+    /**
+     * 当前这一次对话（用户发起 → 模型最终回复）的显式状态。
+     *
+     * 一次对话可能包含多次执行（ask_user 停下提问、用户回答后接着跑），
+     * 阶段、待回答卡片、跨执行轮次与累计用量都收在这里（见 [ConversationTurn]）。
+     * null = 还没发起过，或会话是从只剩半截的历史里恢复出来的。
+     */
+    var activeTurn by mutableStateOf<ConversationTurn?>(null)
+
     /** 排队等待执行的提问：同一会话可以连续发多条，前一轮结束后自动接上下一条。 */
     val queue = mutableStateListOf<QueuedTurn>()
 
@@ -117,10 +126,10 @@ internal class UiSession(val id: String) {
      * plan 模式编排器当前那份计划（每行一项，带 `[ ] / [~] / [x] / [-]` 标记）。
      *
      * 为什么单独存：plan 模式的计划写在 `PlanAndExecuteState` 里，子代理拿不到
-     * `todo_write`；消息流那张卡靠 [AgentStreamEvent.PlanUpdated] 同步就地更新
-     * （见 `UiItem.Tool.livePlanItems`），这份仍是编排器进度的权威来源，
+     * `todo_write`；消息流里那张计划卡只是第一版快照（只读），实时进度由
+     * [AgentStreamEvent.PlanUpdated] 写进这份，输入框上方的进度卡读它，
      * 且在计划卡还没贴出来时就已经有值。
-     * 空串 = 本会话还没收到过编排器计划，此时计划卡退回 `todo_write` 口径（Craft 模式）。
+     * 空串 = 本会话还没收到过编排器计划，此时退回消息条目的 `todo_write` 口径（Craft 模式）。
      */
     var planItems by mutableStateOf("")
 
@@ -156,6 +165,17 @@ internal class UiSession(val id: String) {
     var canceling by mutableStateOf(false)
 
     /**
+     * 本轮是否由电脑休眠触发的取消。
+     *
+     * 只影响轮末气泡文案「电脑休眠，已取消本轮」，不落盘：重启后没有休眠上下文，
+     * 队列暂停态本身已经持久化。
+     */
+    var canceledBySleep by mutableStateOf(false)
+
+    /** 本轮是否由整轮无事件 watchdog 自动停止；只影响轮末气泡文案，不落盘。 */
+    var timedOut by mutableStateOf(false)
+
+    /**
      * 用户已经点了停止，但那一轮的任务还没拿到 indicator（启动初期或还在排队）。
      *
      * 不记下来的话，发送后立刻点停止会让取消落空，请求照跑不误。
@@ -172,7 +192,7 @@ internal class UiSession(val id: String) {
         get() = generating || (queue.isNotEmpty() && !pausedForAnswer && !queuePausedByStop)
 
     /**
-     * 跑完了一轮、但用户还没切过来看：标签上亮一个绿点。
+     * 跑完了一轮、但用户还没切过来看：标签标题前亮一颗星芒。
      *
      * 只记内存：这是「刚才那一下」的提示，重启后既没有「刚才」也没有「未读」，
      * 落盘反而会让所有历史会话一开就亮。
@@ -204,10 +224,18 @@ internal class QueuedTurn(
     /**
      * 这句是对提问卡片（ask_user）的回答。
      *
-     * 只影响两件事：把那张卡片标成「已回答」，以及气泡按「回答」的样式显示（缩进 + 连接线）。
-     * 轮次不受影响：一轮 = 用户发一次请求到模型给出最终回复，回答与普通提问一样是新的一轮。
+     * 它开启的是一次新请求，但**不是**新一轮对话：这一轮还是「用户发起 → 模型最终回复」
+     * 那一次（见 [UiItem.User.startsRound]）。轮次序号接着上一段继续数，计划 / 变更等
+     * 本轮状态都留着，只有把那张卡片标成「已回答」与气泡样式按回答处理这两件事是新的。
      */
     val answersAskUser: Boolean = false,
+    /**
+     * 回答的是哪一张提问卡（ask_user 的 callId）。
+     *
+     * 同一批里模型可能问了不止一句：答案必须落回用户点的那一张，而不是「最后一张未答卡」。
+     * null = 普通提问，或旧界面状态（按当前待答卡片兜底）。
+     */
+    val answerCallId: String? = null,
     /** 引用名 → 真实路径（发送时快照）：输入框随后会被清空，解析只能靠这份副本。 */
     val mentionResolution: Map<String, String>,
     /** 输入框里还留着的文件块名字（气泡高亮用），与 [mentionResolution] 同一时刻快照。 */
@@ -279,12 +307,20 @@ internal sealed interface UiItem {
          *
          * 只决定显示：答案已经写在提问卡片的折叠行里（见 [AskUserCard]），
          * 所以这类消息不再画一面气泡，它带来的现场快照也改从卡片上展开（见 [UserContextButton]），
-         * 避免同一句话在一屏里出现两遍。轮次不因此改变——
-         * 一轮 = 用户发一次请求到模型给出最终回复，回答是这一轮的开头，不是上一轮的尾巴
-         * （判据见 `awaitingAnswer`，历史恢复见 restoreAskUserAnswers）。
+         * 避免同一句话在一屏里出现两遍。它也不开启新一轮——
+         * 一轮 = 用户发一次请求 → 模型给出最终回复（见 [startsRound]），
+         * 回答只是这一轮里的继续，归档仍要等真正的最终回复。
          */
         var answering: Boolean = false,
     ) : UiItem {
+        /**
+         * 回答的是哪一张提问卡（ask_user 的 callId）；普通提问为 null。
+         *
+         * 历史恢复时按它把答案配回用户当时点的那张卡，而不是「前一张未答卡」。
+         * 旧会话没有这个字段，退回相邻关系。
+         */
+        var answersCallId: String? = null
+
         /** 本轮实际注入的 turn_context；历史会话恢复的消息没有该信息，因此可空。 */
         var context by mutableStateOf<String?>(null)
 
@@ -365,6 +401,15 @@ internal sealed interface UiItem {
 
         /** true = 最终返回（正常 Markdown）；false = 工具调用前的过程说明（淡色小字）。 */
         var isFinal by mutableStateOf(true)
+
+        /**
+         * 落盘记录里的 finalReply 镜像：这条回答是不是模型真的给出的结论。
+         *
+         * 与 [isFinal] 不同：被取消 / 失败时补的收尾提示按展示口径也算 isFinal（要留在消息流里），
+         * 但它不是模型回复（false），这一轮不该算「完整对话」、重启后也该回到 Stopped。
+         * null = 旧数据或还没落盘对照，按 [isFinal] 推断。
+         */
+        var finalReply: Boolean? by mutableStateOf(null)
     }
 
     class Thinking(text: String, override val round: Int = 0) : UiItem {
@@ -384,6 +429,8 @@ internal sealed interface UiItem {
     ) : UiItem {
         var result by mutableStateOf<String?>(null)
         var ok by mutableStateOf<Boolean?>(null)
+        /** false = 闸门拦下、工具从未执行：卡片与子代理胶囊要显示「未执行」而不是「失败」。 */
+        var executed by mutableStateOf(true)
         var expanded by mutableStateOf(false)
 
         /**
@@ -415,29 +462,36 @@ internal sealed interface UiItem {
         /**
          * 计划卡（`todo_write`）的展开态；null 表示跟随默认：展开。
          *
-         * 计划写出来就摊开给用户读（见 [MessagePlanCard]），清单本身随进度就地更新
-         * （见 [livePlanItems]）；用户答完 ask_user（确认、或就此停下）之后由
-         * `collapseRoundPlans` 收起，输入框上方那张待办卡仍是最紧凑的进度入口。
+         * 计划写出来就摊开给用户读（见 [MessagePlanCard]），它是「当时据以确认的那份清单」，
+         * 只读、不随进度变化；用户答完 ask_user（确认、或就此停下）之后由
+         * `collapseRoundPlans` 收起，实时进度由输入框上方的 [TodoProgressCard] 承担。
          * 与 [expanded] 分开：工具卡的展开是「看入参和输出」，计划卡的展开是「读这份计划」。
          */
         var planExpanded: Boolean? by mutableStateOf(null)
 
         /**
-         * 计划清单的最新正文（每行带 `[ ] / [~] / [x]` 状态标记）。
+         * 这份计划是否曾作为「待用户确认」提交过。
          *
-         * `arguments` 是那次工具调用的入参快照，不会变；而模型每完成一步都会重发整份清单，
-         * `keepPlanCards` 又只保留本轮第一张计划卡。把后续进度写在这里，消息流里那张卡
-         * 就能原地显示最新状态，而不是永远停在「刚写出来」的 0/N。
-         *
-         * null = 没有更新过，卡片仍按 [arguments] 渲染（历史会话就是这种情况）。
+         * 审批闸门在 `PlanStateChanged(PENDING)` 里报出这一刻，界面据此把这张卡标成新一轮
+         * 计划周期的起点：即使上一份计划还有未勾完的条目，这份新计划也要在提问卡前面露出面
+         * （见 [planCardIndexes]）。没标过的 `todo_write` 一律按旧计划的进度更新处理。
          */
-        var livePlanItems by mutableStateOf<String?>(null)
+        var planAwaitingApproval by mutableStateOf(false)
+
+        /**
+         * 这张计划卡是不是「执行中途重写的版本」。
+         *
+         * 由闸门在 [com.example.core.agent.AgentStreamEvent.PlanStateChanged] 里给出
+         * （正文与用户确认过的那份不同），界面不自己推断：卡头的「已重写」与确认卡的问法
+         * 必须来自同一条判据，否则会出现「卡上写着已重写、确认卡却问按这个计划执行吗」。
+         */
+        var planRewritten by mutableStateOf(false)
 
         /**
          * 这条 `run_command` 执行前要不要用户确认；非 null 时渲染专用的危险命令卡。
          *
-         * 不复用 ask_user 的那套字段：两者语义完全不同——ask_user 的回答会开启新一轮，
-         * 危险命令的决定只放行当前这一条命令，命令跑完后模型继续原来的轮次。
+         * 不复用 ask_user 的那套字段：ask_user 的回答会让 agent 继续/结束这一轮对话，
+         * 而危险命令的决定只放行当前这一条命令，命令跑完后模型继续同一次执行。
          */
         var commandApproval by mutableStateOf<CommandApprovalUi?>(null)
 
@@ -542,7 +596,17 @@ internal fun StoredUsage.toLlmUsageOrNull(): LlmUsage? = if (!measured) null els
 
 /** 对话进行中的阶段；只用于底部状态提示的文案与显隐。 */
 internal enum class AgentPhase(val label: String) {
+    /** 请求已发出、还没收到第一个 token：这才是真正的「等待」。 */
     WaitingModel("等待模型响应..."),
+
+    /**
+     * 模型正在吐 token（含思考内容）。
+     *
+     * 少了这一档，整段生成都停留在 [WaitingModel]：屏幕上明明在哗哗出字，状态行还写着
+     * 「等待模型响应」，用户只会以为这一轮卡死了。
+     */
+    Streaming("模型输出中..."),
+
     RunningTool("工具执行中..."),
 
     /** 危险命令已挂起、正在等卡片上的「允许 / 跳过 / 取消」。 */

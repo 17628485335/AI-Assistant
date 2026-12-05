@@ -72,6 +72,18 @@ enum class SubAgentType(
         fun fromId(raw: String?): SubAgentType? =
             entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) }
 
+        /**
+         * 参数里的 type → 实际类型；缺省或空白一律按 [EXPLORER] 处理。
+         *
+         * 必须是「缺省即 explore」而不是「缺省即报错」：模型会漏传这个唯一必填的选型参数，
+         * 而一次漏传就让整轮派发作废的代价是白烧一轮（它还常常自认为传了 type，只会原样重试）。
+         * 兜底选只读探索：最坏结果是「多探索一次」，不会变成「没确认就改动工作区」。
+         *
+         * 认不出非空的 type 时仍返回 null——写错值要报错给人（和模型）看，不能悄悄换类型。
+         */
+        fun resolve(raw: String?): SubAgentType? =
+            if (raw.isNullOrBlank()) EXPLORER else fromId(raw)
+
         /** 报错/说明文案里的可选值，如 `explorer|executor`。 */
         val ids: String get() = entries.joinToString("|") { it.id }
 

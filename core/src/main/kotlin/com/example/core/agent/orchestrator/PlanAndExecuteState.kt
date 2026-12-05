@@ -176,11 +176,22 @@ open class PlanAndExecuteState(
      */
     open fun applyPlan(items: String) {
         val changed = bodyOf(items) != lastPlanBody
+        // 第一份计划没有「上一份」可比（lastPlanBody 为空），那是初次确认，不是重写。
+        lastPlanRewritten = lastPlanBody.isNotEmpty() && changed
         updatePlan(items)
         // 没有审批记录的计划一律要确认：旧数据或手改过的快照可能只有条目、
         // approval 却是 none，按「没变」放行就等于让一份没人看过的计划直接开工。
         if (changed || approval == PlanApproval.NONE) requestApproval()
     }
+
+    /**
+     * 最近一次 [applyPlan] 是否改写了计划正文。
+     *
+     * 供界面把计划卡标成「已重写」：同一轮里原样重发不算，正文变了才算。
+     * 不落盘：它只描述「刚才那条 PlanUpdated 事件」，重建后没有这层上下文。
+     */
+    var lastPlanRewritten: Boolean = false
+        protected set
 
     /**
      * 用户对上一条计划的回应（原话）。

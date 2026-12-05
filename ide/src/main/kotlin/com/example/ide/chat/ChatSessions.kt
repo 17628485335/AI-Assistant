@@ -23,7 +23,7 @@ internal fun ChatModel.newSession() {
 internal fun ChatModel.switchSession(index: Int) {
     if (index !in sessions.indices) return
     activeIndex = index
-    // 切过来就算看过了：绿点表示「有结果你还没看」，不是「这个会话完成过」。
+    // 切过来就算看过了：星芒表示「有结果你还没看」，不是「这个会话完成过」。
     sessions[index].unseenCompletion = false
     // 索引落盘是一次同步覆盖写（临时文件 + ATOMIC_MOVE），而调用点在 EDT 上：
     // 会话一多，每次点标签都要先等一次磁盘，切换手感直接取决于它。

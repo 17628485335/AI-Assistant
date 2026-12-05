@@ -3,6 +3,10 @@ package com.example.core.context
 import com.example.core.llm.LlmClient
 import com.example.core.message.Message
 import com.example.core.message.Role
+import java.util.logging.Level
+import java.util.logging.Logger
+
+private val LOG = Logger.getLogger("Praxis.Core")
 
 /**
  * 滑动窗口摘要器：把较早的轮次压成一段摘要，只保留最近 [KEEP_TURNS] 轮原文。
@@ -103,7 +107,10 @@ object HistorySummarizer {
             addAll(older)
             add(Message.user(INSTRUCTION))
         }
-        val response = runCatching { client.chat(request) }.getOrNull() ?: return null
+        // 摘要失败不应打断主流程，但必须留痕：过去这里静默吞异常，排查时完全看不到线索。
+        val response = runCatching { client.chat(request) }
+            .onFailure { LOG.log(Level.WARNING, "history summary failed", it) }
+            .getOrNull() ?: return null
         val body = response.content?.trim().orEmpty()
         if (body.isEmpty()) return null
 

@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 class ReActAgentTest {
 
@@ -382,19 +383,21 @@ class ReActAgentTest {
     @Test
     fun `short-circuits dependency probing after a conclusive answer`() {
         val registry = ToolRegistry()
-        var probes = 0
-        var reads = 0
+        // 只读工具会并发执行（见 ReActAgent 的 resolveToolCalls），计数器必须是原子的，
+        // 否则两条 read_file 同时执行时会丢一次自增，测试偶发失败。
+        val probes = AtomicInteger()
+        val reads = AtomicInteger()
         registry.register(
             ToolSpec("project_dependencies", "List deps", mapOf("filter" to ToolSpec.ParameterSpec())),
         ) { _ ->
-            probes++
+            probes.incrementAndGet()
             ToolOutput(
                 "模块依赖共 0 个\n模块 classpath 里一个库都没有：项目模型没导入成功。",
                 conclusive = true,
             )
         }
         registry.register(ToolSpec("read_file", "Read file", mapOf("path" to ToolSpec.ParameterSpec()))) { _ ->
-            reads++
+            reads.incrementAndGet()
             "文件内容"
         }
 
@@ -417,8 +420,8 @@ class ReActAgentTest {
         val result = ReActAgent(client, registry).run("why cannot resolve")
 
         // 零命中只查一次；.iml 取证被拦下，普通源码文件与带 pattern 的搜串照读。
-        assertEquals(1, probes)
-        assertEquals(2, reads)
+        assertEquals(1, probes.get())
+        assertEquals(2, reads.get())
         val receipt = result.messages.mapNotNull { it.content }.first { "已经就这件事给出结论" in it }
         // 回执只说「别重复了」，不把结论原文再贴一遍：同一份证据不该付两次 token。
         assertFalse(receipt.contains("模块 classpath 里一个库都没有"))
@@ -435,17 +438,17 @@ class ReActAgentTest {
     @Test
     fun `lets the model re-probe once the conclusion window expires`() {
         val registry = ToolRegistry()
-        var probes = 0
-        var reads = 0
+        val probes = AtomicInteger()
+        val reads = AtomicInteger()
         registry.register(
             ToolSpec("project_dependencies", "List deps", mapOf("filter" to ToolSpec.ParameterSpec())),
         ) { _ ->
-            probes++
+            probes.incrementAndGet()
             ToolOutput("模块 classpath 里一个库都没有", conclusive = true)
         }
         registry.register(ToolSpec("read_file", "Read file", mapOf("path" to ToolSpec.ParameterSpec()))) { _ ->
-            reads++
-            "文件内容{$reads}"
+            val n = reads.incrementAndGet()
+            "文件内容{$n}"
         }
 
         val client = FakeClient(
@@ -464,8 +467,8 @@ class ReActAgentTest {
 
         ReActAgent(client, registry).run("why cannot resolve")
 
-        assertEquals(1, probes)
-        assertEquals(1, reads)
+        assertEquals(1, probes.get())
+        assertEquals(1, reads.get())
     }
 
     /**
@@ -807,12 +810,14 @@ class ReActAgentTest {
     }
 
     /**
-     * 计划刚写出、用户还没确认：后续写操作必须拦下。
+     * 计划刚写出、用户还没确认：这一轮立刻收尾，不等模型再开下一批。
      *
-     * 旧版只拦「同一批」，模型下一批直接派 executor 就绕过了确认环节。
+     * 旧版只拦「同一批」的写操作，模型下一批直接派 executor 就绕过了确认环节；
+     * 而提示词只是「倾向」先确认，实测它常接着用只读工具多调研几轮。现在计划一落地
+     * 就结束本轮，把确认卡片交给用户，连下一批调用都不再发生。
      */
     @Test
-    fun `blocks writes while the plan waits for approval`() {
+    fun `plan write ends the turn and waits for approval`() {
         val registry = ToolRegistry()
         var executorRuns = 0
         registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
@@ -834,7 +839,9 @@ class ReActAgentTest {
         val result = ReActAgent(client, registry).run("do it")
 
         assertEquals(0, executorRuns)
-        assertTrue(result.messages.any { it.content?.contains("用户还没有确认") == true })
+        assertEquals(1, client.callCount, "计划写出后不该再发起下一次模型调用")
+        assertEquals(1, result.steps)
+        assertTrue(result.awaitingUserInput, "收尾必须把确认权交给用户")
     }
 
     /**
@@ -1148,7 +1155,8 @@ class ReActAgentTest {
         val result = ReActAgent(client, registry).run("清理掉不该提交的东西")
 
         assertEquals(0, edits)
-        assertTrue(result.messages.any { it.content?.contains("用户还没有确认") == true })
+        assertEquals(1, client.callCount, "计划写出后这一轮就收尾了")
+        assertTrue(result.awaitingUserInput)
     }
 
     /**
@@ -1233,7 +1241,7 @@ class ReActAgentTest {
     /**
      * 等用户确认期间，闸门回执不能被算成「没有收获」。
      *
-     * 实测形态：模型写完计划后连着几轮尝试改文件，每轮都被审批闸门拦下，
+     * 形态：explorer 刚回来、计划还没写，模型连着几轮尝试改文件，每轮都被审批闸门拦下，
      * 回执逐字相同。旧实现把它当「同一份输出重复出现」+「整轮无收获」，
      * 几轮之内就判定绕圈、关掉工具，用户看到的是一句「本轮工具已关闭」。
      */
@@ -1241,22 +1249,31 @@ class ReActAgentTest {
     fun `gate receipts do not count as stagnation`() {
         val registry = ToolRegistry()
         var writes = 0
-        registry.register(ToolSpec("todo_write", "plan", mapOf("items" to ToolSpec.ParameterSpec()))) { "计划已保存" }
+        registry.register(
+            ToolSpec(
+                "dispatch_subagent",
+                "sub agent",
+                mapOf("type" to ToolSpec.ParameterSpec(), "task" to ToolSpec.ParameterSpec()),
+            ),
+        ) { "探索结论" }
         // 必须是写类工具名：审批闸门只拦「会改工作区」的调用，只读工具根本不进闸门。
         registry.register(ToolSpec("apply_edit", "edit", mapOf("path" to ToolSpec.ParameterSpec()))) {
             writes++
             "edited"
         }
 
-        // 第 1 轮写出计划（待确认），之后 6 轮都想改文件：全部被审批闸门拦下。
+        // 第 1 轮探索完（还没写计划，exploredSincePlan 让闸门生效），之后 6 轮都想改文件：全部被拦下。
         val responses = listOf(
-            LlmResponse("", listOf(ToolCall("0", "todo_write", """{"items":"[ ] a\n[ ] b"}"""))),
+            LlmResponse(
+                "",
+                listOf(ToolCall("0", "dispatch_subagent", """{"type":"explorer","task":"查入口"}""")),
+            ),
         ) + List(6) { i ->
             LlmResponse("", listOf(ToolCall("w$i", "apply_edit", """{"path":"f$i.kt"}""")))
         }
         val client = FakeClient(responses)
 
-        val result = ReActAgent(client, registry, maxSteps = 25, softSteps = 15).run("do it")
+        val result = ReActAgent(client, registry, maxSteps = 25, softSteps = 15).run("查一下再改")
 
         // 一次都没改成，但也没有被强制收尾：6 轮拦截之后仍等到模型自己交正文。
         assertEquals(0, writes)

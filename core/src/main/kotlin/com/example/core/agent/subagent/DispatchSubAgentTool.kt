@@ -34,7 +34,7 @@ internal const val DISPATCH_SUBAGENT_TOOL = "dispatch_subagent"
     params = [
         ToolParam(
             name = "type",
-            description = "子代理类型：explorer（只读探索）| executor（单步执行，会改文件）",
+            description = "子代理类型：explorer（只读探索，缺省值）| executor（单步执行，会改文件）",
             required = true,
         ),
         ToolParam(
@@ -63,9 +63,16 @@ class DispatchSubAgentTool(private val dispatcher: SubAgentDispatcher) {
 
     /** 成功时返回 [ToolOutput]：正文是报告，[ToolOutput.changes] 是子代理改动的前后快照。 */
     fun handle(args: Map<String, Any?>): Any {
-        val rawType = args["type"] as? String
-        val type = SubAgentType.fromId(rawType)
-            ?: throw ToolFailure("type 只能是 ${SubAgentType.ids}（${SubAgentType.describe()}），收到：${rawType ?: "空"}")
+        val rawType = (args["type"] as? String)?.trim().orEmpty()
+        // 缺省按 explorer 派发（见 SubAgentType.resolve）：漏传一个字段不该让整轮派发作废。
+        val type = SubAgentType.resolve(rawType)
+            ?: throw ToolFailure("type 只能是 ${SubAgentType.ids}（${SubAgentType.describe()}），收到：$rawType")
+        // 兜底派发时要在报告里留痕：否则模型会以为它派的是 executor，把「没改动」读成「改动失败」。
+        val fallbackNote = if (rawType.isEmpty()) {
+            "（本次调用未指定 type，已按只读 explorer 派发；需要改文件请显式传 type=executor）\n\n"
+        } else {
+            ""
+        }
         val task = (args["task"] as? String)?.trim().orEmpty()
         if (task.isEmpty()) throw ToolFailure("task 不能为空：写清这一步要查清/改完什么。")
         // 反编译类取证一律不接：命令守卫本来就会拒掉 javap / unzip -p / jar tf，
@@ -93,9 +100,9 @@ class DispatchSubAgentTool(private val dispatcher: SubAgentDispatcher) {
         // 失败走 ToolFailure：编排器侧的 ok=false 会进入它的终止与收敛判断，
         // 而把它当普通结果返回，模型容易读成「这一步做完了」继续往下走。
         // 已经落地的改动仍要随失败一起交回：子代理可能改了两个文件才被第三步卡住。
-        if (!result.ok) throw ToolFailure(result.render(), result.changes)
+        if (!result.ok) throw ToolFailure(fallbackNote + result.render(), result.changes)
         // 改动全文不进正文（下一次请求要重付一遍 token），只走结构化输出交给宿主画 diff。
-        return ToolOutput(result.render(), changes = result.changes)
+        return ToolOutput(fallbackNote + result.render(), changes = result.changes)
     }
 
     companion object {

@@ -18,7 +18,10 @@ data class ToolOutput(
     val text: String,
     /** 图片 data URL（`data:image/png;base64,…`）。 */
     val images: List<String> = emptyList(),
-    /** true = 执行完这一步就结束本轮（不再请求模型），由 agent 负责把它变成最终回答。 */
+    /**
+     * true = 这一步要求把控制权交回用户（`ask_user`）：结束当前执行段，
+     * 由 agent 把内容作为这一段的结果；用户下一条消息开启下一段（仍是同一轮对话）。
+     */
     val stop: Boolean = false,
     /**
      * true = 本次结果已给出结论，后续同类取证不会改变答案。

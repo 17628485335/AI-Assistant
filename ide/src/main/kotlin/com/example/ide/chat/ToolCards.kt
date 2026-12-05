@@ -256,10 +256,11 @@ internal fun changeKindColor(kind: FileChangeKind): Color = when (kind) {
 
 /** 工具调用复制成文本：工具名、状态、入参与输出按行拼好，方便直接贴到别处排查。 */
 internal fun toolCopyText(item: UiItem.Tool): String {
-    val state = when (item.ok) {
-        null -> "运行中"
-        true -> "完成"
-        false -> "失败"
+    val state = when {
+        !item.executed -> "未执行"
+        item.ok == null -> "运行中"
+        item.ok == true -> "完成"
+        else -> "失败"
     }
     return buildString {
         append(ToolPresentation.action(item.name)).append("（").append(item.name).append("）· ").append(state)
@@ -340,10 +341,11 @@ internal fun ToolBlock(
     val hovered by interaction.collectIsHoveredAsState()
     val title = ToolPresentation.action(item.name)
     val detail = item.detail
-    val state = when (item.ok) {
-        null -> "运行中"
-        true -> "完成"
-        false -> "失败"
+    val state = when {
+        !item.executed -> "未执行"
+        item.ok == null -> "运行中"
+        item.ok == true -> "完成"
+        else -> "失败"
     }
     // 子代理卡片直接打开它的会话窗口：过程、工具调用、结论与继续追问都在那里，
     // 在这张卡片里展开只能看到一段被截断的报告。

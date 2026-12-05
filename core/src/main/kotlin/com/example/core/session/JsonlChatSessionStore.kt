@@ -81,6 +81,14 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
      */
     private val seenToolCalls = HashMap<String, MutableSet<String>>()
 
+    /**
+     * 每个会话的「完整对话数」状态（口径见 [ConversationCounter]）。
+     *
+     * 启动的 [reconcile] 本来就要把每个会话文件解析一遍，顺手喂出这份状态；
+     * 之后追加消息只按新记录推进，不必为了一个数字重读整份历史。
+     */
+    private val conversationCounters = HashMap<String, ConversationCounter>()
+
     private var index: SessionIndex
 
     init {
@@ -145,6 +153,7 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         ensureSummaryFile(meta.id)
 
         index.sessions.add(meta)
+        conversationCounters[meta.id] = ConversationCounter()
         if (index.activeSessionId == null) index.activeSessionId = meta.id
         writeIndex()
         meta.copy()
@@ -199,6 +208,10 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
             }
 
             meta.messageCount += records.size
+            // 对话数跟着新记录推进：ask_user 的答案与普通提问的区别由计数器自己判。
+            val counter = conversationCounter(sessionId)
+            records.forEach(counter::accept)
+            meta.conversationCount = counter.completed
             meta.updatedAt = now
             rememberToolCalls(sessionId, records)
             writeIndex()
@@ -219,7 +232,12 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         // 整表替换后旧记录已不存在，索引必须按新内容重建；
         // 否则被挡住的 callId 再也不会被写回。
         seenToolCalls[sessionId] = records.mapNotNullTo(HashSet()) { it.dedupeKey() }
+        // 整表替换后旧记录已不存在：对话数只能按新内容重算。
+        val counter = ConversationCounter()
+        records.forEach(counter::accept)
+        conversationCounters[sessionId] = counter
         meta.messageCount = records.size
+        meta.conversationCount = counter.completed
         meta.updatedAt = now
         writeIndex()
     }
@@ -241,7 +259,9 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         // 排队提问与折叠状态都挂在消息流的条目上：历史清空后它们也无处安放。
         writeJson(uiStateFile(sessionId), SessionUiState())
         seenToolCalls.remove(sessionId)
+        conversationCounters[sessionId] = ConversationCounter()
         meta.messageCount = 0
+        meta.conversationCount = 0
         meta.updatedAt = System.currentTimeMillis()
         writeIndex()
     }
@@ -381,6 +401,7 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         Files.deleteIfExists(uiStateFile(sessionId))
         purgeImages(sessionId)
         seenToolCalls.remove(sessionId)
+        conversationCounters.remove(sessionId)
         writeIndex()
     }
 
@@ -403,6 +424,19 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
         seenToolCalls.getOrPut(sessionId) {
             readSessionFile(sessionFile(sessionId)).messages
                 .mapNotNullTo(HashSet()) { it.dedupeKey() }
+        }
+
+    /**
+     * 会话的对话计数状态；首次访问时按整份历史补齐。
+     *
+     * 正常路径上 [reconcile] 已经建好，新建会话也会当场登记；这里的惰性回退只防
+     * 「计数器因索引异常缺席」——宁可多读一次文件，也不能让追加消息从半截状态开始数。
+     */
+    private fun conversationCounter(sessionId: String): ConversationCounter =
+        conversationCounters.getOrPut(sessionId) {
+            val counter = ConversationCounter()
+            readSessionFile(sessionFile(sessionId)).messages.forEach(counter::accept)
+            counter
         }
 
     private fun rememberToolCalls(sessionId: String, messages: List<StoredMessage>) {
@@ -432,6 +466,9 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
             val fileName = file.fileName.toString()
             val content = readSessionFile(file)
             val existing = index.sessions.firstOrNull { sessionFile(it.id).fileName.toString() == fileName }
+            // 文件已经解析出来了：顺手把完整对话数算一遍，升级前的索引因此自动补上这一列。
+            val counter = ConversationCounter()
+            content.messages.forEach(counter::accept)
 
             if (existing == null) {
                 val id = content.header?.sessionId
@@ -445,13 +482,20 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
                             createdAt = content.header?.createdAt?.takeIf { it > 0 } ?: lastModified(file),
                             updatedAt = lastModified(file),
                             messageCount = content.messages.size,
+                            conversationCount = counter.completed,
                         ),
                     )
+                    conversationCounters[id] = counter
                     dirty = true
                 }
             } else {
                 if (existing.messageCount != content.messages.size) {
                     existing.messageCount = content.messages.size
+                    dirty = true
+                }
+                conversationCounters[existing.id] = counter
+                if (existing.conversationCount != counter.completed) {
+                    existing.conversationCount = counter.completed
                     dirty = true
                 }
                 val headerTitle = content.header?.title
@@ -469,6 +513,9 @@ class JsonlChatSessionStore(baseDir: Path) : ChatSessionStore {
 
         // 索引里指向已删除文件的条目随之移除。
         if (index.sessions.removeAll { !Files.exists(sessionFile(it.id)) }) dirty = true
+        // 已删会话的计数状态一并清掉，地图不会随着删除越积越大。
+        val liveIds = index.sessions.mapTo(HashSet()) { it.id }
+        conversationCounters.keys.retainAll(liveIds)
 
         if (index.activeSessionId != null && index.sessions.none { it.id == index.activeSessionId }) {
             index.activeSessionId = null

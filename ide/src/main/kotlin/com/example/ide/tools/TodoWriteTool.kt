@@ -42,6 +42,8 @@ class TodoWriteTool {
         val done = items.count { it.state == State.DONE }
         val active = items.count { it.state == State.ACTIVE }
         val pending = items.count { it.state == State.PENDING }
+        // 取消是主动放弃，不在完成数里；收尾那句同样不能把它算成「全部完成」。
+        val cancelled = items.count { it.state == State.CANCELLED }
         val next = items.firstOrNull { it.state == State.ACTIVE || it.state == State.PENDING }
 
         return buildString {
@@ -54,6 +56,10 @@ class TodoWriteTool {
             }
             if (next != null) {
                 append("下一步：").append(next.text)
+            } else if (cancelled > 0) {
+                // 有取消项就不说「全部完成」：那会被读成整份计划都做完了。
+                append("已取消 ").append(cancelled).append(" 项（完成 ").append(done)
+                    .append(" 项）：请先核对结果，再给出最终结论。")
             } else {
                 append("全部完成：请先核对结果，再给出最终结论。")
             }

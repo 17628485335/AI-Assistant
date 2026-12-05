@@ -16,7 +16,8 @@ import com.intellij.openapi.vfs.VirtualFile
     name = "apply_edit",
     description = "把文件中**唯一**的一段 old_text 替换为 new_text（要求逐字符匹配，含缩进）。" +
         "多处命中会直接失败并给出行号：请带上更多上下文重来，或确认后传 replace_all=true。" +
-        "按行号替换请用 edit_lines。新建文件请用 write_file。",
+        "同一文件有多处不连续修改时，优先用 apply_patch 一次提交多个 hunk；" +
+        "也可在同一批里发多个 apply_edit。按行号替换请用 edit_lines。新建文件请用 write_file。",
     icon = ToolIcons.APPLY_EDIT,
     params = [
         ToolParam(name = ToolParams.CWD, description = ToolParams.CWD_DESCRIPTION),

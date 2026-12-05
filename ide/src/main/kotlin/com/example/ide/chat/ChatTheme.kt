@@ -58,9 +58,6 @@ internal val contextDangerColor: Color get() = themeColor(0xFFB3261E, 0xFFF28B82
 
 // 文件变更卡片配色：新增/修改状态与 diff 的增删行。
 internal val changeCreateColor: Color get() = themeColor(0xFF2E7D32, 0xFF7BD88F)
-
-/** 标签上「已完成、还没看」的绿点：与新增文件的绿同一色系，深色主题用亮绿才压得住深底。 */
-internal val doneDotColor: Color get() = themeColor(0xFF2E7D32, 0xFF7BD88F)
 internal val changeModifyColor: Color get() = themeColor(0xFFB26A00, 0xFFE0A458)
 internal val diffAddColor: Color get() = themeColor(0xFF1B7F3B, 0xFF6FD08C)
 internal val diffRemoveColor: Color get() = themeColor(0xFFB3261E, 0xFFF28B82)

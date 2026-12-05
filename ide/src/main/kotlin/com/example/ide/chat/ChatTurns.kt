@@ -1,4 +1,4 @@
-@file:OptIn(
+    @file:OptIn(
     androidx.compose.foundation.ExperimentalFoundationApi::class,
     androidx.compose.ui.ExperimentalComposeUiApi::class,
 )
@@ -18,14 +18,14 @@ import com.example.core.agent.AgentStreamEvent
 import com.example.core.agent.CommandApprovalHandler
 import com.example.core.agent.CommandDecision
 import com.example.core.agent.PlanApproval
+import com.example.core.agent.ReActAgent
 import com.example.core.agent.TaskShapePolicy
-import com.example.core.llm.LlmUsage
+import com.example.core.llm.LlmStreamTimeoutException
 import com.example.core.message.HumanMessage
 import com.example.core.message.Message
 import com.example.core.message.Role
 import com.example.core.session.SessionSummary
 import com.example.core.session.StoredMessage
-import com.example.core.session.StoredUsage
 import com.example.core.session.TurnRecorder
 import com.example.core.session.toStored
 import com.example.ide.agent.AgentPoolService
@@ -49,6 +49,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+
+/** Agent 通过 [AgentStreamEvent.Error] 报上来的失败；复用 catch 块统一落盘和出气泡。 */
+private class AgentReportedError(message: String) : Exception(message)
 
 // ---------------------------------------------------------------------------
 // 发送管线：入队 → 起跑 → 流式消费一轮的全部事件
@@ -82,6 +85,7 @@ internal fun ChatModel.send() {
         notify("请先在设置中配置模型 API Key")
         return
     }
+
     // 图片随本轮用户消息按多模态 parts 发出（见 BaseOpenAiCompatibleClient.messageToJson）。
     // 只记张数与体积，不记内容：排查「模型说看不到图」时先看这一行。
     if (images.isNotEmpty()) {
@@ -96,6 +100,10 @@ internal fun ChatModel.send() {
         project,
         TurnContextBuilder.Options(mode = ConversationContextBuilder.normalizeMode(mode)),
     )
+    // 回答要落回用户操作的那一张卡：点选项 / 卡片提交时记下了 callId；
+    // 从底部输入框回答则用显式对话状态里记着的待答卡片。都没有时才按当前待答卡兜底。
+    val answerCallId = if (answers) pendingAskCard(session, pendingAnswerCallId)?.callId else null
+    pendingAnswerCallId = null
     val turn = QueuedTurn(
         id = nextQueuedTurnId++,
         text = text,
@@ -103,6 +111,7 @@ internal fun ChatModel.send() {
         imageLabels = imageLabels,
         mode = mode,
         answersAskUser = answers,
+        answerCallId = answerCallId,
         mentionResolution = HashMap(mentionResolution),
         mentionNames = mentionNames,
         editorSnapshot = editorSnapshotWith(liveSnapshot),
@@ -136,6 +145,8 @@ internal fun ChatModel.send() {
     startNextTurn(session)
 }
 
+
+
 /**
  * 取队首的一条开始执行；已经在跑或队列为空时什么也不做。
  *
@@ -154,14 +165,24 @@ internal fun ChatModel.startNextTurn(session: UiSession) {
     persistUiState(session)
     session.generating = true
     session.stopRequested = false
+    session.timedOut = false
     session.phase = AgentPhase.WaitingModel
-    // 回答也是一次新发送：不沿用上一段的步号，本次请求内从第 1 轮重新数。
+    // 回答 ask_user 也是一次新请求，但不算新一轮对话：轮次序号在 [runTurn] 里接着上一段继续数。
     // 带着前一条的回答重新取一次历史，与逐条手动发送完全一致。
     val view = addRound(
         session, turn.text, turn.images, turn.mentionNames, turn.mentionResolution,
         answering = turn.answersAskUser,
         imageLabels = turn.imageLabels,
     )
+    // 显式对话状态：回答卡片续用当前这一轮，普通提问开启新的一轮。
+    // 正常路径上 activeTurn 就是那张卡片的归属；恢复出来的会话没有它时按条目重建。
+    session.activeTurn = if (turn.answersAskUser) {
+        (session.activeTurn ?: ConversationTurn.forAnswer(session.items))
+            ?.also { it.resumeFromAnswer() }
+            ?: ConversationTurn(view.user)
+    } else {
+        ConversationTurn(view.user)
+    }
     scrollToBottomTick++
     // 首次提问后异步生成标签页标题；独立请求，不阻塞本轮回答。
     if (turn.text.isNotBlank()) generateSessionTitle(session, turn.text)
@@ -182,19 +203,44 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
     // 这一句就是上一条 ask_user 的答案（点选项、卡片里自由回答，或直接在底部输入框里说）：
     // 不标记的话，卡片会一直停在「等你回答」，选项还能再点一次。
     // 放在执行时而不是点击时判断：排队期间前面那轮可能才刚产出 ask_user 卡片。
-    if (turn.answersAskUser) settlePendingAskUser(session, text, view.user)
+    // 「继续执行」答的是框架合成的 plan-resume 卡：它不是新任务，而是同一份计划的续做。
+    // 必须在这里认出来，否则下面的新轮清理会把进度卡和计划状态一起抹掉，
+    // 模型再写一份 todo_write，用户就看到「2/11 之后又冒出一个新任务列表」。
+    // 按用户实际回答的那张卡（callId）找；没有就按当前待答卡兜底，避免落到上一段遗留的旧卡上。
+    val pendingAsk = if (turn.answersAskUser) pendingAskCard(session, turn.answerCallId) else null
+    // 只有选了「继续执行」才是同一份计划的续做；选「先停一下」或自由回答时，
+    // 这次回答把「计划待确认」结算掉，计划状态不再沿用。
+    val resumePlan = turn.answersAskUser &&
+        pendingAsk?.callId == ReActAgent.RESUME_CALL_ID &&
+        askUserAnswerOf(pendingAsk, text) == ReActAgent.RESUME_OPTION
+
+    // 轮次序号由对话状态统一分配：回答卡片的那一段接着上一段继续数，普通提问从 1 开始。
+    // 从 1 重新数会让界面在回答后重新冒出「第 1 轮」，摘要里的「N 次模型调用」也会因两段撞号而少算。
+    val turnState = session.activeTurn ?: ConversationTurn(view.user).also { session.activeTurn = it }
+    val roundBase = turnState.beginRun()
+    if (turn.answersAskUser) {
+        settlePendingAskUser(session, text, view.user, collapsePlan = !resumePlan, target = pendingAsk)
+    }
+    // 同一批里其余没答的提问卡：把问题原文带进本轮提示，模型才知道那几句没有答案，
+    // 不会在下一段重复提问、也不会拿用户没说过的话当前提。
+    val skippedAskQuestions = pendingAsk?.let { siblingAskQuestions(session.items, it) }.orEmpty()
     // 新一轮开始：上一轮留在输入框上方的计划/变更卡片到此为止（上一轮成为「非最后一段」，
     // 它的变更会在本轮落盘时归档成消息流里的折叠块），清空待确认列表与本轮处理结果后重新累积。
-    // 回答卡片的那一句同样是新的一轮，不例外。
-    session.pendingChanges.clear()
-    session.settledChanges.clear()
-    // 审批状态只反映当前这一轮：上一轮留下的 PENDING 若不清掉，新的一轮在模型写出计划之前
-    // 就会顶着「计划待确认」。清空后先走旧判据（扫本轮 ask_user 卡片），
-    // 本轮第一条 PlanStateChanged 到达即接管。
-    session.planApproval = null
-    // 计划正文同样只属于当前轮：plan 模式会在本轮重新下发（见 PlanUpdated），
-    // 切到 Craft 时不会，留着会显示上一轮的计划。
-    session.planItems = ""
+    // 回答 ask_user **不是**新一轮（一轮 = 用户提问 → 模型最终回复，见 [UiItem.User.startsRound]）：
+    // 那一轮还在继续，变更与处理结论都要留着，否则用户回答后卡片会整块消失。
+    if (!turn.answersAskUser) {
+        session.pendingChanges.clear()
+        session.settledChanges.clear()
+    }
+    if (!resumePlan) {
+        // 审批状态只反映「当前还待确认的事」：回答之后它已经结算，不能继续挂着 PENDING；
+        // 换到新的一轮同理。清空后先走旧判据（扫本轮 ask_user 卡片），
+        // 第一条 PlanStateChanged 到达即接管。
+        session.planApproval = null
+        // 计划正文同理：回答不开启新一轮，plan 模式的进度要留着继续显示；
+        // 真正换轮时才清（plan 模式会在新一轮重新下发，Craft 则不该残留上一轮的计划）。
+        if (!turn.answersAskUser) session.planItems = ""
+    }
     val agent = AgentPoolService.getInstance(project)
         .agent(
             settings,
@@ -213,7 +259,9 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
         session.commandApprovals.values.forEach { it.complete(CommandDecision.CANCEL) }
     }
     session.canceling = false
-    // 模型请求失败重试的进度：客户端在每次退避开始前回调，这里切回 EDT 写状态行。
+    // 模型请求失败重试的进度：客户端在每次退避开始前回调，这里切回 EDT 写状态行；
+    // 退避结束、准备重发时回调 null，必须同步撤掉提示——重试请求可能已经成功返回，
+    // 状态行不能继续停在一条已经过期的「N 秒后重试」上。
     // 通知器挂在被缓存的 agent（以及共享的 client）上，本轮结束时必须摘掉，
     // 否则这份 lambda 会把 session 一直留住。
     agent.setRetryListener { notice ->
@@ -231,7 +279,8 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
     // 极短、字面上不构成请求的输入（如 "1)"、"继续"）往往只是在指代模型上一轮自拟的编号，
     // 语义完全来自模型的自我指涉。这里挂一段一次性提示，强制它先声明理解再动手；
     // 提示随本轮消息写入历史（只追加、不重写），界面展示时由 stripTurnContext 去掉。
-    val inputNote = InputGuard.noteIfAmbiguous(text)
+    // 续做轮不用这条通用提示：它要带的是原清单，在后台线程读到落盘计划后再生成。
+    val ambiguityNote = InputGuard.noteIfAmbiguous(text).takeUnless { resumePlan }
     // 引用解析不能在 EDT 上做：只写文件名时要在工程索引里找同名文件，
     // 而 ProjectFileIndex.iterateContent 会触发 SlowOperations 报错（一次发送能刷一屏 SEVERE）。
     // 这里只取点击发送那一刻的快照，真正的解析放到下面 Task 的后台线程。
@@ -278,7 +327,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
             val pendingTools = mutableMapOf<String, Pair<String, String>>()
             // 还在飞的派发调用数：>0 时状态行显示「子代理执行中」（见 AgentPhase.RunningSubAgent）。
             var dispatchesRunning = 0
-            var round = 1
+            var round = roundBase + 1
             // 本次模型调用的起始时刻：日志里的耗时靠它对账（命中缓存与全量 prefill 只差在这一项）。
             var callStartedAtNanos = 0L
             // 整轮（含工具调用的每一步）的 token 用量累计，最后一并挂到最终回复上。
@@ -289,9 +338,14 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
             var usageCacheWrite = 0
             var usageReasoning = 0
             var usageSeen = false
+            // 成功与异常两条收尾路径都可能走到（成功块之后写盘失败就会进 catch）：
+            // 整轮用量与阶段只记一次，否则同一次执行会被加两遍。
+            val turnSettled = java.util.concurrent.atomic.AtomicBoolean(false)
             // 并行工具调用时多个 ToolCallStarted 会连续到达，必须按 callId 一一配对；
             // 只记「最后一个」会让结果落到别人的卡片上（甚至丢失）。
             val uiTools = HashMap<String, UiItem.Tool>()
+            // 整轮兜底用的「最后一次事件」时刻（见下面的 watchdog）。
+            val lastEventNanos = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
             // 危险命令的审批通道每轮重装：agent 实例跨轮复用，上一轮那张卡的 continuation
             // 绝不能留到这一轮再被点一次。卡片只 complete 这个 deferred，不走消息队列。
             agent.setCommandApprovalHandler(CommandApprovalHandler { request ->
@@ -303,6 +357,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                     session.commandApprovals.remove(request.id)
                 }
             })
+
             var finalMessages: List<Message> = emptyList()
             var finalSteps = 0
             var finalReason: String? = null
@@ -323,7 +378,41 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
             // 最后一轮产出的正文。末轮带工具调用（ask_user）时 roundContent 会被清空，
             // 而那段文字才是用户看到的那份回答——用量与「最终回答」标记都靠它。
             var lastRoundText = ""
+            // 整轮兜底：30 秒流空闲由客户端自己断流；这里只管工具、摘要、审批等其他阶段长期无事件。
+            val turnIdleNanos = java.util.concurrent.TimeUnit.MINUTES.toNanos(2)
+            val turnWatchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "praxis-turn-watchdog").apply { isDaemon = true }
+            }
+            val watchdogTask = turnWatchdog.scheduleWithFixedDelay(
+                {
+                    val idle = System.nanoTime() - lastEventNanos.get()
+                    if (idle >= turnIdleNanos && session.generating && !session.canceling) {
+                        uiLater {
+                            if (session.generating && !session.canceling) {
+                                session.timedOut = true
+                                session.cancelTurn?.invoke()
+                                session.canceling = true
+                                indicator.cancel()
+                            }
+                        }
+                    }
+                },
+                10, 10, java.util.concurrent.TimeUnit.SECONDS,
+            )
             try {
+                // 续做轮：把原清单连同进度一起注入本轮提示，明确是同一份计划的继续。
+                // 取 agent 落盘的快照——Craft 的 todo_write 与 Plan 的编排器都会写它，
+                // 磁盘读放在后台线程，不占 EDT。
+                // 两类提示可以并存：通用兜底（续做/歧义）+ 同批里没被回答的提问。
+                val inputNote = buildList {
+                    if (resumePlan) {
+                        val saved = runCatching { store.readPlan(session.id)?.items.orEmpty() }.getOrDefault("")
+                        add(InputGuard.noteForPlanResume(saved.ifBlank { session.planItems }))
+                    } else {
+                        ambiguityNote?.let(::add)
+                    }
+                    InputGuard.noteForSkippedQuestions(skippedAskQuestions)?.let(::add)
+                }.joinToString("\n\n").ifBlank { null }
                 // 完整上下文：静态 system + 摘要 + 未摘要历史 + 本轮 user（头部带 turn_context）。
                 val assembled = ConversationContextBuilder.assemble(
                     project = project,
@@ -353,7 +442,10 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                             assembled.userMessage.toStored(
                                 imageNames = imageNames,
                                 imageLabels = turn.imageLabels,
-                            ),
+                            ).also {
+                                // 回答卡片：把目标 callId 一起落盘，重启后答案仍配回用户点的那张。
+                                it.answersCallId = turn.answerCallId
+                            },
                         ),
                     )
                 } catch (e: Exception) {
@@ -384,15 +476,18 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 }
                 runBlocking {
                     agent.runStream(assembled.messages).collect { event ->
+                        lastEventNanos.set(System.nanoTime())
                         if (indicator.isCanceled) throw com.intellij.openapi.progress.ProcessCanceledException()
                         when (event) {
                             is AgentStreamEvent.LlmCallStarted -> {
-                                // 步号就是本次请求内的模型调用序号：每轮从第 1 轮开始数。
-                                round = event.round
+                                // 步号是本次请求内的模型调用序号；回答 ask_user 时接着这一轮继续数
+                                //（见上面的 roundBase），界面才不会把同一次对话劈成两段。
+                                round = roundBase + event.round
+                                turnState.recordRound(round)
                                 callStartedAtNanos = System.nanoTime()
                                 roundThinking.setLength(0)
                                 roundContent.setLength(0)
-                                // 新一轮从空白开始：保证本轮内容追加在上一轮工具调用之后。
+                                // 每次模型调用从空白开始：保证这段内容追加在上一次工具调用之后。
                                 view.thinking = null
                                 view.text = null
                                 uiLater { session.phase = AgentPhase.WaitingModel }
@@ -402,7 +497,12 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                 roundThinking.append(event.text)
                                 val target = view.thinking ?: UiItem.Thinking("", round).also {
                                     view.thinking = it
-                                    uiLater { session.items += it }
+                                    // 首个 token 到达就算「等到了」：状态行从等待切到输出中，
+                                    // 否则整段思考期间屏幕上在下字，状态行还挂着「等待模型响应」。
+                                    uiLater {
+                                        session.items += it
+                                        session.phase = AgentPhase.Streaming
+                                    }
                                 }
                                 latestThinking.set(roundThinking.toString())
                                 if (thinkingFlushInFlight.compareAndSet(false, true)) {
@@ -418,7 +518,11 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                 val target = view.text ?: UiItem.Assistant("", round).also {
                                     it.isFinal = false
                                     view.text = it
-                                    uiLater { session.items += it }
+                                    // 思考被关掉（或没有思考）时，正文 token 才是第一个信号。
+                                    uiLater {
+                                        session.items += it
+                                        session.phase = AgentPhase.Streaming
+                                    }
                                 }
                                 latestText.set(roundContent.toString())
                                 if (textFlushInFlight.compareAndSet(false, true)) {
@@ -430,7 +534,9 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                             }
 
                             is AgentStreamEvent.LlmCallFinished -> {
-                                logCallUsage(session.id, event.usage, round, callStartedAtNanos)
+                                // 日志仍报「本次请求内」的步号：它与界面上的第 N 轮只在普通提问时一致，
+                                // 回答 ask_user 的那一段会接着上一段编号（见 roundBase）。
+                                logCallUsage(session.id, event.usage, event.round, callStartedAtNanos)
                                 event.usage?.let { used ->
                                     usageSeen = true
                                     usagePrompt += used.promptTokens
@@ -512,6 +618,13 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                 // 切成「计划待确认」，不必等模型下一步真去调 ask_user。
                                 uiLater {
                                     session.planApproval = event.approval
+                                    if (event.approval == PlanApproval.PENDING) {
+                                        // 本轮这份要用户点头：先把计划卡立起来，再让提问卡进场。
+                                        // 不标的话，上一份没走完的计划会把这张卡滤掉，输入框上方
+                                        // 反而先出现任务进度，提问卡前面却是空的。
+                                        // 闸门说是重写版时卡头要标「已重写」，别让用户以为重复贴了一张。
+                                        markPlanForApproval(session, round, rewritten = event.rewritten)
+                                    }
                                     // plan 模式没有 ask_user 卡片可答：「用户开口」就是确认。
                                     // 与 Craft 里回答 ask_user 之后同一口径，把那轮贴出的
                                     // 计划卡收成一行，实时进度交给输入框上方那张。
@@ -527,9 +640,15 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                 val planCard = planCardOf(event.items, round)
                                 uiLater {
                                     session.planItems = event.items
-                                    // 就地更新本轮那张计划卡：每步进度都会重发整份清单，
-                                    // 追加新卡只会被 keepPlanCards 过滤掉，界面上就停在第一版。
-                                    updatePlanCard(session, round, event.items)
+                                    // 每次进度都落成一条记录（与 Craft 的 todo_write 同形）：
+                                    // 渲染只留计划周期里的第一张卡（见 keepPlanCards），
+                                    // 输入框上方的进度卡与轮末归档都从最新一条读，重启后也一样。
+                                    // 内容没变就不重复追加（例如批准时原样重发的那一条）。
+                                    val last = session.items
+                                        .lastOrNull { it is UiItem.Tool && it.name == TODO_WRITE_TOOL } as? UiItem.Tool
+                                    if (planCard != null && last?.arguments != planCard.arguments) {
+                                        session.items += planCard
+                                    }
                                 }
                                 // 落盘同样补一条：重开会话时计划卡与 Craft 一样能贴回来。
                                 // 不带 callId，历史重建只按它查工具结果，不会多出一条工具消息。
@@ -595,13 +714,9 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                 tool.pendingFiles = writableFiles(project, event.name, event.arguments)
                                 uiTools[key] = tool
                                 uiLater { session.items += tool }
-                                // Craft 模式每完成一步都会重发整份 todo_write 清单：
-                                // 把进度写到保留下来的那张计划卡上，而不是只更新新卡的入参快照。
-                                if (event.name == TODO_WRITE_TOOL) {
-                                    planItemsArgument(event.arguments)?.let { items ->
-                                        uiLater { updatePlanCard(session, round, items) }
-                                    }
-                                }
+                                // 模型自己发的提问（例如「剩余步骤继续吗」）不再补一张计划卡：
+                                // 计划只在写出来时贴一张、且只读；当前进度就在输入框上方那张卡上，
+                                // 提问卡前面再摆一份清单等于同一份计划又出现一次。
                             }
 
                             is AgentStreamEvent.ToolExecuted -> {
@@ -637,6 +752,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                         arguments = event.arguments,
                                         result = event.content,
                                         ok = event.ok,
+                                        executed = event.executed,
                                         callId = event.callId,
                                         round = round,
                                         changes = changes.map { it.toStoredChange() },
@@ -648,6 +764,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                 uiLater {
                                     target?.result = event.content
                                     target?.ok = event.ok
+                                    target?.executed = event.executed
                                     if (changes.isNotEmpty()) {
                                         target?.changes = changes
                                         // 子代理带回来的改动只留在它自己的卡片上：那是独立上下文里改的，
@@ -661,6 +778,8 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                     }
                                 }
                             }
+
+                            is AgentStreamEvent.Error -> throw AgentReportedError(event.message)
 
                             is AgentStreamEvent.Complete -> {
                                 finalMessages = event.result.messages
@@ -714,36 +833,61 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 // 只有 ask_user 收尾才把末轮正文当最终回答：其余清空（步数耗尽等）仍留给兜底提示。
                 val visibleAnswerText = roundContent.toString().ifBlank { if (finalAwaitingInput) lastRoundText else "" }
                 val answerIsFinal = visibleAnswerText.isNotBlank() && view.text != null
-                // 最终回答的用量：回复底部 chip 与落盘共用这一份数字，重启前后才对得上同一组数。
-                // 必须在 uiLater 之外算——落库紧接着就发生，写在 uiLater 里会变成「先写盘、后赋值」。
+                // 本次请求自己的用量：先按这一段落算好，再并进整轮账。
                 // 估算也按「用户实际看到的那段正文」算：ask_user 收尾时 finalAnswer 是空串，
                 // 按它估会把这一轮的补全 token 记成 0。
                 val answerTokens = if (usageSeen) usageCompletion else TokenCounter.count(visibleAnswerText, modelName)
                 // 网关不返回 usage 时退化为本地 tiktoken 估算，明细卡片会标注「估算值」。
                 val answerPromptTokens = if (usageSeen) usagePrompt else requestEstimate
-                val answerLlmUsage = if (usageSeen) {
-                    LlmUsage(
-                        promptTokens = usagePrompt,
-                        completionTokens = usageCompletion,
-                        cachedTokens = usageCached,
-                        cacheMissTokens = usageCacheMiss,
-                        cacheWriteTokens = usageCacheWrite,
-                        reasoningTokens = usageReasoning,
+                val answerSeconds = (System.currentTimeMillis() - view.startAt) / 1000.0
+                // 整轮记账：每段请求各加一份（回答卡片之后的那一段也并进来）。
+                // 必须在 uiLater 之外算——落库紧接着就发生，写在 uiLater 里会变成「先写盘、后赋值」。
+                val turnSettledNow = turnSettled.compareAndSet(false, true)
+                if (turnSettledNow) {
+                    turnState.addRun(
+                        prompt = answerPromptTokens,
+                        completion = answerTokens,
+                        cached = usageCached,
+                        cacheMiss = usageCacheMiss,
+                        cacheWrite = usageCacheWrite,
+                        reasoning = usageReasoning,
+                        measured = usageSeen,
+                        seconds = answerSeconds,
+                    )
+                }
+                // chip 与落盘都报整轮合计：一次对话可能由多次请求组成，只报最后一段会少算。
+                // 合计里包含回答之后重发的上下文输入（计费口径上确实付了这份 token）。
+                val turnUsage = turnState.snapshotUsage()
+                // 这一轮到此收尾（不是停下来等用户回答）：只有收尾的这一段才在界面上挂 chip。
+                // 以 ask_user 收尾的那一段只是半程——挂了它，用户回答后第二段会再挂一份，
+                // 同一次对话就出现两处数字（前一处还是半程合计）。
+                val turnEndsHere = !finalAwaitingInput
+                val answerStoredUsage = if (answerIsFinal) turnUsage else null
+                // 明细卡片只在有实测值时才展开缓存那几行；否则按估算展示（见 toLlmUsageOrNull）。
+                val answerLlmUsage = turnUsage?.toLlmUsageOrNull()
+                // 没有最终回复（输出被思考占满 / finish_reason=length / 最后一轮只要工具）：
+                // 这一轮以一条收尾提示结束。提示必须落盘并挂上整轮用量——只在界面显示的话，
+                // 重启后这段花费就消失了；取消 / 失败路径已经这么做了，这里补齐成功收尾。
+                val noAnswerNotice = if (!finalAwaitingInput && finalAnswer.isBlank() && !answerIsFinal) {
+                    val reason = finalReason?.takeIf { it.isNotBlank() } ?: "stop"
+                    // 框架关掉工具时把原因写进同一段：只说「没有返回最终回复」，
+                    // 用户会以为模型自己罢工，而实际是框架判定绕圈后只允许写结论。
+                    val cause = finalStopReason?.let { "\n\n本轮工具已关闭：$it。" }.orEmpty()
+                    Message.assistant(
+                        "模型在第 $finalSteps 轮后没有返回最终回复（finish_reason: $reason）。$cause\n\n" +
+                            "常见原因：输出被思考内容占满、触发了服务端输出上限，或最后一轮只请求了工具。" +
+                            "可以发送「继续」，让它基于已有结果给出总结。",
                     )
                 } else {
                     null
                 }
-                val answerSeconds = (System.currentTimeMillis() - view.startAt) / 1000.0
-                val answerStoredUsage = if (answerIsFinal) {
-                    StoredUsage(
-                        promptTokens = answerPromptTokens,
-                        completionTokens = answerTokens,
-                        cachedTokens = usageCached,
-                        cacheMissTokens = usageCacheMiss,
-                        cacheWriteTokens = usageCacheWrite,
-                        reasoningTokens = usageReasoning,
-                        seconds = answerSeconds,
-                        measured = usageSeen,
+                // 有正文、但工具被框架关掉：说明另起一条。它同样要落盘（否则重启后这段
+                // 「工具为什么被关」就消失了）；finalReply 保持 null——它不是模型回复，
+                // 但前面的正式回答已经结算了这一轮，计数不会被它改变。
+                val stopNotice = if (finalStopReason != null && !finalAwaitingInput && finalAnswer.isNotBlank()) {
+                    Message.assistant(
+                        "本轮工具已关闭：$finalStopReason。\n\n" +
+                            "需要继续时发送「继续」，或把范围缩小后再发起。",
                     )
                 } else {
                     null
@@ -752,7 +896,11 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 // 是下一次请求的完整前缀，比发送前的估算更接近「现在还剩多少空间」。
                 // 在后台线程算好再交给 EDT，避免大上下文编码阻塞界面。
                 val settledEstimate = if (finalMessages.isNotEmpty()) {
-                    TokenCounter.estimate(finalMessages, modelName) + toolSchemaTokens
+                    TokenCounter.estimate(finalMessages, modelName) + toolSchemaTokens +
+                        // 收尾提示也会进入下一轮请求的前缀，估算要把它算进去。
+                        listOfNotNull(noAnswerNotice, stopNotice).sumOf {
+                            TokenCounter.count(it.content.orEmpty(), modelName)
+                        }
                 } else {
                     0
                 }
@@ -761,39 +909,38 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                     // 末轮带工具调用（ask_user）时正文被归成了过程说明，但它同样是用户看到的那段回答：
                     // 与落盘那一份对齐，标回最终回答并挂上 chip，不折进过程组。
                     val promoteAnswer = answerIsFinal && answerItem != null
-                    if (finalAnswer.isBlank() && !promoteAnswer) {
-                        if (!finalAwaitingInput) {
-                            // 模型没有产出正文：输出被思考占满、finish_reason=length，
-                            // 或最后一轮只要求了工具。给出可操作提示，避免页面看起来"卡住"。
-                            val reason = finalReason?.takeIf { it.isNotBlank() } ?: "stop"
-                            // 框架关掉工具时把原因写进同一段：只说「没有返回最终回复」，
-                            // 用户会以为模型自己罢工，而实际是框架判定绕圈后只允许写结论。
-                            val cause = finalStopReason?.let { "\n\n本轮工具已关闭：$it。" }.orEmpty()
-                            val notice = UiItem.Assistant(
-                                "模型在第 $finalSteps 轮后没有返回最终回复（finish_reason: $reason）。$cause\n\n" +
-                                    "常见原因：输出被思考内容占满、触发了服务端输出上限，或最后一轮只请求了工具。" +
-                                    "可以发送「继续」，让它基于已有结果给出总结。",
-                            )
-                            session.items += notice
-                            view.text = notice
+                    if (noAnswerNotice != null) {
+                        // 与磁盘同一份正文：chip 数字也取整轮合计，重启后这条提示仍带着花费。
+                        val notice = UiItem.Assistant(noAnswerNotice.content.orEmpty()).also { item ->
+                            turnUsage?.let { saved ->
+                                item.tokens = saved.completionTokens
+                                item.promptTokens = saved.promptTokens
+                                item.seconds = saved.seconds
+                                item.usage = saved.toLlmUsageOrNull()
+                            }
+                            // 这不是模型回复：不计入完整对话，重建时据此回到 Stopped。
+                            item.finalReply = false
                         }
-                        // ask_user 主动收尾：问题已经作为工具卡片显示，正在等用户回答，不补提示。
+                        session.items += notice
+                        view.text = notice
                     } else if (answerItem != null && (promoteAnswer || answerItem.isFinal)) {
                         if (promoteAnswer) answerItem.isFinal = true
-                        // 数字在上面已经算好：与落盘的是同一份，重启前后不会对不上。
-                        answerItem.tokens = answerTokens
-                        answerItem.promptTokens = answerPromptTokens
-                        answerItem.usage = answerLlmUsage
-                        answerItem.seconds = answerSeconds
+                        // 整轮合计：回答卡片用了两次请求时，两段的 token 与生成耗时都算在最终回答上，
+                        // 与落盘的 StoredUsage 同一份，重启前后不会对不上。
+                        if (turnEndsHere) {
+                            answerItem.tokens = turnUsage?.completionTokens ?: answerTokens
+                            answerItem.promptTokens = turnUsage?.promptTokens ?: answerPromptTokens
+                            answerItem.usage = answerLlmUsage
+                            answerItem.seconds = turnUsage?.seconds ?: answerSeconds
+                        }
                     }
+                    // 兜底：同一轮里只保留最后一份 chip（旧数据/中断恢复里更早的段可能已经挂过）。
+                    keepOneUsagePerTurn(session.items)
                     // 有正文、但工具是被框架关掉的：正文照常显示，另起一条说明原因。
                     // 不拼进正文——正文要逐字落盘并进入下一轮的请求前缀，追加一句话会让
                     // 界面看到的历史与磁盘上的历史不再一致（前缀缓存随之失效）。
-                    if (finalStopReason != null && !finalAwaitingInput && finalAnswer.isNotBlank()) {
-                        session.items += UiItem.Assistant(
-                            "本轮工具已关闭：$finalStopReason。\n\n" +
-                                "需要继续时发送「继续」，或把范围缩小后再发起。",
-                        )
+                    if (stopNotice != null) {
+                        session.items += UiItem.Assistant(stopNotice.content.orEmpty())
                     }
                     if (finalMessages.isNotEmpty()) {
                         session.messages.clear()
@@ -817,6 +964,9 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                             assembled.userMessage,
                         )
                     }
+                    // 收尾提示与磁盘同一份：必须追加在重建之后，否则会被上面的 clear/addAll 冲掉。
+                    noAnswerNotice?.let { session.messages += it }
+                    stopNotice?.let { session.messages += it }
                     // 用落定后的上下文刷新估算：它才反映「下一轮还剩多少空间」。
                     if (settledEstimate > 0) {
                         usageBySession[session.id]?.let { current ->
@@ -824,6 +974,18 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                         }
                         // 轮末是最终值：这里落盘的估算才对得上重启后恢复的那份历史。
                         persistUsage(session.id)
+                    }
+                    // 对话状态收尾：用量已经在上面并进整轮，这里只切阶段。
+                    // 以 ask_user 收尾时记下正在等回答的卡片；其余按有没有最终回复分成 Done / Stopped。
+                    if (turnSettledNow) {
+                        if (finalAwaitingInput) {
+                            // 记下「现在在等哪一张卡」：优先本轮停下的那张，旧段遗留的卡片不参与。
+                            turnState.finishAwaiting(pendingAskCard(session))
+                        } else if (answerIsFinal || finalAnswer.isNotBlank()) {
+                            turnState.finishDone()
+                        } else {
+                            turnState.finishStopped()
+                        }
                     }
                 }
                 // agent 补出的图片说明不落盘：工具读进来的图不存字节，留下文字会让恢复后的历史
@@ -845,7 +1007,12 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                     // 两条投影各记一次会让同一个轮次被算两次。
                     val isAnswer = index == answerRecordIndex
                     message.toStored(round = if (isAnswer) round else 0).also { stored ->
-                        if (isAnswer) stored.usage = answerStoredUsage
+                        if (isAnswer) {
+                            stored.usage = answerStoredUsage
+                            // 只有「模型真的给了结论」才算这次对话收尾：以 ask_user 停下等回答、
+                            // 或没有产出正文的轮次都不算完整（见 ConversationCounter）。
+                            stored.finalReply = !finalAwaitingInput && finalAnswer.isNotBlank()
+                        }
                     }
                 }
                 // 末尾那张还没回答的提问卡片要排在最终回答之后，与显示顺序一致：
@@ -858,8 +1025,23 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 // 过程卡片已在事件到达时逐条落盘；这里只补写写失败重试的，以及
                 // 刻意延后的末尾提问卡。尾卡排在回答之后，顺序与界面一致。
                 val deferredTail = recorder.flushPending(skip = tailPrompt)
-                store.appendMessages(session.id, historyRecords + deferredTail)
-            } catch (e: Exception) {
+                // 没有最终回复的收尾提示也要落盘：它带着整轮用量，重启后这条提示与合计都还在。
+                val noAnswerNoticeRecord = noAnswerNotice?.toStored(round = round)?.also {
+                    it.finalReply = false
+                    it.usage = turnUsage
+                }
+                // 「工具已关闭」的说明同样落盘：finalReply 留空 = 既不算模型回复，
+                // 也不会改变这一轮的结算（前面的正式回答已经算过收尾）。
+                val stopNoticeRecord = stopNotice?.toStored(round = round)
+                store.appendMessages(
+                    session.id,
+                    historyRecords + deferredTail +
+                        listOfNotNull(noAnswerNoticeRecord, stopNoticeRecord),
+                )
+            } catch (t: Throwable) {
+                // 虚拟机级错误不该被包装成聊天气泡，直接抛给平台错误处理。
+                if (t is VirtualMachineError) throw t
+                val e = t
                 val canceled = e is com.intellij.openapi.progress.ProcessCanceledException ||
                     e is CancellationException
                 if (roundThinking.isNotBlank()) {
@@ -884,23 +1066,75 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 // 用户消息在发送时就已单独落盘，这里不补，重启后这一轮只剩提问没有回答，
                 // 下一轮请求也会出现两条连续的 user 消息（且界面与磁盘两份历史对不上）。
                 // 部分正文已经落成过程说明时，历史里仍然需要这一条：过程说明不进历史。
-                val notice = if (canceled) "已取消" else "调用失败: ${e.message ?: e.javaClass.simpleName}"
+                val notice = when {
+                    canceled && session.timedOut -> "本轮超时，已自动停止"
+                    canceled && session.canceledBySleep -> "电脑休眠，已取消本轮"
+                    canceled -> "已取消"
+                    e is AgentReportedError -> e.message.orEmpty()
+                    e is LlmStreamTimeoutException -> e.message.orEmpty()
+                    else -> "调用失败: ${e.message ?: e.javaClass.simpleName}"
+                }
+                // 取消 / 异常同样把这一轮收尾：有实测就记实测，没有就只补生成耗时。
+                // 成功块之后写盘失败会走到这里，此时成功块已经记过账，不能重复累加。
+                val settledInCatch = turnSettled.compareAndSet(false, true)
+                if (settledInCatch) {
+                    val elapsed = (System.currentTimeMillis() - view.startAt) / 1000.0
+                    if (usageSeen) {
+                        turnState.addRun(
+                            prompt = usagePrompt,
+                            completion = usageCompletion,
+                            cached = usageCached,
+                            cacheMiss = usageCacheMiss,
+                            cacheWrite = usageCacheWrite,
+                            reasoning = usageReasoning,
+                            measured = true,
+                            seconds = elapsed,
+                        )
+                    } else {
+                        turnState.addSeconds(elapsed)
+                    }
+                }
+                // 已经花掉的整轮用量跟着收尾提示落盘：否则重启后这一轮的花费就消失了。
+                // 这张提示不是模型回复（finalReply=false，不计入完整对话），但用量是真实的。
+                val stoppedUsage = if (settledInCatch) turnState.snapshotUsage() else null
                 val noticeInHistory = Message.assistant(notice)
-                recorder.add(noticeInHistory.toStored(round = round))
+                recorder.add(
+                    noticeInHistory.toStored(round = round).also {
+                        it.finalReply = false
+                        it.usage = stoppedUsage
+                    },
+                )
                 // 已到位的记录此前已逐条落盘；这里补写延后的尾卡与写失败重试。
                 recorder.flushPending()
                 uiLater { session.messages += noticeInHistory }
                 uiLater {
                     val current = view.text
-                    if (current == null || current.text.isBlank()) {
-                        val item = UiItem.Assistant(notice)
-                        session.items += item
-                        view.text = item
+                    val target = if (current == null || current.text.isBlank()) {
+                        UiItem.Assistant(notice).also {
+                            session.items += it
+                            view.text = it
+                        }
+                    } else {
+                        current
                     }
+                    // 整轮合计挂在这段收尾正文上：与落盘的 StoredUsage 同一份，重启前后一致。
+                    stoppedUsage?.let { saved ->
+                        target.tokens = saved.completionTokens
+                        target.promptTokens = saved.promptTokens
+                        target.seconds = saved.seconds
+                        target.usage = saved.toLlmUsageOrNull()
+                    }
+                    // 收尾提示不是模型回复：重建对话状态时据此回到 Stopped，而不是 Done。
+                    if (settledInCatch) target.finalReply = false
+                    // 同一次对话里更早那段的 chip 一并撤掉：中断的这一轮也只留前面这一份合计。
+                    keepOneUsagePerTurn(session.items)
                     // 本轮没有实测值，但发送前的估算仍然有效：落盘后重启至少不会退回空白环。
                     persistUsage(session.id)
+                    if (settledInCatch) turnState.finishStopped()
                 }
             } finally {
+                watchdogTask.cancel(false)
+                turnWatchdog.shutdownNow()
                 // 必须先摘通知器：下一轮在 startNextTurn 里会重新注册，
                 // 放到下面的 uiLater 里才清就会把新一轮的通知也一并抹掉。
                 agent.setRetryListener(null)
@@ -919,6 +1153,8 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                     }
                     session.cancelTurn = null
                     session.canceling = false
+                    session.canceledBySleep = false
+                    session.timedOut = false
                     session.generating = false
                     session.phase = null
                     session.retryNotice = null
@@ -937,13 +1173,16 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                         startNextTurn(session)
                     }
                     // 整条队列都跑完了才算「完成」：还有下一条在跑时标签上该是进行中，
-                    // 中途亮一下绿点再灭掉只会闪。
-                    // 用户正看着这一页时不亮：结果就在眼前，不需要「未读」提示。
-                    if (!session.busy && sessions.getOrNull(activeIndex) !== session) {
-                        session.unseenCompletion = true
+                    // 中途亮一下星芒再灭掉只会闪。
+                    if (!session.busy) {
+                        // 用户正看着这一页时不亮：结果就在眼前，不需要「未读」提示。
+                        if (sessions.getOrNull(activeIndex) !== session) {
+                            session.unseenCompletion = true
+                        }
                     }
                 }
             }
         }, indicator)
     }
 }
+

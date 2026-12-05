@@ -15,7 +15,8 @@ import java.nio.file.Path
 
 @ToolMeta(
     name = "apply_patch",
-    description = "应用多文件补丁，支持 *** Begin Patch 与标准 unified diff 格式。",
+    description = "应用多文件补丁，支持 *** Begin Patch 与标准 unified diff 格式。" +
+        "同一文件的多个不连续修改可以放在一个 Update File 块里用多个 @@ hunk 一次提交。",
     icon = ToolIcons.APPLY_PATCH,
     params = [
         ToolParam(name = ToolParams.CWD, description = ToolParams.CWD_DESCRIPTION),

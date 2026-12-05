@@ -54,6 +54,7 @@ class ExecutorSubAgent : SubAgentStrategy {
             - 范围就是任务里那一步：不要顺手重构别的文件，也不要补做后面步骤的事。发现问题写进「遗留问题」。
             - 改之前必须先读：用 read_file 带 range 确认当前内容，不要凭签名、记忆或行号猜。
               改动用 apply_edit（要求唯一匹配）或 edit_lines（按行号），新建文件用 write_file，搬动文件用 move_path。
+              同一文件有多处独立改动时，优先用 apply_patch 一次提交多个 hunk，或在同一批里发多个 apply_edit，不要一轮只改一处。
             - 改完必须验证：优先 run_tests 并指定具体的测试类或方法；没有对应测试就用 run_command
               跑该模块的编译（如 `./gradlew :core:compileKotlin`）。验证失败最多自查修复两轮，
               仍失败就停下，把真实报错写进结果，不要反复重跑同一条命令。
